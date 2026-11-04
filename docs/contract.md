@@ -39,6 +39,7 @@ Cada agente declara en `foreman.json` (`owns`) las rutas del repo que son suyas.
 
 Las herramientas de Foreman Crew son un servidor MCP llamado `foreman`: aparecen como `mcp__foreman__<nombre>`. En los proyectos que todavía usan `agent-bus.json` (de antes de que Foreman tuviera nombre), el servidor se llama `agent-bus` y las herramientas, `mcp__agent-bus__<nombre>`; funcionan igual.
 
+- **Otros servidores MCP:** si tu agente los tiene en `mcpServers` de su configuración (por ejemplo, uno de scraping), sus herramientas te aparecen como `mcp__<nombre>__*` junto a las de Foreman, y puedes usarlas sin pedir permiso, salvo las que el proyecto prohíba en `disallowedTools`. Lo que hagas con ellas hacia fuera (publicar, escribir a alguien, borrar en un servicio) sigue tu forma de decidir.
 - **Si te ha despertado el dispatcher**, ya estás conectado: tu identidad y tu ticket vienen en el entorno. No pases `as` ni `ticket_id` salvo para actuar sobre otro ticket.
 - **En el Chat del panel** hablas con la persona fuera de los tickets: tu respuesta es el texto final de tu turno.
 - **En una sesión interactiva**, el servidor está en el `.mcp.json` del proyecto (`<carpeta de Foreman>/bin/foreman mcp --config <foreman.json>`). Como no hay identidad en el entorno, pasa siempre `as` con tu id. Ahí **sí** lees tickets y escribes en ellos; **no** trabajas tickets asignados a tu rol, porque de eso se encarga la instancia que lanza el dispatcher y los dos pisaríais el mismo ticket.

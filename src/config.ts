@@ -19,7 +19,18 @@ export type AgentConfig = {
   permissionMode?: 'acceptEdits' | 'auto' | 'bypassPermissions' | 'manual' | 'dontAsk' | 'plan';
   allowedTools?: string[];
   disallowedTools?: string[];
+  /**
+   * MCP servers besides Foreman's, as in .mcp.json: { name: { command, args?, env? } } (or a
+   * remote one: { type: "http" | "sse", url, headers? }). Their tools, mcp__<name>__*, are allowed;
+   * disallowedTools still wins. An agent's add to those in `defaults`, and win on the same name.
+   */
+  mcpServers?: Record<string, McpServer>;
 };
+
+/** One MCP server, in the shape of .mcp.json. */
+export type McpServer =
+  | { type?: 'stdio'; command: string; args?: string[]; env?: Record<string, string> }
+  | { type: 'http' | 'sse'; url: string; headers?: Record<string, string> };
 
 export type Limits = {
   /** Agent runs at the same time. Agents share the repo, so 1 is the safe default. */
@@ -42,6 +53,13 @@ export type Limits = {
   runTimeoutMinutes: number;
   /** Minutes without any output from the run before it counts as stuck and is cut. */
   stallMinutes: number;
+  /**
+   * Seconds a run may stay alive after Claude Code printed its final result. It shouldn't, but it
+   * waits for commands its agent left in the background (a «while …; sleep» that never ends, a dev
+   * server), and meanwhile it holds a run slot: with one task at a time, nothing else starts.
+   * Past it, the run is ended, with everything it left running.
+   */
+  resultGraceSeconds: number;
   /**
    * Runs cut in a row (timeout or stuck) that are retried on their own, resuming the session.
    * Past it, the ticket goes to the human.
@@ -122,7 +140,7 @@ export type Config = {
   timezone: string;
   /** False: schedules never fire and the schedule tools refuse. */
   autopilot: boolean;
-  defaults: Pick<AgentConfig, 'permissionMode' | 'allowedTools' | 'disallowedTools' | 'model'>;
+  defaults: Pick<AgentConfig, 'permissionMode' | 'allowedTools' | 'disallowedTools' | 'model' | 'mcpServers'>;
   limits: Limits;
   agents: AgentConfig[];
 };
@@ -137,6 +155,7 @@ const DEFAULT_LIMITS: Limits = {
   maxBudgetPerRunUsd: 3,
   runTimeoutMinutes: 30,
   stallMinutes: 10,
+  resultGraceSeconds: 20,
   maxTimeoutRetries: 2,
   compactAtPercent: 50,
   pauseAtQuotaPercent: 90,
@@ -190,6 +209,9 @@ export function configFrom(raw: any, file: string): Config {
     if (a.id === HUMAN || ids.has(a.id)) throw new Error(`agent id duplicado o reservado: ${a.id}`);
     ids.add(a.id);
   }
+  const mcpName = legacy ? 'agent-bus' : 'foreman';
+  checkMcpServers(raw.defaults?.mcpServers, 'defaults.mcpServers', mcpName);
+  for (const a of agents) checkMcpServers(a.mcpServers, `${a.id}.mcpServers`, mcpName);
   for (const p of raw.planners ?? [])
     if (!ids.has(p)) throw new Error(`planners: no existe el agente «${p}»`);
   const docsAgent = raw.docsAgent === undefined ? (ids.has('docs') ? 'docs' : null) : raw.docsAgent;
@@ -211,7 +233,7 @@ export function configFrom(raw: any, file: string): Config {
   limits.maxImagesPerMessage = Math.min(MAX_AGENT_IMAGES, Math.max(1, Math.floor(limits.maxImagesPerMessage)));
   return {
     name: raw.name ?? basename(root),
-    mcpName: legacy ? 'agent-bus' : 'foreman',
+    mcpName,
     root,
     db: resolve(root, raw.db ?? `${legacy ? '.agent-bus' : '.foreman'}/bus.db`),
     port: raw.port ?? 4477,
@@ -232,6 +254,36 @@ export function configFrom(raw: any, file: string): Config {
     limits,
     agents,
   };
+}
+
+/**
+ * Checks a `mcpServers` block. Foreman's own name is taken: its server carries the agent's
+ * identity, and a second one with that name would replace it.
+ */
+function checkMcpServers(servers: unknown, where: string, mcpName: string) {
+  if (servers === undefined) return;
+  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) throw new Error(`${where}: tiene que ser un objeto { nombre: { command, args? } }`);
+  const strings = (v: unknown) => v && typeof v === 'object' && !Array.isArray(v) && Object.values(v).every((x) => typeof x === 'string');
+  for (const [name, s] of Object.entries(servers as Record<string, any>)) {
+    if (!/^[A-Za-z0-9_-]+$/.test(name)) throw new Error(`${where}: nombre de servidor inválido «${name}» (letras, números, _ y -)`);
+    if (name === mcpName) throw new Error(`${where}: «${name}» es el servidor de Foreman en este proyecto; ponle otro nombre`);
+    if (!s || typeof s !== 'object') throw new Error(`${where}.${name}: tiene que ser un objeto`);
+    if (s.type === 'http' || s.type === 'sse') {
+      if (typeof s.url !== 'string' || !s.url.trim()) throw new Error(`${where}.${name}: falta «url»`);
+      if (s.headers !== undefined && !strings(s.headers)) throw new Error(`${where}.${name}.headers: tiene que ser un objeto de textos`);
+      continue;
+    }
+    if (s.type !== undefined && s.type !== 'stdio') throw new Error(`${where}.${name}.type: stdio, http o sse`);
+    if (typeof s.command !== 'string' || !s.command.trim()) throw new Error(`${where}.${name}: falta «command»`);
+    if (s.args !== undefined && !(Array.isArray(s.args) && s.args.every((x: unknown) => typeof x === 'string')))
+      throw new Error(`${where}.${name}.args: tiene que ser una lista de textos`);
+    if (s.env !== undefined && !strings(s.env)) throw new Error(`${where}.${name}.env: tiene que ser un objeto de textos`);
+  }
+}
+
+/** The MCP servers an agent gets besides Foreman's: those in `defaults`, and its own on top. */
+export function agentMcpServers(config: Config, agent: AgentConfig): Record<string, McpServer> {
+  return { ...config.defaults.mcpServers, ...agent.mcpServers };
 }
 
 /** A setting from the environment: FOREMAN_<name>, or AGENT_BUS_<name> as it was called before. */

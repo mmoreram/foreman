@@ -3,7 +3,7 @@ import { createWriteStream, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { BusError, type Bus, type ChatMessage } from './bus.ts';
 import { HUMAN, type AgentConfig, type Config } from './config.ts';
-import { describeTool, runEnv, runError } from './dispatcher.ts';
+import { describeTool, killTree, mcpSetup, runEnv, runError } from './dispatcher.ts';
 
 export type ChatStatus = { agent: string; startedAt: string; steps: string[] } | null;
 
@@ -91,7 +91,7 @@ export class Chat {
   }
 
   cancel() {
-    this.child?.kill('SIGTERM');
+    if (this.child) killTree(this.child);
   }
 
   stop() {
@@ -112,13 +112,9 @@ export class Chat {
   private run(agent: AgentConfig, unseen: ChatMessage[]) {
     const { defaults, limits } = this.config;
     const session = this.bus.chatSession(agent.id);
-    const mcpConfig = {
-      mcpServers: {
-        [this.config.mcpName]: { command: this.mcpCommand[0], args: this.mcpCommand.slice(1), env: { FOREMAN_AGENT: agent.id } },
-      },
-    };
+    const mcp = mcpSetup(this.config, agent, this.mcpCommand, { FOREMAN_AGENT: agent.id });
     const tool = (name: string) => `mcp__${this.config.mcpName}__${name}`;
-    const allowed = [tool('*'), ...(defaults.allowedTools ?? []), ...(agent.allowedTools ?? [])];
+    const allowed = [...mcp.tools, ...(defaults.allowedTools ?? []), ...(agent.allowedTools ?? [])];
     const disallowed = [
       ...(defaults.disallowedTools ?? []),
       ...(agent.disallowedTools ?? []),
@@ -131,7 +127,7 @@ export class Chat {
       '--verbose',
       '--name', `foreman chat ${agent.id}`,
       '--append-system-prompt', `# Tu rol: ${agent.name} (agente «${agent.id}»)\n\n${agent.prompt}\n${CHAT_PROTOCOL}`,
-      '--mcp-config', JSON.stringify(mcpConfig),
+      '--mcp-config', mcp.mcpConfig,
       '--strict-mcp-config',
       '--permission-mode', agent.permissionMode ?? defaults.permissionMode ?? 'auto',
       '--permission-prompts', 'none',
@@ -151,6 +147,8 @@ export class Chat {
       cwd: agent.cwd,
       env: { ...process.env, ...runEnv(this.config), FOREMAN_AGENT: agent.id },
       stdio: ['pipe', 'pipe', 'pipe'],
+      // Its own process group, so cancelling takes with it what it left in the background (killTree).
+      detached: true,
     });
     const prompt = unseen.map((m) => m.body).join('\n\n');
     // A claude that exits before reading its prompt must not take the server down with it.
@@ -176,7 +174,11 @@ export class Chat {
       } catch {
         return;
       }
-      if (event.type === 'result') out = event;
+      if (event.type === 'result') {
+        out = event;
+        // Answered: if it doesn't exit, it's waiting on something it left running (see limits.resultGraceSeconds).
+        if (!settleTimer) settleTimer = setTimeout(() => ((settled = true), killTree(child)), limits.resultGraceSeconds * 1000);
+      }
       if (typeof event.session_id === 'string') sessionId = event.session_id;
       if (event.type === 'rate_limit_event') this.bus.setQuota(event.rate_limit_info);
       for (const part of event.type === 'assistant' && Array.isArray(event.message?.content) ? event.message.content : []) {
@@ -193,9 +195,11 @@ export class Chat {
       lines.forEach(onLine);
     });
     child.stderr!.on('data', (d) => ((stderr += d), log.write(d)));
+    let settleTimer: NodeJS.Timeout | null = null;
+    let settled = false;
     const timeout = setTimeout(() => {
       cut = `La respuesta superó el tiempo máximo (${limits.runTimeoutMinutes} min).`;
-      child.kill('SIGTERM');
+      killTree(child);
     }, limits.runTimeoutMinutes * 60_000);
 
     let finished = false;
@@ -203,11 +207,13 @@ export class Chat {
       if (finished) return;
       finished = true;
       clearTimeout(timeout);
+      if (settleTimer) clearTimeout(settleTimer);
+      if (settled) killTree(child, 'SIGKILL');
       log.end();
       onLine(pending);
       this.child = null;
       this.current = null;
-      const ok = !cut && code === 0 && out && !out.is_error && typeof out.result === 'string';
+      const ok = !cut && (code === 0 || settled) && out && !out.is_error && typeof out.result === 'string';
       // A resumed session that fails may be gone: the next message starts afresh. A cut one is
       // fine, its transcript is saved as it goes.
       const killed = !spawnError && code === null;

@@ -138,7 +138,16 @@ export type Activity = {
 };
 /** How an agent decides when there are options (see DecisionMode in the server). */
 export type DecisionMode = 'ask' | 'safe' | 'auto';
-export type Agent = { id: string; name: string; description: string; owns: string[]; color: string; decisions?: DecisionMode };
+export type Agent = {
+  id: string;
+  name: string;
+  description: string;
+  owns: string[];
+  color: string;
+  decisions?: DecisionMode;
+  /** MCP servers it has besides Foreman's (mcpServers in foreman.json). */
+  mcp?: string[];
+};
 export type AgentStats = {
   id: string;
   open: Record<'backlog' | 'doing' | 'waiting', number>;
@@ -204,7 +213,7 @@ export type Detail = {
   explanation: Explanation | null;
   explaining: boolean;
 };
-export type View = 'board' | 'chat' | 'autopilot' | 'loop' | 'todo' | 'activity' | 'agents' | 'talk' | 'specs' | 'deploy' | 'history';
+export type View = 'board' | 'chat' | 'autopilot' | 'loop' | 'todo' | 'activity' | 'agents' | 'talk' | 'specs' | 'deploy' | 'history' | 'settings';
 
 export type LoopStatus = 'active' | 'paused' | 'done' | 'stopped';
 export type Loop = {
@@ -272,6 +281,8 @@ export const COLUMNS: { status: Column; label: string }[] = [
  */
 export function columnOf(t: Ticket, running: boolean): Column {
   if (t.status === 'backlog' && t.waitFor?.length) return 'blocked';
+  // Woken (what it waited on arrived) but not running yet: it's queued, like a new one.
+  if (t.status === 'doing' && t.wake && !running) return 'backlog';
   if (t.status === 'doing' && !running && !t.wake && t.awaiting && t.awaiting !== 'human') return 'blocked';
   return t.status;
 }

@@ -27,6 +27,7 @@ if (process.env.FAKE_CLAUDE_LOG) {
   };
   appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({
     agent: AGENT,
+    mcp: args.includes('--mcp-config') ? JSON.parse(flag('--mcp-config')).mcpServers : null,
     compactAt: process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE ?? null,
     resume: args.includes('--resume') ? flag('--resume') : null,
     allowed: list('--allowedTools'),
@@ -75,8 +76,10 @@ if (AGENT?.startsWith('hang')) {
   await new Promise(() => {});
 }
 
-// Its only server: «foreman», or «agent-bus» in a project with an agent-bus.json.
-const [[serverName, server]] = Object.entries(JSON.parse(flag('--mcp-config')).mcpServers);
+// Foreman's server: «foreman», or «agent-bus» in a project with an agent-bus.json. Others it is given are left alone.
+const servers = JSON.parse(flag('--mcp-config')).mcpServers;
+const serverName = Object.keys(servers).find((n) => n === 'foreman' || n === 'agent-bus');
+const server = servers[serverName];
 const mcp = spawn(server.command, server.args, { env: { ...process.env, ...server.env }, stdio: ['pipe', 'pipe', 'inherit'] });
 let buffer = '';
 const pending = new Map();
@@ -125,6 +128,8 @@ if (!TICKET) {
   }
 } else if (agent === 'idle') {
   result = 'No he hecho nada';
+} else if (agent?.startsWith('linger')) {
+  result = (await call('complete', { summary: 'Hecho, con un bucle en segundo plano' })).content[0].text;
 }
 mcp.kill();
 
@@ -140,3 +145,11 @@ console.log(JSON.stringify({ type: 'assistant', message: { content: [
 const windows = { five_hour: { utilization: 0.42, resetsAt: 1793238000, status: 'allowed' }, seven_day: { utilization: 0.08, resetsAt: 1793775600, status: 'allowed' } };
 console.log(JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: windows } }));
 console.log(JSON.stringify({ type: 'result', is_error: false, result, session_id: `sess-${agent}-${ticket ?? 'chat'}`, total_cost_usd: 0.01 }));
+
+// Done, but it doesn't exit: like Claude Code waiting on a command its agent left in the
+// background. The loop writes its pid so the test can check it went too.
+if (agent?.startsWith('linger')) {
+  const loop = spawn('sh', ['-c', 'while true; do sleep 1; done'], { stdio: 'ignore' });
+  if (process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ loopPid: loop.pid }) + '\n');
+  setInterval(() => {}, 1000);
+}

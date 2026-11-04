@@ -2,12 +2,13 @@ import { existsSync, readFileSync, watchFile } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, join, relative, sep } from 'node:path';
 import { Bus, BusError, DECISION_MODES, DEPLOY_STEPS, MAX_CONCURRENCY, MAX_IMAGE_BYTES, MAX_IMAGES, type DecisionMode, type DeployTarget, type Priority, type Upload } from './bus.ts';
-import { HUMAN, loadConfig } from './config.ts';
+import { agentMcpServers, HUMAN, loadConfig, type McpServer } from './config.ts';
 import { openEntry, registryPath, type Project } from './projects.ts';
 import { Chat } from './chat.ts';
 import { Dispatcher, explainTicket, probeQuota } from './dispatcher.ts';
 import { weeklyPace } from './loop.ts';
 import { listSpecs, readSpec } from './specs.ts';
+import { claudeMcpServers, mcpServerAt, setMcpServer, settingsView, testMcpServer } from './settings.ts';
 import { Setup } from './setup.ts';
 import { readTodo } from './todo.ts';
 
@@ -42,6 +43,22 @@ function readJson(req: IncomingMessage, max = MAX_BODY): Promise<any> {
  * preflight we never answer. X-Agent-Bus is what a panel loaded before the rename still sends.
  */
 const fromPanel = (req: IncomingMessage) => req.headers['x-foreman'] === '1' || req.headers['x-agent-bus'] === '1';
+
+/** A server from the panel's form: a command with its arguments and env, or a URL. */
+function formServer(v: any): McpServer {
+  const str = (x: unknown) => (typeof x === 'string' ? x.trim() : '');
+  if (str(v?.url)) return { type: v.type === 'sse' ? 'sse' : 'http', url: str(v.url) };
+  const command = str(v?.command);
+  if (!command) throw new BusError('falta el comando del servidor');
+  const args = Array.isArray(v?.args) ? v.args.map(str).filter(Boolean) : [];
+  const env: Record<string, string> = {};
+  for (const line of str(v?.env).split('\n')) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/);
+    if (m) env[m[1]] = m[2].trim();
+    else if (line.trim()) throw new BusError(`env: «${line.trim()}» no es NOMBRE=valor`);
+  }
+  return { command, ...(args.length ? { args } : {}), ...(Object.keys(env).length ? { env } : {}) };
+}
 
 const text = (v: unknown) => (typeof v === 'string' ? v : '');
 
@@ -134,7 +151,7 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
   const state = () => ({
     project: { id: project.id, name: project.name },
     projects: others(),
-    agents: config.agents.map(({ id, name, description, owns, color }) => ({ id, name, description, owns: owns ?? [], color, decisions: bus.decisionMode(id) })),
+    agents: config.agents.map((a) => ({ id: a.id, name: a.name, description: a.description, owns: a.owns ?? [], color: a.color, decisions: bus.decisionMode(a.id), mcp: Object.keys(agentMcpServers(config, a)) })),
     human: { id: HUMAN, name: 'Tú', color: config.humanColor },
     planners: config.planners,
     tickets: bus.tickets({ archived: false }),
@@ -157,6 +174,18 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
     specs: { folders: config.specs.map((d) => relative(config.root, d).split(sep).join('/') || '.') },
     blocked: opts.dispatch ? dispatcher.blocked : 'Dispatcher desactivado (--no-dispatch)',
   });
+
+  /** The Configuración tab, read from the file as it is now (it may have just been written). */
+  const settingsPage = () => {
+    let current = config;
+    try {
+      current = loadConfig(project.configPath);
+    } catch {}
+    return {
+      ...settingsView(current, project.configPath),
+      known: claudeMcpServers(current).map(({ server, ...k }) => k),
+    };
+  };
 
   const detail = (id: number) => ({
     ticket: bus.ticket(id),
@@ -228,6 +257,7 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
           turns: bus.loopTurns().map((t) => ({ ...t, turn: brief(t.ticketId), tickets: t.tickets.map(brief).filter(Boolean) })),
         });
       }
+      if (path === '/api/settings') return send(200, settingsPage());
       if (path === '/api/specs') return send(200, listSpecs(config));
       if (path === '/api/specs/file') {
         const spec = readSpec(config, url.searchParams.get('path') ?? '');
@@ -328,6 +358,30 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
       if (path === '/api/quota') {
         refreshQuota();
         return send(202, { refreshing: true });
+      }
+      if (path === '/api/settings/mcp') {
+        // Add one written in the form, import one Claude Code has, or remove one.
+        const scope = text(body.scope) || 'defaults';
+        const name = text(body.name).trim();
+        if (!name) throw new BusError('ponle un nombre al servidor');
+        let server: McpServer | null = null;
+        if (body.import) {
+          server = claudeMcpServers(config).find((k) => k.name === name)?.server ?? null;
+          if (!server) throw new BusError(`Claude Code no tiene ningún servidor «${name}»`);
+        } else if (!body.remove) server = formServer(body.server);
+        setMcpServer(project.configPath, scope, name, server);
+        changed();
+        return send(200, settingsPage());
+      }
+      if (path === '/api/settings/mcp/test') {
+        const name = text(body.name);
+        const server = body.import
+          ? claudeMcpServers(config).find((k) => k.name === name)?.server
+          : body.server
+            ? formServer(body.server)
+            : mcpServerAt(project.configPath, text(body.scope) || 'defaults', name);
+        if (!server) throw new BusError(`no encuentro el servidor «${name}»`);
+        return send(200, await testMcpServer(server, config.root));
       }
       if (path === '/api/decisions') {
         const mode = text(body.mode) as DecisionMode;

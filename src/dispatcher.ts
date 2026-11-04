@@ -3,7 +3,7 @@ import { createWriteStream, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEPLOY_FIX_STEPS, DEPLOY_STEPS, DEPLOY_TARGETS, type Bus, type DecisionMode, type DeployTarget, type Message, type RunDigest, type Ticket } from './bus.ts';
-import type { AgentConfig, Config } from './config.ts';
+import { agentMcpServers, type AgentConfig, type Config } from './config.ts';
 import { messageText, ticketText } from './format.ts';
 import { LOOP_CHECK_MS } from './loop.ts';
 
@@ -81,6 +81,28 @@ Ahora trabajas en el ticket #${ticket.id}.`;
 }
 
 /** Commands a confirmed deploy may run without the permission check stopping it. */
+/**
+ * The MCP side of a run: its --mcp-config, with Foreman's server (carrying who is calling) and the
+ * agent's own (AgentConfig.mcpServers), and what goes in --allowedTools for them. Without
+ * mcpServers it is just Foreman's, as it always was.
+ */
+export function mcpSetup(config: Config, agent: AgentConfig, mcpCommand: string[], identity: Record<string, string>) {
+  const extra = agentMcpServers(config, agent);
+  const mcpServers = { [config.mcpName]: { command: mcpCommand[0], args: mcpCommand.slice(1), env: identity }, ...extra };
+  return { mcpConfig: JSON.stringify({ mcpServers }), tools: Object.keys(mcpServers).map((name) => `mcp__${name}__*`) };
+}
+
+/**
+ * Ends a claude process together with everything it started (it runs as the leader of its own
+ * process group, see `detached` where it is spawned), so nothing it left in the background lives on.
+ */
+export function killTree(child: ChildProcess, signal: NodeJS.Signals = 'SIGTERM') {
+  try {
+    if (child.pid) return void process.kill(-child.pid, signal);
+  } catch {}
+  child.kill(signal);
+}
+
 /** Claude Code's own words when it has no account to run with. */
 const NOT_LOGGED_IN = /not logged in|please run \/login/i;
 export const LOGIN_HELP =
@@ -157,7 +179,7 @@ export class Dispatcher {
   stop() {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
-    for (const { child } of this.running.values()) child.kill('SIGTERM');
+    for (const { child } of this.running.values()) killTree(child);
   }
 
   /** Stops whatever is running on a ticket, e.g. because the person closed it. */
@@ -215,18 +237,10 @@ export class Dispatcher {
     const resuming = !!ticket.sessionId;
     const { defaults, limits } = this.config;
 
-    const mcpConfig = {
-      mcpServers: {
-        [this.config.mcpName]: {
-          command: this.mcpCommand[0],
-          args: this.mcpCommand.slice(1),
-          env: { FOREMAN_AGENT: agent.id, FOREMAN_TICKET: String(ticket.id) },
-        },
-      },
-    };
+    const mcp = mcpSetup(this.config, agent, this.mcpCommand, { FOREMAN_AGENT: agent.id, FOREMAN_TICKET: String(ticket.id) });
     // Only the deploy agent, only in a deploy the person confirmed in the panel.
     const deploy = ticket.deploy && agent.id === this.config.deployAgent ? ticket.deploy : null;
-    const allowed = [`mcp__${this.config.mcpName}__*`, ...(defaults.allowedTools ?? []), ...(agent.allowedTools ?? []), ...(deploy ? deployTools(deploy.target) : [])];
+    const allowed = [...mcp.tools, ...(defaults.allowedTools ?? []), ...(agent.allowedTools ?? []), ...(deploy ? deployTools(deploy.target) : [])];
     const disallowed = [...(defaults.disallowedTools ?? []), ...(agent.disallowedTools ?? [])].filter((r) => !deploy || !isDeployBan(r));
     const timeoutMinutes = deploy ? limits.deployTimeoutMinutes : limits.runTimeoutMinutes;
     // A deploy spends long stretches inside one command (check:deploy, the upload) without saying anything.
@@ -239,8 +253,8 @@ export class Dispatcher {
       '--verbose',
       '--name', `foreman #${ticket.id} ${agent.id}`,
       '--append-system-prompt', systemPrompt(this.config, agent, deploy ? ticket : { ...ticket, deploy: null }, this.bus.decisionMode(agent.id)),
-      '--mcp-config', JSON.stringify(mcpConfig),
-      // Only our server: the project's .mcp.json registers it too, without an identity.
+      '--mcp-config', mcp.mcpConfig,
+      // Only these servers: the project's .mcp.json registers Foreman too, without an identity.
       '--strict-mcp-config',
       '--permission-mode', agent.permissionMode ?? defaults.permissionMode ?? 'auto',
       '--permission-prompts', 'none',
@@ -260,6 +274,8 @@ export class Dispatcher {
       cwd: agent.cwd,
       env: { ...process.env, ...runEnv(this.config), FOREMAN_AGENT: agent.id, FOREMAN_TICKET: String(ticket.id) },
       stdio: ['pipe', 'pipe', 'pipe'],
+      // Its own process group, so ending the run ends what it left in the background too (killTree).
+      detached: true,
     });
     // A claude that exits before reading its prompt must not take the server down with it.
     child.stdin!.on('error', () => {});
@@ -276,6 +292,9 @@ export class Dispatcher {
     // Known from the first event, so a run cut before its result can still be resumed.
     let sessionId: string | null = null;
     let lastOutput = Date.now();
+    let settleTimer: NodeJS.Timeout | null = null;
+    /** Ended by us after its final result (see limits.resultGraceSeconds): it finished, it just didn't exit. */
+    let settled = false;
     let stderr = '';
     let pending = '';
     const onLine = (line: string) => {
@@ -286,7 +305,11 @@ export class Dispatcher {
       } catch {
         return;
       }
-      if (event.type === 'result') out = event;
+      if (event.type === 'result') {
+        out = event;
+        // Its work is done: if it doesn't exit on its own, it's waiting on something it left running.
+        if (!settleTimer) settleTimer = setTimeout(() => ((settled = true), killTree(child)), limits.resultGraceSeconds * 1000);
+      }
       if (typeof event.session_id === 'string') sessionId = event.session_id;
       addToDigest(digest, event, this.config.root);
       if (recordEvent(this.bus, run.id, event)) this.onChange();
@@ -307,8 +330,8 @@ export class Dispatcher {
     const kill = (why: string) => {
       if (cut) return;
       cut = why;
-      child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 10_000).unref();
+      killTree(child);
+      setTimeout(() => killTree(child, 'SIGKILL'), 10_000).unref();
     };
     const timeout = setTimeout(
       () => kill(`La ejecución superó el tiempo máximo (${timeoutMinutes} min).`),
@@ -324,10 +347,13 @@ export class Dispatcher {
       finished = true;
       clearTimeout(timeout);
       clearInterval(watchdog);
+      if (settleTimer) clearTimeout(settleTimer);
+      // Whatever it left in the background goes with it.
+      if (settled) killTree(child, 'SIGKILL');
       log.end();
       this.running.delete(run.id);
       onLine(pending);
-      const ok = !cut && code === 0 && out && !out.is_error;
+      const ok = !cut && (code === 0 || settled) && out && !out.is_error;
       const error = cut ?? spawnError?.message ?? (ok ? null : runError(out?.result || stderr.trim().slice(-2000) || `código de salida ${code}`));
       // A resumed session that fails may be gone; the next run starts fresh with the whole ticket.
       // A cut one is fine: the transcript is saved as it goes, so the retry carries on from there.

@@ -50,6 +50,7 @@ import { AutopilotView } from './autopilot.tsx';
 import { SpecsView } from './specs.tsx';
 import { LoopView } from './loop.tsx';
 import { NewProject } from './newproject.tsx';
+import { SettingsView } from './settings.tsx';
 import { Gallery } from './gallery.tsx';
 import { AlertList, ConversationsView, DaySummaryBar, DigestLine, ExplainBox, TicketTree, WhyLine, whyStopped } from './insights.tsx';
 
@@ -67,7 +68,7 @@ type Route = { view: View; ticket: number | null; doc: string | null };
 
 function useRoute(): [Route, (next: Partial<Route>) => void] {
   const read = (): Route => {
-    const [, view, doc, ticket] = location.hash.match(/^#\/(board|chat|autopilot|loop|todo|activity|agents|talk|specs|deploy|history)?(?:\/f\/([^/]+))?(?:\/t\/(\d+))?/) ?? [];
+    const [, view, doc, ticket] = location.hash.match(/^#\/(board|chat|autopilot|loop|todo|activity|agents|talk|specs|deploy|history|settings)?(?:\/f\/([^/]+))?(?:\/t\/(\d+))?/) ?? [];
     return { view: (view as View) || 'board', ticket: Number(ticket) || null, doc: doc && view === 'specs' ? decodeURIComponent(doc) : null };
   };
   const [route, setRoute] = useState(read);
@@ -245,6 +246,7 @@ function App() {
               ['loop', 'Loop'],
               ['deploy', 'Deploy'],
               ['history', 'Histórico'],
+              ['settings', 'Configuración'],
             ] as [View, string][]
           )
             .filter(([v]) => (v !== 'deploy' || state.deploy.agent) && (v !== 'autopilot' || state.autopilot.enabled) && (v !== 'loop' || !!state.loop?.agent) && (v !== 'specs' || !!state.specs?.folders.length))
@@ -308,6 +310,7 @@ function App() {
         {route.view === 'todo' && <TodoView state={state} version={version} open={open} request={setCreating} />}
         {route.view === 'autopilot' && <AutopilotView state={state} version={version} open={open} />}
         {route.view === 'loop' && <LoopView state={state} version={version} open={open} />}
+        {route.view === 'settings' && <SettingsView state={state} version={version} />}
         {route.view === 'specs' && <SpecsView state={state} version={version} doc={route.doc} select={(doc) => go({ doc })} />}
         {route.view === 'chat' && <ChatView state={state} version={version} />}
         {route.view === 'talk' && <ConversationsView state={state} version={version} open={open} />}
@@ -859,6 +862,11 @@ function AgentsView(props: { state: State; selected: number | null; open: (id: n
                 <span class="badge">en espera</span>
               )}
               <p class="meta">{a.description}</p>
+              {!!a.mcp?.length && (
+                <p class="meta agent-mcp" title="Servidores MCP que tiene además del de Foreman (mcpServers en foreman.json)">
+                  MCP: {a.mcp.join(', ')}
+                </p>
+              )}
               <DecisionPicker agent={a} />
               {stats && (
                 <p class="agent-stats meta">
@@ -1006,19 +1014,88 @@ function TicketDetail(props: {
         )}
       </div>
       <WhyLine reason={whyStopped(t, props.state)} long />
-      {question && question.images.length > 0 && (
-        <section class="pending-question" style={{ '--c': PEOPLE.get(question.author)?.color } as any}>
-          <div class="msg-head">
-            <Chip id={question.author} />
-            <span class="meta">te pregunta · {ago(question.createdAt)}</span>
+      <h3>Conversación <span class="meta">· lo más nuevo arriba</span></h3>
+      <div class="compose" id="compose">
+        {question?.options && (
+          <div class="options">
+            {question.options.map((o) => (
+              <button
+                disabled={busy}
+                // With something written, the option carries it: «Cambios» and what to change.
+                onClick={() => act('answer', draft.trim() ? `${o}\n\n${draft.trim()}` : o)}
+                title={draft.trim() ? `Responde «${o}» con lo que has escrito debajo` : `Responde «${o}»`}
+                key={o}
+              >
+                {o}
+              </button>
+            ))}
           </div>
-          <Gallery images={question.images} src={(i) => url(`/api/messages/${question.id}/images/${i}`)} />
-          <Markdown text={question.body} />
-          <button class="link meta" onClick={() => document.getElementById('compose')?.scrollIntoView({ behavior: 'smooth' })}>
-            Responder abajo ↓
-          </button>
-        </section>
-      )}
+        )}
+        <textarea
+          value={draft}
+          onInput={(e) => setDraft(e.currentTarget.value)}
+          placeholder={
+            t.status === 'waiting' ? 'Tu respuesta… (admite Markdown)' : t.status === 'done' ? 'Qué falta (para reabrir)…' : 'Comentario para el agente…'
+          }
+          rows={4}
+        />
+        {error && <p class="error">{error}</p>}
+        <div class="actions">
+          {t.status === 'waiting' && (
+            <button class="primary" disabled={busy || !draft.trim()} onClick={() => act('answer')}>
+              Responder
+            </button>
+          )}
+          {/* Foreman handed it back (a failed or cut run, a limit): going on is the usual answer. */}
+          {t.status === 'waiting' && question?.author === 'system' && (
+            <button
+              class={draft.trim() ? '' : 'primary'}
+              disabled={busy}
+              onClick={() => act('answer', `Sigue donde lo dejaste.${draft.trim() ? `\n\n${draft.trim()}` : ''}`)}
+              title={draft.trim() ? 'Que siga donde lo dejó, con lo que has escrito como indicación' : 'Que siga donde lo dejó'}
+            >
+              Seguir
+            </button>
+          )}
+          {(t.status === 'backlog' || t.status === 'doing') && (
+            <button disabled={busy || !draft.trim()} onClick={() => act('comment')}>
+              Comentar
+            </button>
+          )}
+          {t.status === 'done' && (
+            <button disabled={busy || !draft.trim()} onClick={() => act('reopen')}>
+              Reabrir
+            </button>
+          )}
+          {t.status !== 'done' && (
+            <button disabled={busy} onClick={() => confirm(`¿Cerrar #${t.id}?`) && act('close')}>
+              Cerrar ticket
+            </button>
+          )}
+          {t.status === 'done' && (
+            <button disabled={busy} onClick={() => act(t.archivedAt ? 'unarchive' : 'archive', '')}>
+              {t.archivedAt ? 'Devolver al tablero' : 'Archivar'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <ol class="thread">
+        {[...messages].reverse().map((m) => (
+          <li class={`msg ${m.kind} ${m.author === 'human' ? 'mine' : ''}`} style={{ '--c': PEOPLE.get(m.author)?.color } as any} key={m.id}>
+            <div class="msg-head">
+              <Chip id={m.author} />
+              <span class="meta">
+                {KIND_LABEL[m.kind] ?? m.kind} · {clock(m.createdAt)} ({ago(m.createdAt)})
+              </span>
+            </div>
+            <Markdown text={m.body} />
+            {m.images.length > 0 && <Gallery images={m.images} src={(i) => url(`/api/messages/${m.id}/images/${i}`)} />}
+          </li>
+        ))}
+        {!messages.length && <li class="meta">Sin mensajes todavía.</li>}
+      </ol>
+
       <ExplainBox detail={detail} />
 
       <div class="spec">
@@ -1092,77 +1169,6 @@ function TicketDetail(props: {
           <TicketTree ticket={t} tickets={[...props.state.tickets, ...children]} link={link} />
         </Section>
       )}
-
-      <h3>Conversación</h3>
-      <ol class="thread">
-        {messages.map((m) => (
-          <li class={`msg ${m.kind} ${m.author === 'human' ? 'mine' : ''}`} style={{ '--c': PEOPLE.get(m.author)?.color } as any} key={m.id}>
-            <div class="msg-head">
-              <Chip id={m.author} />
-              <span class="meta">
-                {KIND_LABEL[m.kind] ?? m.kind} · {clock(m.createdAt)} ({ago(m.createdAt)})
-              </span>
-            </div>
-            <Markdown text={m.body} />
-            {m.images.length > 0 && <Gallery images={m.images} src={(i) => url(`/api/messages/${m.id}/images/${i}`)} />}
-          </li>
-        ))}
-        {!messages.length && <li class="meta">Sin mensajes todavía.</li>}
-      </ol>
-
-      <div class="compose" id="compose">
-        {question?.options && (
-          <div class="options">
-            {question.options.map((o) => (
-              <button
-                disabled={busy}
-                // With something written, the option carries it: «Cambios» and what to change.
-                onClick={() => act('answer', draft.trim() ? `${o}\n\n${draft.trim()}` : o)}
-                title={draft.trim() ? `Responde «${o}» con lo que has escrito debajo` : `Responde «${o}»`}
-                key={o}
-              >
-                {o}
-              </button>
-            ))}
-          </div>
-        )}
-        <textarea
-          value={draft}
-          onInput={(e) => setDraft(e.currentTarget.value)}
-          placeholder={
-            t.status === 'waiting' ? 'Tu respuesta… (admite Markdown)' : t.status === 'done' ? 'Qué falta (para reabrir)…' : 'Comentario para el agente…'
-          }
-          rows={4}
-        />
-        {error && <p class="error">{error}</p>}
-        <div class="actions">
-          {t.status === 'waiting' && (
-            <button class="primary" disabled={busy || !draft.trim()} onClick={() => act('answer')}>
-              Responder
-            </button>
-          )}
-          {(t.status === 'backlog' || t.status === 'doing') && (
-            <button disabled={busy || !draft.trim()} onClick={() => act('comment')}>
-              Comentar
-            </button>
-          )}
-          {t.status === 'done' && (
-            <button disabled={busy || !draft.trim()} onClick={() => act('reopen')}>
-              Reabrir
-            </button>
-          )}
-          {t.status !== 'done' && (
-            <button disabled={busy} onClick={() => confirm(`¿Cerrar #${t.id}?`) && act('close')}>
-              Cerrar ticket
-            </button>
-          )}
-          {t.status === 'done' && (
-            <button disabled={busy} onClick={() => act(t.archivedAt ? 'unarchive' : 'archive', '')}>
-              {t.archivedAt ? 'Devolver al tablero' : 'Archivar'}
-            </button>
-          )}
-        </div>
-      </div>
 
       {runs.length > 0 && (
         <>
