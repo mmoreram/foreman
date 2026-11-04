@@ -35,7 +35,7 @@ Los dos son de antes del nombre: siguen con `agent-bus.json`, `.agent-bus/`, `bi
 
 - **Node 22.18 o superior.** El del sistema es viejo; `bin/foreman` busca uno en nvm, por ejemplo `/home/mmoreram/.nvm/versions/node/v22.23.3/bin`.
 - **Tests:** `bin/foreman test`, y para los tipos `npx tsc -p tsconfig.json` (con Node 22 en el `PATH`).
-- **Probar el panel:** con un `foreman.json` de prueba en el scratchpad, otro `port`, `--no-dispatch` y `FOREMAN_PROJECTS` apuntando a un fichero vacío, para no tocar el Foreman de verdad (que corre en el 4477). Mejor desde una copia del repo en el scratchpad: `serve` recompila `panel/dist/`, y el servidor de verdad lo sirve desde el disco, así que probar desde aquí cambia el panel que está usando la persona. Para verlo en el navegador: playwright-core de `/var/www/tinysearch/node_modules` con `/usr/bin/google-chrome`.
+- **Probar el panel:** con un `foreman.json` de prueba en el scratchpad, otro `port`, `--no-dispatch` y `FOREMAN_PROJECTS` apuntando a un fichero vacío, para no tocar el Foreman de verdad (que corre en el 4477). Mejor desde una copia del repo en el scratchpad: `serve` recompila `panel/dist/`, y el servidor de verdad lo sirve desde el disco, así que probar desde aquí cambia el panel que está usando la persona. Para verlo en el navegador: playwright-core de `/var/www/tinysearch/node_modules` con `/usr/bin/google-chrome`. Ojo: `--no-dispatch` no para el Chat; si la prueba le escribe (un mensaje, un formulario, una tarea del Chat), lanza un `claude` de verdad. Pon `"claudeBin"` del `foreman.json` de prueba apuntando a `test/fake-claude.mjs`.
 - **El Foreman de verdad lo arranca la persona:**
   ```bash
   /var/www/queue-panel/bin/foreman serve

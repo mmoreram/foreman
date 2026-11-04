@@ -1,3 +1,4 @@
+import { FORM_SCHEMA } from './forms.ts';
 import { createInterface } from 'node:readline';
 import { Bus, BusError, DEPLOY_STEPS, MAX_SCHEDULE_PREVIEW, STEP_STATUSES, type Schedule, type Status, type StepStatus } from './bus.ts';
 import { formatLocal, nextOccurrence } from './schedule.ts';
@@ -33,7 +34,7 @@ const schema = (properties: Record<string, unknown>, required: string[] = []) =>
  * on others (wait_for, «after»). One started before they existed doesn't: it would leave the
  * ticket to the person and start an «after» ticket early, so they are left out until it restarts.
  */
-export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?: boolean }): Tool[] {
+export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?: boolean; chatMessageId?: number }): Tool[] {
   const me = (a: Args): string => {
     const id = env.agent ?? a.as;
     if (!id) throw new BusError('falta «as»: di qué agente eres');
@@ -46,6 +47,8 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
     return Number(id);
   };
   const as = env.agent ? {} : { as: str('Tu id de agente (solo fuera del dispatcher).') };
+  // Forms need a panel that draws them: left out, like the rest of what's new, until it restarts.
+  const form = env.waits === false ? {} : { form: FORM_SCHEMA };
   const docsAgent = bus.config.docsAgent;
   const max = bus.config.limits.maxImagesPerMessage;
   const images = {
@@ -165,6 +168,7 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
           repoImages: a.images,
           parentId: env.ticketId ?? a.parent_id ?? null,
           after: a.after,
+          chatMessageId: env.chatMessageId ?? null,
         });
         const wrong = misroutes(bus.config, a.to, [a.title, a.why, a.context, ...(a.done_when ?? [])].join('\n'));
         const warning = wrong.length
@@ -198,6 +202,31 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
             },
           } satisfies Tool,
         ]),
+    ...(env.waits === false
+      ? []
+      : [
+          {
+            name: 'check_back',
+            description:
+              'Has dejado algo en marcha fuera de tu ejecución (un import largo, un build, una descarga, una propagación de DNS) y tienes que revisarlo antes de seguir. ' +
+              'El ticket duerme sin ocupar hueco y se te despierta en esta misma sesión pasados «minutes». Elige los minutos según lo que tarde (si tarda una hora, ' +
+              'revisa cada 15 o 20 min). Al despertar, mira el log o el proceso: si no ha terminado, vuelve a llamarlo; si ha terminado, sigue con el ticket. ' +
+              'Ojo: lo que lances en segundo plano normal muere al acabar tu ejecución; lánzalo con setsid nohup y su salida a un log. Después termina tu turno.',
+            inputSchema: schema(
+              {
+                ...as,
+                minutes: int(`Dentro de cuántos minutos revisar (${Bus.CHECK_BACK_MINUTES[0]}–${Bus.CHECK_BACK_MINUTES[1]}).`),
+                reason: str('Qué vas a revisar y cómo: «el import de /tmp/catalog-import.log; si ha acabado, validar el resultado y cerrar».'),
+                ticket_id: int('Por defecto, tu ticket actual.'),
+              },
+              ['minutes', 'reason'],
+            ),
+            call: (a: Args) => {
+              const t = bus.checkBack({ agent: me(a), ticketId: ticketId(a), minutes: a.minutes, reason: a.reason });
+              return `Te despierto a las ${formatLocal(Date.parse(t.wakeAt!), bus.config.timezone)}. Termina tu turno ahora.`;
+            },
+          } satisfies Tool,
+        ]),
     {
       name: 'reply',
       description:
@@ -211,7 +240,7 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
     {
       name: 'ask_human',
       description:
-        'Pregunta o pide aprobación al humano. El ticket pasa a «Esperando a ti» en su panel. ' +
+        'Pregunta o pide aprobación al humano. El ticket pasa a «Esperando a ti» en su panel. Para que haga algo él mismo (iniciar sesión, ejecutar un comando, pagar), usa task_for_human. ' +
         'Úsalo cuando tu forma de decidir dice que preguntes (la regla 4 de tu protocolo; sin él, antes de cualquier cosa irreversible o hacia fuera) ' +
         'y cuando te falte algo que solo esa persona sabe. Después termina tu turno: se te despertará con su respuesta.',
       inputSchema: schema(
@@ -223,18 +252,110 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
             items: { type: 'string' },
             description:
               'Respuestas sugeridas, que salen como botones (opcional). Para aprobar algo: por ejemplo ["Aprobar", "Cambios", "Descartar"]. ' +
-              'Si la persona escribe además un texto, te llega «opción» y el texto debajo.',
+              'Si la persona escribe además un texto, te llega «opción» y el texto debajo. Con «form», no se usan.',
           },
           images,
+          ...form,
           ticket_id: int('Por defecto, tu ticket actual.'),
         },
         ['question'],
       ),
       call: (a) => {
-        bus.askHuman({ agent: me(a), ticketId: ticketId(a), question: a.question, options: a.options, images: a.images });
+        bus.askHuman({ agent: me(a), ticketId: ticketId(a), question: a.question, options: a.options, images: a.images, form: a.form });
         return 'Pregunta enviada. Termina tu turno ahora.';
       },
     },
+    ...(env.waits === false
+      ? []
+      : [
+          {
+            name: 'task_for_human',
+            description:
+              'Pon a la persona una tarea que solo puede hacer ella: iniciar sesión en algo, pagar o renovar, crear una cuenta o una clave, ejecutar algo en su máquina, ' +
+              'comprobar algo físico. No es para decisiones ni aprobaciones (eso es ask_human). Le sale en «Mis tareas», separada del ticket, con botones «Hecho», ' +
+              '«Necesito más información» y «No puedo hacerla». Escríbela para que la haga sin preguntarte nada: pasos numerados, cada comando exacto en «commands» ' +
+              'con su carpeta y lo que debería salir, y cómo sabe que está hecha. Nunca le pidas que te pegue contraseñas, tokens ni claves: dile en qué fichero o ' +
+              'variable ponerlos, y que solo confirme. Con blocking true (por defecto) tu ticket se para hasta que la cierre: termina tu turno y te despertaremos con su ' +
+              'respuesta. Con blocking false sigues trabajando, y te llegará lo que diga cuando la cierre. Si te pregunta algo sobre ella, responde con task_reply.',
+            inputSchema: schema(
+              {
+                ...as,
+                title: str('Qué tiene que hacer, en una línea: «Inicia sesión en Firebase con tu cuenta».'),
+                why: str('Por qué hace falta y qué desbloquea: lo que no puedes hacer tú.'),
+                steps: { type: 'array', items: { type: 'string' }, description: 'Los pasos, en orden, uno por elemento, concretos (qué abrir, qué pulsar, qué escribir). Puedes usar Markdown.' },
+                commands: {
+                  type: 'array',
+                  description: 'Los comandos que tiene que ejecutar, si los hay, en el orden de los pasos. Cada uno se le muestra con un botón para copiarlo.',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      run: str('El comando exacto, listo para pegar. Varias líneas si hace falta.'),
+                      where: str('Dónde ejecutarlo: la carpeta (ruta absoluta) o «en cualquier terminal».'),
+                      expect: str('Qué debería salir si va bien, para que sepa que ha funcionado.'),
+                    },
+                    required: ['run'],
+                    additionalProperties: false,
+                  },
+                },
+                done_when: str('Cómo sabe la persona que ya está hecha: algo que pueda comprobar.'),
+                give_back: str('Qué tiene que devolverte al cerrarla, si necesitas algo (p. ej. «pega la salida del último comando»). Nunca secretos. Vacío: nada. Si son varios datos, mejor «form».'),
+                form: { ...FORM_SCHEMA, description: `Lo que tiene que rellenar para cerrarla como hecha (opcional): «Hecho» no se activa hasta que complete los campos obligatorios. ${FORM_SCHEMA.description}` },
+                blocking: { type: 'boolean', description: 'true (por defecto): tu ticket no puede seguir sin ella y se para. false: puedes seguir mientras tanto.' },
+                ticket_id: int('Por defecto, tu ticket actual.'),
+              },
+              ['title', 'why', 'steps', 'done_when'],
+            ),
+            call: (a: Args) => {
+              const spec = { agent: me(a), title: a.title, why: a.why, steps: a.steps, commands: a.commands, doneWhen: a.done_when, giveBack: a.give_back, form: a.form };
+              // From the Chat, outside any ticket: the answer comes back as a message of the person.
+              if (env.chatMessageId && !a.ticket_id) {
+                const task = bus.createChatTask({ ...spec, chatMessageId: env.chatMessageId });
+                return `Tarea T${task.id} puesta en Mis tareas. Dile a la persona en tu respuesta que la tiene ahí; cuando la cierre, te llegará como un mensaje suyo en este chat.`;
+              }
+              const task = bus.createTask({ ...spec, ticketId: ticketId(a), blocking: a.blocking });
+              return task.blocking
+                ? `Tarea T${task.id} puesta. Tu ticket espera a que la haga: termina tu turno ahora; te despertaremos con su respuesta.`
+                : `Tarea T${task.id} puesta. Puedes seguir con tu ticket; te llegará su respuesta cuando la cierre.`;
+            },
+          } satisfies Tool,
+          ...(env.chatMessageId
+            ? [
+                {
+                  name: 'chat_form',
+                  description:
+                    'Solo en el chat: añade un formulario a la respuesta que estás escribiendo, para que la persona te dé varios datos de una vez. ' +
+                    'Le sale debajo de tu respuesta; cuando lo envía, te llega como un mensaje suyo con las respuestas campo a campo. ' +
+                    'Uno por respuesta (si lo llamas otra vez, sustituye al anterior). Explica en tu respuesta para qué lo necesitas. ' +
+                    'Para una sola pregunta, pregúntala sin formulario.',
+                  inputSchema: schema({ ...as, form: FORM_SCHEMA }, ['form']),
+                  call: (a: Args) => {
+                    const f = bus.setChatForm(me(a), a.form);
+                    return `Formulario de ${f.fields.length} ${f.fields.length === 1 ? 'campo' : 'campos'} listo: saldrá debajo de tu respuesta. Termina tu turno; te llegarán sus respuestas como un mensaje.`;
+                  },
+                } satisfies Tool,
+              ]
+            : []),
+          {
+            name: 'task_reply',
+            description: 'Responde en el chat de una tarea que le pusiste a la persona, cuando te ha pedido más información. Contesta lo que pregunta, sin rodeos; si cambian los pasos, escríbelos enteros.',
+            inputSchema: schema({ ...as, task_id: int('La tarea (el número de T12).'), body: str('La respuesta.') }, ['task_id', 'body']),
+            call: (a: Args) => {
+              const task = bus.replyToTask({ agent: me(a), taskId: Number(a.task_id), body: a.body });
+              return task.blocking && task.status === 'open'
+                ? 'Enviado. Tu ticket sigue esperando a que haga la tarea: termina tu turno.'
+                : 'Enviado.';
+            },
+          } satisfies Tool,
+          {
+            name: 'task_cancel',
+            description: 'Retira una tarea que le pusiste a la persona y aún no ha cerrado: has encontrado otro camino o ya no hace falta.',
+            inputSchema: schema({ ...as, task_id: int('La tarea (el número de T12).'), reason: str('Por qué ya no hace falta.') }, ['task_id', 'reason']),
+            call: (a: Args) => {
+              bus.cancelTask({ agent: me(a), taskId: Number(a.task_id), reason: a.reason });
+              return 'Tarea retirada.';
+            },
+          } satisfies Tool,
+        ]),
     {
       name: 'ask_requester',
       description:
@@ -521,6 +642,8 @@ export function serveMcp(config: Config) {
   const env = {
     agent: fromEnv('AGENT') || undefined,
     ticketId: fromEnv('TICKET') ? Number(fromEnv('TICKET')) : undefined,
+    // Set by the Chat: the message it is answering, whose report its tickets join.
+    chatMessageId: process.env.FOREMAN_CHAT_MESSAGE ? Number(process.env.FOREMAN_CHAT_MESSAGE) : undefined,
     // Only a dispatcher from before the rename passes AGENT_BUS_*, and it predates waits too.
     waits: !(process.env.AGENT_BUS_AGENT && !process.env.FOREMAN_AGENT),
   };

@@ -65,7 +65,7 @@ export function DeployView(props: { state: State; version: number; open: (id: nu
         </div>
         {open ? (
           <button class="primary" onClick={() => props.open(open)}>
-            Ver el deploy en marcha (#{open})
+            Ver el deploy en marcha (<span class="ref">#{open}</span>)
           </button>
         ) : (
           <button class="primary big" disabled={!agent} onClick={props.start}>
@@ -87,7 +87,7 @@ export function DeployView(props: { state: State; version: number; open: (id: nu
                   <span class={`deploy-status tone-${st.tone}`}>{st.text}</span>
                   <strong>{TARGET_LABEL[d.target]}</strong>
                   <span class="meta">
-                    #{d.ticketId} · {day(d.createdAt)} · {duration(d.createdAt, d.endedAt)}
+                    <span class="ref">#{d.ticketId}</span> · {day(d.createdAt)} · {duration(d.createdAt, d.endedAt)}
                   </span>
                 </div>
                 {d.changes?.length ? (
@@ -146,7 +146,7 @@ export function DeployConfirm(props: { close: () => void; created: (id: number) 
       {!preview ? (
         <p class="meta">{error || 'Cargando…'}</p>
       ) : preview.open ? (
-        <p>Ya hay un deploy en marcha: el #{preview.open}. Espera a que acabe o ciérralo.</p>
+        <p>Ya hay un deploy en marcha: el <span class="ref">#{preview.open}</span>. Espera a que acabe o ciérralo.</p>
       ) : (
         <>
           <fieldset class="targets">
@@ -169,7 +169,7 @@ export function DeployConfirm(props: { close: () => void; created: (id: number) 
             <ul class="since">
               {preview.tickets.map((t) => (
                 <li key={t.id}>
-                  <a href={`#/deploy/t/${t.id}`}>#{t.id}</a> {t.title} <Chip id={t.owner} />{' '}
+                  <a href={`#/deploy/t/${t.id}`}><span class="ref">#{t.id}</span></a> {t.title} <Chip id={t.owner} />{' '}
                   <span class="meta">{ago(t.closedAt)}</span>
                 </li>
               ))}

@@ -119,7 +119,7 @@ function inline(text: string): ComponentChildren[] {
   const out: ComponentChildren[] = [];
   let last = 0;
   for (const m of text.matchAll(INLINE)) {
-    if (m.index! > last) out.push(text.slice(last, m.index));
+    if (m.index! > last) out.push(...refs(text.slice(last, m.index)));
     last = m.index! + m[0].length;
     if (m[2] !== undefined) out.push(<code>{m[2]}</code>);
     else if (m[3] !== undefined || m[4] !== undefined) out.push(<strong>{inline(m[3] ?? m[4])}</strong>);
@@ -137,6 +137,19 @@ function inline(text: string): ComponentChildren[] {
         ),
       );
     } else if (m[9] !== undefined) out.push(<a href={m[9]} target="_blank" rel="noopener noreferrer">{m[9]}</a>);
+  }
+  if (last < text.length) out.push(...refs(text.slice(last)));
+  return out;
+}
+
+/** «#12» in what agents write: a ticket, shown in the same colour as everywhere else. */
+function refs(text: string): ComponentChildren[] {
+  const out: ComponentChildren[] = [];
+  let last = 0;
+  for (const m of text.matchAll(/(?<![\w&#/])#\d+\b/g)) {
+    if (m.index! > last) out.push(text.slice(last, m.index));
+    out.push(<span class="ref">{m[0]}</span>);
+    last = m.index! + m[0].length;
   }
   if (last < text.length) out.push(text.slice(last));
   return out;

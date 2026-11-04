@@ -15,7 +15,10 @@ export type Ticket = {
   status: Status;
   outcome: 'done' | 'failed' | 'cancelled' | null;
   parentId: number | null;
-  awaiting: 'children' | 'requester' | 'human' | 'tickets' | null;
+  awaiting: 'children' | 'requester' | 'human' | 'tickets' | 'task' | 'timer' | null;
+  /** With awaiting «timer»: when it wakes to check again, and what. */
+  wakeAt?: string | null;
+  checkBack?: string | null;
   /** Other open tickets it waits on (wait_for, or «after» when it was opened). */
   waitFor?: number[];
   wake: boolean;
@@ -41,8 +44,24 @@ export type Message = {
   options: string[] | null;
   step: Step | null;
   images: Attachment[];
+  form?: Form | null;
+  answers?: FormAnswers | null;
   createdAt: string;
 };
+/** A form an agent asks the person to fill in (see src/forms.ts). */
+export type FormField = {
+  id: string;
+  label: string;
+  type: 'text' | 'textarea' | 'number' | 'date' | 'email' | 'url' | 'boolean' | 'select' | 'multiselect';
+  help: string;
+  required: boolean;
+  options: string[];
+  default: FormValue | null;
+  placeholder: string;
+};
+export type FormValue = string | number | boolean | string[];
+export type Form = { title: string; submit: string; fields: FormField[] };
+export type FormAnswers = Record<string, FormValue | null>;
 /** An image on a ticket or a message. `source` is the repo path an agent attached it from. */
 export type Attachment = { name: string; type: string; size: number; source?: string };
 export type Weekday = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
@@ -157,7 +176,60 @@ export type AgentStats = {
   lastRunAt: string | null;
 };
 export type RunningRun = { runId: number; ticketId: number; agent: string; startedAt: string };
-export type ProjectSummary = { id: string; name: string; waiting: number; running: number };
+export type ProjectSummary = { id: string; name: string; waiting: number; tasks?: number; running: number };
+export type ReportResult = { summary: string; files: string[]; verified: string; pending: string } | { text: string };
+export type ReportTicket = {
+  id: number;
+  title: string;
+  owner: string;
+  from: string;
+  status: Status;
+  outcome: 'done' | 'failed' | 'cancelled' | null;
+  parentId: number | null;
+  depth: number;
+  createdAt: string;
+  updatedAt: string;
+  runs: number;
+  result: ReportResult | null;
+};
+export type Report = {
+  id: number;
+  origin: 'chat' | 'ticket';
+  title: string;
+  request: string;
+  status: 'open' | 'ready';
+  createdAt: string;
+  readyAt: string | null;
+  seenAt: string | null;
+  tickets: ReportTicket[];
+  tasks: HumanTask[];
+};
+export type TaskStatus = 'open' | 'done' | 'cant' | 'cancelled';
+export type TaskMessage = { id: number; taskId: number; author: string; kind: 'question' | 'answer' | 'note' | 'system'; body: string; createdAt: string };
+export type HumanTask = {
+  id: number;
+  /** Null for a task the Chat gave. */
+  ticketId: number | null;
+  ticketTitle: string;
+  chatAgent?: string | null;
+  agent: string;
+  title: string;
+  why: string;
+  steps: string[];
+  commands: { run: string; where: string; expect: string }[];
+  doneWhen: string;
+  giveBack: string;
+  form?: Form | null;
+  answers?: FormAnswers | null;
+  blocking: boolean;
+  status: TaskStatus;
+  resolution: string | null;
+  asking: boolean;
+  createdAt: string;
+  resolvedAt: string | null;
+  updatedAt: string;
+  messages?: TaskMessage[];
+};
 export type State = {
   project: { id: string; name: string };
   /** Every project the panel serves, this one included. */
@@ -179,6 +251,10 @@ export type State = {
   today: DaySummary;
   alerts: Alert[];
   questions: Record<number, { text: string; at: string; author: string; messageId: number; images: number }>;
+  /** Open tasks for the person. Missing from a server not yet restarted. */
+  tasks?: { open: number; asking: number };
+  /** Ready reports not opened yet. Missing from a server not yet restarted. */
+  reports?: { unseen: number; latest: { id: number; title: string } | null };
   deploy: { agent: string | null; open: number | null; steps: string[] };
   /** How many tickets are in the history. */
   archived: number;
@@ -187,9 +263,9 @@ export type State = {
   loop?: { agent: string; status: LoopStatus | null } | null;
   /** Spec folders from the project root; empty hides the tab. Missing from a server not yet restarted. */
   specs?: { folders: string[] };
-  chat: { agent: string | null; running: { agent: string; startedAt: string; steps: string[] } | null };
+  chat: { agent: string | null; running: { agent: string; startedAt: string; steps: string[] } | null; unread?: number };
 };
-export type ChatMessage = { id: number; agent: string; author: string; body: string; steps: string[]; error: boolean; at: string };
+export type ChatMessage = { id: number; agent: string; author: string; body: string; steps: string[]; error: boolean; at: string; form?: Form | null; answers?: FormAnswers | null };
 export type DaySummary = {
   opened: number;
   closed: number;
@@ -212,8 +288,9 @@ export type Detail = {
   runs: Run[];
   explanation: Explanation | null;
   explaining: boolean;
+  tasks?: HumanTask[];
 };
-export type View = 'board' | 'chat' | 'autopilot' | 'loop' | 'todo' | 'activity' | 'agents' | 'talk' | 'specs' | 'deploy' | 'history' | 'settings';
+export type View = 'board' | 'tasks' | 'reports' | 'chat' | 'autopilot' | 'loop' | 'todo' | 'activity' | 'agents' | 'talk' | 'specs' | 'deploy' | 'history' | 'settings';
 
 export type LoopStatus = 'active' | 'paused' | 'done' | 'stopped';
 export type Loop = {
@@ -434,4 +511,24 @@ export function useTheme(): [Theme, () => void] {
   }, [theme]);
   const next = () => setTheme((t) => (t === 'auto' ? 'dark' : t === 'dark' ? 'light' : 'auto'));
   return [theme, next];
+}
+
+/** The right half of the screen, for what was picked in a list (a task, a report). */
+export function SidePanel(props: { title: string; close: () => void; children: preact.ComponentChildren }) {
+  useEffect(() => {
+    const esc = (e: KeyboardEvent) => e.key === 'Escape' && !document.querySelector('aside.detail') && props.close();
+    document.addEventListener('keydown', esc);
+    return () => document.removeEventListener('keydown', esc);
+  }, [props.close]);
+  return (
+    <aside class="side-panel">
+      <div class="detail-head">
+        <h2>{props.title}</h2>
+        <button onClick={props.close} aria-label="Cerrar">
+          ×
+        </button>
+      </div>
+      {props.children}
+    </aside>
+  );
 }

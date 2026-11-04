@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { Markdown } from './markdown.tsx';
+import { FormAnswersView, FormFields, missingText, useForm, withoutJson } from './form.tsx';
 import { ago, api, BASE, Chip, clock, duration, PEOPLE, type ChatMessage, type State } from './shared.tsx';
 
 /** The person's direct chat with the orchestrator, outside the tickets. */
@@ -29,6 +30,14 @@ export function ChatView(props: { state: State; version: number }) {
     } catch {}
   }, [draft]);
   useEffect(() => input.current?.focus(), []);
+  // Looking at the chat is reading it (not while the tab is in the background).
+  const unread = state.chat.unread ?? 0;
+  useEffect(() => {
+    const read = () => !document.hidden && unread > 0 && api('/api/chat/read', {}).catch(() => {});
+    read();
+    document.addEventListener('visibilitychange', read);
+    return () => document.removeEventListener('visibilitychange', read);
+  }, [unread]);
   // Stay at the bottom, like any messaging app.
   useLayoutEffect(() => end.current?.scrollIntoView({ block: 'end' }), [messages?.length, running?.steps.length, !!running]);
 
@@ -107,7 +116,8 @@ export function ChatView(props: { state: State; version: number }) {
                   {clock(m.at)} ({ago(m.at)}){queued.includes(m) ? ' · lo leerá al terminar' : ''}
                 </span>
               </div>
-              {m.error ? <p class="meta">No ha podido responder: {m.body}</p> : <Markdown text={m.body} />}
+              {m.error ? <p class="meta">No ha podido responder: {m.body}</p> : <Markdown text={m.author === 'human' ? withoutJson(m.body) : m.body} />}
+              {m.form && (m.answers ? <FormAnswersView form={m.form} answers={m.answers} /> : <ChatForm message={m} onSent={setMessages} />)}
               {m.steps.length > 0 && <Steps steps={m.steps} />}
             </div>
           ),
@@ -166,6 +176,38 @@ export function ChatView(props: { state: State; version: number }) {
         </button>
       </form>
     </main>
+  );
+}
+
+/** A form the Chat put on its answer: sent, it reaches the Chat as your message. */
+function ChatForm(props: { message: ChatMessage; onSent: (messages: ChatMessage[]) => void }) {
+  const m = props.message;
+  const form = useForm(m.form, m.id);
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const submit = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      props.onSent(await api<ChatMessage[]>(`/api/chat/${m.id}/form`, { form: form.values, body: note }));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div class="form-box chat-form">
+      <FormFields form={m.form!} values={form.values} set={form.set} disabled={busy} />
+      <textarea rows={2} value={note} placeholder="Una nota (opcional)" disabled={busy} onInput={(e) => setNote(e.currentTarget.value)} />
+      {error && <p class="error">{error}</p>}
+      <div class="actions">
+        <button class="primary" disabled={busy || form.missing.length > 0} title={missingText(form.missing) || undefined} onClick={submit}>
+          {m.form!.submit || 'Enviar'}
+        </button>
+      </div>
+    </div>
   );
 }
 

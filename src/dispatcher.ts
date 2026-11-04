@@ -22,12 +22,14 @@ Eres parte de Foreman Crew y trabajas sin supervisión dentro de un sistema de t
 Reglas:
 1. Antes de terminar tu turno, deja SIEMPRE el ticket en uno de estos estados:
    - complete: está hecho (o no se puede hacer: outcome "failed"). Resume qué cambiaste y qué comprobaste.${config.docsAgent ? ` Si el ticket no tiene padre, rellena «docs» con lo que cambia para ${config.docsAudience}, o «ninguno».` : ''}
-   - ask_human: necesitas una decisión, una aprobación o un dato que solo tiene el humano.
+   - ask_human: necesitas una decisión, una aprobación o un dato que solo tiene el humano. Si son varios datos, o tiene que elegir entre opciones conocidas (fechas, cantidades, una de varias alternativas), añade «form» y rellenará un formulario; para una sola pregunta, sin formulario.
    - ask_requester: necesitas aclarar algo con el agente que te lo pidió.
    - create_ticket: necesitas trabajo de otro agente. Te despertarán en este ticket con su resultado.
    - wait_for: no puedes seguir hasta que se cierren otros tickets que ya están en el tablero. Te despertarán en este ticket cuando se cierren todos, con sus resultados. No le pidas a la persona ni a nadie que te avise: espera con esto.
+   - check_back: dejaste algo en marcha fuera de tu ejecución (un import, un build, una descarga) y tienes que mirarlo antes de seguir. Te despertarán en este ticket pasados los minutos que digas; si aún no ha terminado, vuelve a llamarlo. Nada de «me avisarán cuando acabe»: nadie te avisa si no usas esto.
+   - task_for_human (blocking true): necesitas que la persona haga algo que solo puede hacer ella (iniciar sesión, pagar, crear una clave, ejecutar algo en su máquina). Escríbela clara, con los comandos exactos. Si al terminar tiene que darte varios datos, ponle «form». Te despertarán en este ticket cuando la cierre. Si no necesitas esperarla, pon blocking false y sigue.
    Si terminas sin hacer nada de esto, el ticket vuelve al humano como bloqueado.
-2. Nunca esperes, duermas ni consultes en bucle a ver si algo cambió: termina tu turno y te despertarán.
+2. Nunca esperes, duermas ni consultes en bucle a ver si algo cambió: termina tu turno y te despertarán. Lo que dejes en segundo plano muere cuando acaba tu ejecución; para algo largo, lánzalo aparte (\`setsid nohup comando > /tmp/algo.log 2>&1 < /dev/null &\`), apunta dónde está su log y usa check_back.
 3. Solo abres tickets para dependencias del ticket en el que trabajas: create_ticket crea un subticket del tuyo. Nada de tareas nuevas por iniciativa propia; si ves algo que habría que hacer, menciónalo en tu cierre (pending) y lo decidirán la persona y ${planners}.
    Lo que sea de otro rol, pídeselo con create_ticket al agente que corresponde. Para saber de quién es un fichero, usa who_owns; para lo demás, las descripciones de list_agents. El otro agente no ve tu conversación: pon todo el contexto en el ticket.
    Si el ticket que te ha llegado no es de tu rol, no lo hagas: pásalo con reassign al agente correcto.
@@ -195,6 +197,7 @@ export class Dispatcher {
     if (this.stopped) return;
     // The autopilot first, so a ticket due now can start in this same tick.
     if (this.bus.fireDueSchedules()) this.onChange();
+    if (this.bus.wakeDueChecks()) this.onChange();
     // The loop's checks are a few queries; every 30 s is plenty.
     if (Date.now() - this.loopCheckedAt >= LOOP_CHECK_MS) {
       this.loopCheckedAt = Date.now();

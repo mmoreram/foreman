@@ -146,7 +146,7 @@ export function AutopilotView(props: { state: State; version: number; open: (id:
                   <span>
                     Último:{' '}
                     <button class="link" onClick={() => openTicket(s.lastTicket!.id)}>
-                      #{s.lastTicket.id}
+                      <span class="ref">#{s.lastTicket.id}</span>
                     </button>{' '}
                     ({STATUS_LABEL[s.lastTicket.status]})
                   </span>
@@ -272,7 +272,7 @@ function Runs(props: { id: number; timezone: string; version: number; open: (id:
             <>
               {' '}
               <button class="link" onClick={() => props.open(r.ticketId!)}>
-                #{r.ticketId}
+                <span class="ref">#{r.ticketId}</span>
               </button>
             </>
           )}
@@ -447,7 +447,7 @@ function Occurrence(props: { o: CalendarOccurrence; s: Schedule; compact: boolea
             <>
               {' '}
               <button class="link" onClick={() => props.open(o.ticketId!)}>
-                #{o.ticketId}
+                <span class="ref">#{o.ticketId}</span>
               </button>
             </>
           )}

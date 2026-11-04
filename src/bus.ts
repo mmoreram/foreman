@@ -6,6 +6,7 @@ import { canMessage, HUMAN, type Config } from './config.ts';
 import {
   addDays, describeWhen, formatLocal, isDate, localDate, nextOccurrence, normalizeWhen, occurrencesBetween, ScheduleError, shortLocalDate, startOfLocalDay, zonedToUtc, type When,
 } from './schedule.ts';
+import { checkAnswers, formatAnswers, normalizeForm, type Form, type FormAnswers } from './forms.ts';
 import { findTodo, markTodoDone, readTodo, type TodoRef } from './todo.ts';
 import {
   budgetBlock, LOOP_DEFAULTS, LOOP_FAILURES_IN_A_ROW, LOOP_MIN_GAP_MS, LOOP_QUOTA_FRESH_MS, LOOP_STALLED_TURNS, LOOP_WAIT_DEFAULT_MIN, LOOP_WAIT_RANGE_MIN, weeklyPace,
@@ -15,7 +16,7 @@ import {
 export type Status = 'backlog' | 'doing' | 'waiting' | 'done';
 export type Outcome = 'done' | 'failed' | 'cancelled';
 /** What a `doing` ticket is waiting on while no agent runs it. `waiting` tickets always wait on the human. */
-export type Awaiting = 'children' | 'requester' | 'human' | 'tickets';
+export type Awaiting = 'children' | 'requester' | 'human' | 'tickets' | 'task' | 'timer';
 /**
  * How an agent decides when there are options: «ask» asks the person every time; «safe» takes the
  * option it recommends except for anything irreversible or outward (the default, as it always
@@ -61,6 +62,8 @@ export type NewTicket = {
   parentId?: number | null;
   /** Tickets that have to close first: until then the dispatcher leaves it in the backlog. */
   after?: number[];
+  /** The Chat message this ticket was opened for: it goes into that message's report. */
+  chatMessageId?: number | null;
 };
 
 /** The standard close-out: what was done, where, how it was checked and what's left. */
@@ -177,6 +180,10 @@ export type Ticket = {
    * start, one in doing sleeps. When the last of them closes, it is cleared and the ticket goes on.
    */
   waitFor: number[];
+  /** With awaiting «timer»: when it wakes to check on something again (check_back). */
+  wakeAt: string | null;
+  /** What it said it would check when it wakes. */
+  checkBack: string | null;
   sessionId: string | null;
   runsSinceHuman: number;
   reassigns: number;
@@ -196,6 +203,10 @@ export type Message = {
   step: Step | null;
   /** Images an agent attached, in order. */
   images: Attachment[];
+  /** On a question: the form the agent asked the person to fill in. */
+  form: Form | null;
+  /** On the answer to a form: what the person sent, checked. */
+  answers: FormAnswers | null;
   createdAt: string;
 };
 
@@ -383,9 +394,128 @@ export type AgentStats = {
  * A message in the person's direct chat with an agent, outside the tickets. `author` is the
  * person, the agent, or 'system' for markers such as «conversación nueva».
  */
-export type ChatMessage = { id: number; agent: string; author: string; body: string; steps: string[]; error: boolean; at: string };
+/**
+ * A task for the person (Mis tareas): something only they can do (log in, pay, run something on
+ * their machine, check something physical), with a clear spec. Not a decision: those are ask_human.
+ * «blocking» ones put the agent's ticket to sleep until the person closes them.
+ */
+export type TaskStatus = 'open' | 'done' | 'cant' | 'cancelled';
+export type TaskCommand = { run: string; where: string; expect: string };
+export type TaskSpec = {
+  why: string;
+  steps: string[];
+  commands: TaskCommand[];
+  /** How the person knows it's done. */
+  doneWhen: string;
+  /** What they have to send back when they close it (e.g. «pega la salida»); empty: nothing. */
+  giveBack: string;
+  /** Fields to fill in to close it as done; null: none. */
+  form: Form | null;
+};
+export type HumanTask = TaskSpec & {
+  id: number;
+  /** The ticket it came from; null for one the Chat gave. */
+  ticketId: number | null;
+  ticketTitle: string;
+  /** Set on tasks from the Chat: its agent, who gets the answer as a message. */
+  chatAgent: string | null;
+  agent: string;
+  title: string;
+  blocking: boolean;
+  status: TaskStatus;
+  /** The person's note on done, their reason on «no puedo», the agent's on cancel. */
+  resolution: string | null;
+  /** The person asked something and the agent hasn't answered yet. */
+  asking: boolean;
+  /** What they filled in the task's form when they closed it. */
+  answers: FormAnswers | null;
+  createdAt: string;
+  resolvedAt: string | null;
+  updatedAt: string;
+};
+export type TaskMessage = { id: number; taskId: number; author: string; kind: 'question' | 'answer' | 'note' | 'system'; body: string; createdAt: string };
+/** What an agent sends to create a task. */
+export type NewTask = {
+  agent: string;
+  ticketId: number;
+  title: string;
+  why: string;
+  steps: unknown;
+  commands?: unknown;
+  doneWhen: string;
+  giveBack?: string;
+  form?: unknown;
+  blocking?: boolean;
+};
+
+/**
+ * A report: what the agents did for one request of the person, once all of it has closed. Either
+ * what the Chat opened for one message (origin «chat»), or a ticket the person opened that was
+ * split into subtickets (origin «ticket»). Its content is read live from the tickets.
+ */
+export type ReportStatus = 'open' | 'ready';
+export type ReportResult = { summary: string; files: string[]; verified: string; pending: string } | { text: string };
+export type ReportTicket = {
+  id: number;
+  title: string;
+  owner: string;
+  from: string;
+  status: Status;
+  outcome: Outcome | null;
+  parentId: number | null;
+  depth: number;
+  createdAt: string;
+  updatedAt: string;
+  runs: number;
+  result: ReportResult | null;
+};
+export type Report = {
+  id: number;
+  origin: 'chat' | 'ticket';
+  title: string;
+  request: string;
+  status: ReportStatus;
+  createdAt: string;
+  readyAt: string | null;
+  seenAt: string | null;
+  tickets: ReportTicket[];
+  /** Open tasks for the person from those tickets. */
+  tasks: HumanTask[];
+};
+
+export type ChatMessage = {
+  id: number;
+  agent: string;
+  author: string;
+  body: string;
+  steps: string[];
+  error: boolean;
+  at: string;
+  /** A form the agent put on its answer (chat_form), and what the person sent on it. */
+  form: Form | null;
+  answers: FormAnswers | null;
+};
 
 export class BusError extends Error {}
+
+/** The columns of human_tasks, for creating it and for rebuilding it (see migrateTasks). */
+const TASK_COLUMNS = `
+  id INTEGER PRIMARY KEY,
+  ticket_id INTEGER REFERENCES tickets(id),
+  chat_agent TEXT,
+  chat_message_id INTEGER,
+  agent TEXT NOT NULL,
+  title TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  blocking INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'open',
+  resolution TEXT,
+  asking INTEGER NOT NULL DEFAULT 0,
+  answers TEXT,
+  created_at TEXT NOT NULL,
+  resolved_at TEXT,
+  updated_at TEXT NOT NULL
+`;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS tickets (
@@ -490,6 +620,46 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
   note TEXT
 );
 CREATE INDEX IF NOT EXISTS schedule_runs_schedule ON schedule_runs(schedule_id, id);
+CREATE TABLE IF NOT EXISTS human_tasks (
+  id INTEGER PRIMARY KEY,
+  ticket_id INTEGER REFERENCES tickets(id),
+  chat_agent TEXT,
+  chat_message_id INTEGER,
+  agent TEXT NOT NULL,
+  title TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  blocking INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'open',
+  resolution TEXT,
+  asking INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  resolved_at TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS human_tasks_ticket ON human_tasks(ticket_id);
+CREATE TABLE IF NOT EXISTS task_messages (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES human_tasks(id),
+  author TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS task_messages_task ON task_messages(task_id, id);
+CREATE TABLE IF NOT EXISTS reports (
+  id INTEGER PRIMARY KEY,
+  origin TEXT NOT NULL,
+  chat_message_id INTEGER,
+  title TEXT NOT NULL,
+  request TEXT NOT NULL,
+  roots TEXT NOT NULL DEFAULT '[]',
+  intake_done INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT NOT NULL,
+  ready_at TEXT,
+  seen_at TEXT
+);
+CREATE INDEX IF NOT EXISTS reports_chat ON reports(chat_message_id);
 CREATE TABLE IF NOT EXISTS loop_turns (
   id INTEGER PRIMARY KEY,
   ticket_id INTEGER,
@@ -531,6 +701,8 @@ function toTicket(r: Record<string, any>): Ticket {
     wake: !!r.wake,
     awaiting: r.awaiting,
     waitFor: r.wait_for ? JSON.parse(r.wait_for) : [],
+    wakeAt: r.wake_at ?? null,
+    checkBack: r.check_back ?? null,
     sessionId: r.session_id,
     runsSinceHuman: r.runs_since_human,
     reassigns: r.reassigns,
@@ -538,6 +710,54 @@ function toTicket(r: Record<string, any>): Ticket {
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
+}
+
+function toTask(r: Record<string, any>): HumanTask {
+  return {
+    id: Number(r.id),
+    ticketId: r.ticket_id == null ? null : Number(r.ticket_id),
+    ticketTitle: r.ticket_title ?? '',
+    chatAgent: r.chat_agent ?? null,
+    agent: r.agent,
+    title: r.title,
+    // Tasks from before forms have none in their spec.
+    ...({ form: null, ...JSON.parse(r.spec) } as TaskSpec),
+    blocking: !!r.blocking,
+    status: r.status,
+    resolution: r.resolution ?? null,
+    asking: !!r.asking,
+    answers: r.answers ? JSON.parse(r.answers) : null,
+    createdAt: r.created_at,
+    resolvedAt: r.resolved_at ?? null,
+    updatedAt: r.updated_at,
+  };
+}
+
+const TASK_LIMITS = { steps: 30, commands: 20, openPerTicket: 5 };
+
+/** Checks what an agent sends: a task the person can do without asking anything first. */
+function normalizeTask(input: NewTask): { title: string; spec: TaskSpec } {
+  const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+  const title = text(input.title);
+  if (!title) throw new BusError('falta «title»: qué tiene que hacer la persona, en una línea');
+  const why = text(input.why);
+  if (!why) throw new BusError('falta «why»: por qué hace falta y para qué la necesitas');
+  if (!Array.isArray(input.steps)) throw new BusError('falta «steps»: los pasos, en orden, uno por elemento');
+  const steps = input.steps.map(text).filter(Boolean);
+  if (!steps.length) throw new BusError('falta «steps»: los pasos, en orden, uno por elemento');
+  if (steps.length > TASK_LIMITS.steps) throw new BusError(`como mucho ${TASK_LIMITS.steps} pasos: si es más, divídela en varias tareas`);
+  if (input.commands != null && !Array.isArray(input.commands)) throw new BusError('«commands» tiene que ser una lista');
+  const commands = ((input.commands as unknown[] | undefined) ?? []).map((c, i) => {
+    const o = (c && typeof c === 'object' ? c : {}) as Record<string, unknown>;
+    const run = typeof o.run === 'string' ? o.run.replace(/\s+$/, '') : '';
+    if (!run.trim()) throw new BusError(`commands[${i}]: falta «run», el comando exacto`);
+    return { run, where: text(o.where), expect: text(o.expect) };
+  });
+  if (commands.length > TASK_LIMITS.commands) throw new BusError(`como mucho ${TASK_LIMITS.commands} comandos`);
+  const doneWhen = text(input.doneWhen);
+  if (!doneWhen) throw new BusError('falta «done_when»: cómo sabe la persona que ya está hecha');
+  const form = input.form == null ? null : normalizeForm(input.form);
+  return { title, spec: { why, steps, commands, doneWhen, giveBack: text(input.giveBack), form } };
 }
 
 function toMessage(r: Record<string, any>): Message {
@@ -550,6 +770,8 @@ function toMessage(r: Record<string, any>): Message {
     options: r.options ? JSON.parse(r.options) : null,
     step: r.kind === 'step' && r.meta ? JSON.parse(r.meta) : null,
     images: r.attachments ? JSON.parse(r.attachments) : [],
+    form: r.kind === 'question' && r.meta ? (JSON.parse(r.meta).form ?? null) : null,
+    answers: r.kind === 'answer' && r.meta ? (JSON.parse(r.meta).answers ?? null) : null,
     createdAt: r.created_at,
   };
 }
@@ -681,7 +903,45 @@ export class Bus {
     if (!runColumns.has('digest')) this.db.exec('ALTER TABLE runs ADD COLUMN digest TEXT');
     if (!columns.has('priority')) this.db.exec("ALTER TABLE tickets ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'");
     if (!columns.has('wait_for')) this.db.exec('ALTER TABLE tickets ADD COLUMN wait_for TEXT');
+    if (!columns.has('wake_at')) this.db.exec('ALTER TABLE tickets ADD COLUMN wake_at TEXT');
+    if (!columns.has('check_back')) this.db.exec('ALTER TABLE tickets ADD COLUMN check_back TEXT');
+    if (!columns.has('report_id')) this.db.exec('ALTER TABLE tickets ADD COLUMN report_id INTEGER');
+    if (!columns.has('check_backs')) this.db.exec('ALTER TABLE tickets ADD COLUMN check_backs INTEGER NOT NULL DEFAULT 0');
     this.migrateSearch();
+    this.migrateTasks();
+    const taskColumns = new Set(this.db.prepare('PRAGMA table_info(human_tasks)').all().map((c) => c.name));
+    if (!taskColumns.has('answers')) this.db.exec('ALTER TABLE human_tasks ADD COLUMN answers TEXT');
+    const chatColumns = new Set(this.db.prepare('PRAGMA table_info(chat)').all().map((c) => c.name));
+    if (!chatColumns.has('form')) this.db.exec('ALTER TABLE chat ADD COLUMN form TEXT');
+    if (!chatColumns.has('answers')) this.db.exec('ALTER TABLE chat ADD COLUMN answers TEXT');
+  }
+
+  /**
+   * Tasks from the Chat have no ticket. The first version of the table required one, and SQLite
+   * can't drop a NOT NULL: the table is rebuilt once, keeping every task and message.
+   */
+  private migrateTasks() {
+    const needs = () => this.db.prepare('PRAGMA table_info(human_tasks)').all().some((c) => c.name === 'ticket_id' && Number(c.notnull) === 1);
+    if (!needs()) return;
+    this.db.exec('PRAGMA foreign_keys = OFF');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (needs()) {
+        this.db.exec(`
+          CREATE TABLE human_tasks_new (${TASK_COLUMNS});
+          INSERT INTO human_tasks_new (id, ticket_id, agent, title, spec, blocking, status, resolution, asking, created_at, resolved_at, updated_at)
+            SELECT id, ticket_id, agent, title, spec, blocking, status, resolution, asking, created_at, resolved_at, updated_at FROM human_tasks;
+          DROP TABLE human_tasks;
+          ALTER TABLE human_tasks_new RENAME TO human_tasks;
+          CREATE INDEX IF NOT EXISTS human_tasks_ticket ON human_tasks(ticket_id);`);
+      }
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    } finally {
+      this.db.exec('PRAGMA foreign_keys = ON');
+    }
   }
 
   /**
@@ -1128,15 +1388,48 @@ export class Bus {
         steps: r.steps ? JSON.parse(String(r.steps)) : [],
         error: !!r.error,
         at: String(r.created_at),
+        form: r.form ? JSON.parse(String(r.form)) : null,
+        answers: r.answers ? JSON.parse(String(r.answers)) : null,
       }));
   }
 
-  addChat(input: { agent: string; author: string; body: string; steps?: string[]; error?: boolean }): number {
+  addChat(input: { agent: string; author: string; body: string; steps?: string[]; error?: boolean; form?: Form | null }): number {
     if (!input.body.trim()) throw new BusError('el mensaje está vacío');
     const r = this.db
-      .prepare('INSERT INTO chat (agent, author, body, steps, error, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(input.agent, input.author, input.body, input.steps?.length ? JSON.stringify(input.steps) : null, input.error ? 1 : 0, now());
+      .prepare('INSERT INTO chat (agent, author, body, steps, error, form, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(input.agent, input.author, input.body, input.steps?.length ? JSON.stringify(input.steps) : null, input.error ? 1 : 0, input.form ? JSON.stringify(input.form) : null, now());
     return Number(r.lastInsertRowid);
+  }
+
+  /**
+   * The Chat puts a form on the answer it is writing (chat_form). Its MCP server runs in another
+   * process, so it waits here until the answer is saved (takeChatForm). One per answer: a second
+   * replaces the first.
+   */
+  setChatForm(agent: string, form: unknown): Form {
+    const f = normalizeForm(form);
+    this.setSetting(`chatForm:${agent}`, JSON.stringify(f));
+    return f;
+  }
+
+  takeChatForm(agent: string): Form | null {
+    const raw = this.setting(`chatForm:${agent}`);
+    if (raw === null) return null;
+    this.db.prepare('DELETE FROM settings WHERE key = ?').run(`chatForm:${agent}`);
+    return JSON.parse(raw);
+  }
+
+  /** The person sends a Chat form: it is kept on that answer, and reaches the Chat as their message. */
+  answerChatForm(input: { agent: string; messageId: number; form: unknown; note?: string }): ChatMessage {
+    return this.tx(() => {
+      const m = this.chat(input.agent, 1000).find((x) => x.id === input.messageId);
+      if (!m?.form) throw new BusError('ese mensaje del Chat no tiene formulario');
+      if (m.answers) throw new BusError('ya enviaste ese formulario');
+      const answers = checkAnswers(m.form, input.form);
+      this.db.prepare('UPDATE chat SET answers = ? WHERE id = ?').run(JSON.stringify(answers), m.id);
+      this.addChat({ agent: input.agent, author: HUMAN, body: formatAnswers(m.form, answers, input.note ?? '') });
+      return { ...m, answers };
+    });
   }
 
   /**
@@ -1157,6 +1450,25 @@ export class Bus {
 
   markChatSeen(agent: string, id: number) {
     this.setSetting(`chatSeen:${agent}`, String(id));
+  }
+
+  /**
+   * How many of the agent's chat answers the person hasn't read. The first time (before this
+   * existed) everything counts as read.
+   */
+  chatUnread(agent: string): number {
+    const read = this.setting(`chatRead:${agent}`);
+    if (read === null) {
+      this.markChatRead(agent);
+      return 0;
+    }
+    return Number(this.db.prepare("SELECT COUNT(*) AS n FROM chat WHERE agent = ? AND id > ? AND author NOT IN (?, 'system')").get(agent, Number(read), HUMAN)?.n ?? 0);
+  }
+
+  /** The person has read the chat up to now. */
+  markChatRead(agent: string) {
+    const last = Number(this.db.prepare('SELECT MAX(id) AS id FROM chat WHERE agent = ?').get(agent)?.id ?? 0);
+    this.setSetting(`chatRead:${agent}`, String(last));
   }
 
   /** The Claude session the chat resumes, so the agent remembers the conversation. */
@@ -1887,6 +2199,51 @@ export class Bus {
     });
   }
 
+  /** Minutes a check_back can wait, at least and at most. */
+  static readonly CHECK_BACK_MINUTES: [number, number] = [2, 240];
+
+  /**
+   * The owner of a ticket in progress left something running outside its run (an import, a build,
+   * a propagation) and has to look at it later before going on. The ticket sleeps without a run
+   * slot and wakes in the same session after `minutes`.
+   */
+  checkBack(input: { agent: string; ticketId: number; minutes: unknown; reason: string }, nowMs = Date.now()): Ticket {
+    return this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      this.assertOwner(t, input.agent);
+      if (t.status !== 'doing') throw new BusError(`solo puedes programar una revisión desde un ticket que estés haciendo, y el #${t.id} está en ${t.status}`);
+      if (t.loopTurn) throw new BusError('un turno del loop no espera: ciérralo con loop_decide (wait)');
+      const reason = input.reason?.trim();
+      if (!reason) throw new BusError('falta «reason»: qué vas a revisar y cómo (el log, el proceso, el fichero)');
+      const [min, max] = Bus.CHECK_BACK_MINUTES;
+      const minutes = Math.round(Number(input.minutes));
+      if (!Number.isFinite(minutes) || minutes < min || minutes > max) throw new BusError(`«minutes» entre ${min} y ${max}`);
+      const done = Number(this.db.prepare('SELECT check_backs FROM tickets WHERE id = ?').get(t.id)!.check_backs);
+      const cap = this.config.limits.maxCheckBacks;
+      if (done >= cap)
+        throw new BusError(`ya has revisado ${done} veces este ticket (el máximo es ${cap}): cuéntale a la persona con ask_human cómo va y qué esperas`);
+      const wakeAt = new Date(nowMs + minutes * 60_000).toISOString();
+      this.addMessage(t.id, input.agent, 'note', `Vuelvo a mirar a las ${formatLocal(Date.parse(wakeAt), this.config.timezone)} (en ${minutes} min): ${reason}`);
+      this.update(t.id, { awaiting: 'timer', wake: 0, wake_at: wakeAt, check_back: reason, check_backs: done + 1 });
+      return this.ticket(t.id);
+    });
+  }
+
+  /** Wakes the tickets whose check_back is due. Returns how many. */
+  wakeDueChecks(nowMs = Date.now()): number {
+    const due = this.db
+      .prepare("SELECT * FROM tickets WHERE status = 'doing' AND awaiting = 'timer' AND wake_at IS NOT NULL AND wake_at <= ?")
+      .all(new Date(nowMs).toISOString())
+      .map(toTicket);
+    for (const t of due)
+      this.tx(() => {
+        this.addMessage(t.id, 'system', 'system', `Es la hora de revisar: ${t.checkBack ?? 'lo que dejaste en marcha'}. Si aún no ha terminado, vuelve a programar la revisión con check_back.`);
+        // A check isn't a run «without the person» like the others: it's capped by maxCheckBacks instead.
+        this.update(t.id, { wake: 1, awaiting: null, wake_at: null, runs_since_human: Math.max(0, t.runsSinceHuman - 1) });
+      });
+    return due.length;
+  }
+
   /** «#12 «Título» y #15 «Otro»», for messages. */
   private ticketList(ids: number[]): string {
     const one = (id: number) => `#${id} «${this.ticketOrNull(id)?.title ?? '?'}»`;
@@ -1898,6 +2255,7 @@ export class Bus {
    * that have nothing left to wait on (one in doing wakes; one in the backlog can start).
    */
   private releaseWaiters(closed: Ticket, outcome: Outcome, summary: string) {
+    this.settleReport(closed.id);
     const label = outcome === 'done' ? 'terminado' : outcome === 'failed' ? 'fallido' : 'cancelado';
     const waiters = this.db
       .prepare("SELECT * FROM tickets WHERE wait_for IS NOT NULL AND status != 'done' AND EXISTS (SELECT 1 FROM json_each(wait_for) WHERE value = ?)")
@@ -1918,7 +2276,8 @@ export class Bus {
       }
       this.update(w.id, { wait_for: null });
       // With subtickets still open it keeps sleeping: the last of those wakes it.
-      if (w.status === 'doing') this.update(w.id, this.openChildren(w.id) ? { awaiting: 'children' } : { wake: 1, awaiting: null });
+      if (w.status === 'doing')
+        this.update(w.id, this.openChildren(w.id) ? { awaiting: 'children' } : this.blockingTasks(w.id) ? { awaiting: 'task' } : { wake: 1, awaiting: null });
     }
   }
 
@@ -1991,7 +2350,8 @@ export class Bus {
       if (parentId) {
         this.addMessage(parentId, 'system', 'system', `Abierto el subticket #${id} para «${to}»: ${title}`);
         this.update(parentId, { awaiting: 'children' });
-      }
+        this.reportForSplit(parentId);
+      } else if (input.chatMessageId && from !== HUMAN) this.addToChatReport(id, input.chatMessageId);
       return this.ticket(id);
     });
   }
@@ -2012,12 +2372,13 @@ export class Bus {
 
   // ── Agent-only writes ────────────────────────────────────────────────
 
-  askHuman(input: { agent: string; ticketId: number; question: string; options?: string[]; images?: string[] }) {
+  askHuman(input: { agent: string; ticketId: number; question: string; options?: string[]; images?: string[]; form?: unknown }) {
+    const form = input.form == null ? null : normalizeForm(input.form);
     this.tx(() => {
       const t = this.ticket(input.ticketId);
       this.assertOwner(t, input.agent);
       const images = input.images?.length ? this.copyRepoImages(t.id, input.images) : undefined;
-      this.addMessage(t.id, input.agent, 'question', input.question, input.options, undefined, images);
+      this.addMessage(t.id, input.agent, 'question', input.question, form ? undefined : input.options, form ? { form } : undefined, images);
       this.update(t.id, { status: 'waiting', awaiting: 'human', wake: 0 });
     });
   }
@@ -2101,8 +2462,15 @@ export class Bus {
         );
       const result = completionText({ ...input, changes });
       const images = input.images?.length ? this.copyRepoImages(t.id, input.images) : undefined;
-      this.addMessage(t.id, input.agent, 'result', result, undefined, undefined, images);
+      const meta = {
+        summary: input.summary.trim(),
+        files: (input.files ?? []).map((f) => String(f).trim()).filter(Boolean),
+        verified: input.verified?.trim() ?? '',
+        pending: input.pending?.trim() ?? '',
+      };
+      this.addMessage(t.id, input.agent, 'result', result, undefined, meta, images);
       this.update(t.id, { status: 'done', outcome, awaiting: null, wake: 0 });
+      this.dropBlockingTasks(t.id, `${input.agent} cerró el ticket #${t.id} sin necesitarla ya.`);
       if (t.deploy)
         this.update(t.id, { deploy: JSON.stringify({ ...t.deploy, changes: changes.length ? changes : null, finishedAt: outcome === 'done' ? now() : undefined }) });
       if (t.parentId) this.reportToParent(t, input.agent, outcome, result, images);
@@ -2351,19 +2719,373 @@ export class Bus {
     const label = outcome === 'done' ? 'terminado' : outcome === 'failed' ? 'fallido' : 'cancelado';
     this.addMessage(parent.id, author, 'result', `Subticket #${t.id} «${t.title}» ${label}:\n\n${summary}`, undefined, undefined, images);
     // Still waiting on other tickets: the last of those wakes it.
-    if (this.openChildren(parent.id) === 0) parent.waitFor.length ? this.update(parent.id, { awaiting: 'tickets' }) : this.wake(parent);
+    if (this.openChildren(parent.id) === 0) {
+      if (parent.waitFor.length) this.update(parent.id, { awaiting: 'tickets' });
+      else if (parent.status === 'doing' && this.blockingTasks(parent.id)) this.update(parent.id, { awaiting: 'task' });
+      else this.wake(parent);
+    }
+  }
+
+  // ── Reports (Informes) ───────────────────────────────────────────────
+
+  /** The top of a ticket's chain of parents. */
+  private rootOf(id: number): Ticket {
+    let t = this.ticket(id);
+    for (let i = 0; t.parentId && i < 50; i++) t = this.ticket(t.parentId);
+    return t;
+  }
+
+  /** A ticket the Chat opened for one message joins that message's report (made on its first ticket). */
+  private addToChatReport(ticketId: number, chatMessageId: number) {
+    let r = this.db.prepare("SELECT * FROM reports WHERE chat_message_id = ? AND origin = 'chat'").get(chatMessageId);
+    if (!r) {
+      const msg = this.db.prepare('SELECT body FROM chat WHERE id = ?').get(chatMessageId);
+      const request = String(msg?.body ?? '').trim() || this.ticket(ticketId).title;
+      const title = request.split('\n')[0].replace(/\s+/g, ' ').slice(0, 90) + (request.split('\n')[0].length > 90 ? '…' : '');
+      const id = Number(
+        this.db.prepare("INSERT INTO reports (origin, chat_message_id, title, request, created_at) VALUES ('chat', ?, ?, ?, ?)").run(chatMessageId, title, request, now()).lastInsertRowid,
+      );
+      r = this.db.prepare('SELECT * FROM reports WHERE id = ?').get(id);
+    }
+    const roots: number[] = JSON.parse(String(r!.roots));
+    this.db.prepare('UPDATE reports SET roots = ? WHERE id = ?').run(JSON.stringify([...roots, ticketId]), r!.id);
+    this.update(ticketId, { report_id: Number(r!.id) });
+  }
+
+  /** A ticket the person opened got its first subticket: it gets a report, ready when all of it closes. */
+  private reportForSplit(parentId: number) {
+    const root = this.rootOf(parentId);
+    if (root.from !== HUMAN || root.deploy || root.loopTurn) return;
+    if (this.db.prepare('SELECT report_id FROM tickets WHERE id = ?').get(root.id)!.report_id != null) return;
+    const id = Number(
+      this.db
+        .prepare("INSERT INTO reports (origin, title, request, roots, intake_done, created_at) VALUES ('ticket', ?, ?, ?, 1, ?)")
+        .run(root.title, root.spec?.why ?? root.body, JSON.stringify([root.id]), now()).lastInsertRowid,
+    );
+    this.update(root.id, { report_id: id });
+  }
+
+  /** The Chat finished answering a message: no more tickets join its report. */
+  endChatTurn(chatMessageId: number) {
+    this.tx(() => {
+      const r = this.db.prepare("SELECT id FROM reports WHERE chat_message_id = ? AND origin = 'chat'").get(chatMessageId);
+      if (!r) return;
+      this.db.prepare('UPDATE reports SET intake_done = 1 WHERE id = ?').run(r.id);
+      this.checkReport(Number(r.id));
+    });
+  }
+
+  /** Every Chat answer in progress is over (Foreman restarted): their reports can complete. */
+  endChatTurns() {
+    for (const r of this.db.prepare("SELECT chat_message_id FROM reports WHERE origin = 'chat' AND intake_done = 0").all())
+      this.endChatTurn(Number(r.chat_message_id));
+  }
+
+  /** A ticket closed: its report may be complete now. */
+  private settleReport(ticketId: number) {
+    const reportId = this.db.prepare('SELECT report_id FROM tickets WHERE id = ?').get(this.rootOf(ticketId).id)?.report_id;
+    if (reportId != null) this.checkReport(Number(reportId));
+  }
+
+  /** Every ticket of a report's trees, its roots first and each one's subtickets under it. */
+  private reportTicketIds(roots: number[]): number[] {
+    const out: number[] = [];
+    const walk = (id: number) => {
+      out.push(id);
+      for (const r of this.db.prepare('SELECT id FROM tickets WHERE parent_id = ? ORDER BY id').all(id)) walk(Number(r.id));
+    };
+    roots.forEach(walk);
+    return out;
+  }
+
+  private checkReport(id: number) {
+    const r = this.db.prepare("SELECT * FROM reports WHERE id = ? AND status = 'open' AND intake_done = 1").get(id);
+    if (!r) return;
+    const ids = this.reportTicketIds(JSON.parse(String(r.roots)));
+    if (!ids.length) return;
+    const open = Number(this.db.prepare(`SELECT COUNT(*) AS n FROM tickets WHERE status != 'done' AND id IN (${ids.map(() => '?').join(',')})`).get(...ids)!.n);
+    if (!open) this.db.prepare("UPDATE reports SET status = 'ready', ready_at = ? WHERE id = ?").run(now(), id);
+  }
+
+  report(id: number): Report {
+    const r = this.db.prepare('SELECT * FROM reports WHERE id = ?').get(id);
+    if (!r) throw new BusError(`no existe el informe ${id}`);
+    const ids = this.reportTicketIds(JSON.parse(String(r.roots)));
+    const tickets = ids.map((tid): ReportTicket => {
+      const t = this.ticket(tid);
+      const res = this.db
+        .prepare("SELECT body, meta FROM messages WHERE ticket_id = ? AND kind = 'result' AND author = ? ORDER BY id DESC LIMIT 1")
+        .get(t.id, t.owner);
+      const result: ReportResult | null = res ? (res.meta ? JSON.parse(String(res.meta)) : { text: String(res.body) }) : null;
+      const runs = Number(this.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE ticket_id = ?').get(t.id)!.n);
+      return { id: t.id, title: t.title, owner: t.owner, from: t.from, status: t.status, outcome: t.outcome, parentId: t.parentId, depth: t.depth, createdAt: t.createdAt, updatedAt: t.updatedAt, runs, result };
+    });
+    const tasks = this.db
+      .prepare(`${Bus.TASK_SELECT} WHERE h.status = 'open' AND (h.ticket_id IN (${ids.map(() => '?').join(',') || 'NULL'}) OR (h.chat_message_id IS NOT NULL AND h.chat_message_id = ?)) ORDER BY h.id`)
+      .all(...ids, r.chat_message_id ?? null)
+      .map(toTask);
+    return {
+      id: Number(r.id),
+      origin: r.origin as Report['origin'],
+      title: String(r.title),
+      request: String(r.request),
+      status: r.status as ReportStatus,
+      createdAt: String(r.created_at),
+      readyAt: (r.ready_at as string) ?? null,
+      seenAt: (r.seen_at as string) ?? null,
+      tickets,
+      tasks,
+    };
+  }
+
+  /** The latest reports, newest first: in progress and ready. */
+  reports(limit = 50): Report[] {
+    return this.db
+      .prepare('SELECT id FROM reports ORDER BY COALESCE(ready_at, created_at) DESC, id DESC LIMIT ?')
+      .all(limit)
+      .map((r) => this.report(Number(r.id)));
+  }
+
+  /** Ready reports not opened yet, and the latest of them, for the panel's notice. */
+  reportCounts(): { unseen: number; latest: { id: number; title: string } | null } {
+    const unseen = Number(this.db.prepare("SELECT COUNT(*) AS n FROM reports WHERE status = 'ready' AND seen_at IS NULL").get()!.n);
+    const latest = this.db.prepare("SELECT id, title FROM reports WHERE status = 'ready' AND seen_at IS NULL ORDER BY ready_at DESC LIMIT 1").get();
+    return { unseen, latest: latest ? { id: Number(latest.id), title: String(latest.title) } : null };
+  }
+
+  markReportSeen(id: number) {
+    this.db.prepare("UPDATE reports SET seen_at = ? WHERE id = ? AND status = 'ready' AND seen_at IS NULL").run(now(), this.report(id).id);
+  }
+
+  // ── Tasks for the person (Mis tareas) ────────────────────────────────
+
+  private static readonly TASK_SELECT = 'SELECT h.*, t.title AS ticket_title FROM human_tasks h LEFT JOIN tickets t ON t.id = h.ticket_id';
+
+  task(id: number): HumanTask {
+    const r = this.db.prepare(`${Bus.TASK_SELECT} WHERE h.id = ?`).get(id);
+    if (!r) throw new BusError(`no existe la tarea T${id}`);
+    return toTask(r);
+  }
+
+  /** Open ones first (blocking, then the oldest), then the latest closed ones. */
+  tasks(filter: { ticketId?: number; closedLimit?: number } = {}): HumanTask[] {
+    if (filter.ticketId) return this.db.prepare(`${Bus.TASK_SELECT} WHERE h.ticket_id = ? ORDER BY h.id`).all(filter.ticketId).map(toTask);
+    const open = this.db.prepare(`${Bus.TASK_SELECT} WHERE h.status = 'open' ORDER BY h.blocking DESC, h.id`).all().map(toTask);
+    const closed = this.db
+      .prepare(`${Bus.TASK_SELECT} WHERE h.status != 'open' ORDER BY h.resolved_at DESC, h.id DESC LIMIT ?`)
+      .all(filter.closedLimit ?? 30)
+      .map(toTask);
+    return [...open, ...closed];
+  }
+
+  /** Open tasks, and how many of them are waiting on the agent's answer. */
+  taskCounts(): { open: number; asking: number } {
+    const r = this.db.prepare("SELECT COUNT(*) AS open, COALESCE(SUM(asking), 0) AS asking FROM human_tasks WHERE status = 'open'").get()!;
+    return { open: Number(r.open), asking: Number(r.asking) };
+  }
+
+  taskMessages(taskId: number): TaskMessage[] {
+    return this.db
+      .prepare('SELECT * FROM task_messages WHERE task_id = ? ORDER BY id')
+      .all(taskId)
+      .map((r) => ({ id: Number(r.id), taskId: Number(r.task_id), author: String(r.author), kind: r.kind as TaskMessage['kind'], body: String(r.body), createdAt: String(r.created_at) }));
+  }
+
+  private addTaskMessage(taskId: number, author: string, kind: TaskMessage['kind'], body: string) {
+    const at = now();
+    this.db.prepare('INSERT INTO task_messages (task_id, author, kind, body, created_at) VALUES (?, ?, ?, ?, ?)').run(taskId, author, kind, body, at);
+    this.db.prepare('UPDATE human_tasks SET updated_at = ? WHERE id = ?').run(at, taskId);
+  }
+
+  /** Open blocking tasks of a ticket: while there's one, it sleeps. */
+  private blockingTasks(ticketId: number): number {
+    return Number(this.db.prepare("SELECT COUNT(*) AS n FROM human_tasks WHERE ticket_id = ? AND status = 'open' AND blocking = 1").get(ticketId)!.n);
+  }
+
+  /** A closed ticket doesn't need its blocking tasks any more. The others stay for the person. */
+  private dropBlockingTasks(ticketId: number, why: string) {
+    const ids = this.db.prepare("SELECT id FROM human_tasks WHERE ticket_id = ? AND status = 'open' AND blocking = 1").all(ticketId).map((r) => Number(r.id));
+    for (const id of ids) {
+      this.db.prepare("UPDATE human_tasks SET status = 'cancelled', resolution = ?, asking = 0, resolved_at = ?, updated_at = ? WHERE id = ?").run(why, now(), now(), id);
+      this.addTaskMessage(id, 'system', 'system', `Ya no hace falta: ${why}`);
+    }
+  }
+
+  /** The agent has to hear about something on a task: wake its ticket, or reopen it if it closed. */
+  private nudgeTicket(t: Ticket) {
+    if (t.status === 'doing') this.update(t.id, { wake: 1, awaiting: null, runs_since_human: 0 });
+    else if (t.status === 'done')
+      this.update(t.id, t.sessionId
+        ? { status: 'doing', outcome: null, wake: 1, awaiting: null, runs_since_human: 0, archived_at: null }
+        : { status: 'backlog', outcome: null, awaiting: null, runs_since_human: 0, archived_at: null });
+  }
+
+  /**
+   * The owner of a ticket in progress gives the person a task. A blocking one puts the ticket to
+   * sleep until the person closes it (done or «no puedo»); otherwise the agent goes on.
+   */
+  createTask(input: NewTask): HumanTask {
+    const { title, spec } = normalizeTask(input);
+    const blocking = input.blocking !== false;
+    return this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      this.assertOwner(t, input.agent);
+      if (t.status !== 'doing') throw new BusError(`solo puedes poner tareas desde un ticket que estés haciendo, y el #${t.id} está en ${t.status}`);
+      if (t.loopTurn && blocking) throw new BusError('un turno del loop no espera: pon la tarea con blocking false, o ábrela desde un ticket de trabajo');
+      const open = Number(this.db.prepare("SELECT COUNT(*) AS n FROM human_tasks WHERE ticket_id = ? AND status = 'open'").get(t.id)!.n);
+      if (open >= TASK_LIMITS.openPerTicket) throw new BusError(`el ticket #${t.id} ya tiene ${open} tareas abiertas para la persona: espera a que las cierre`);
+      const at = now();
+      const id = Number(
+        this.db
+          .prepare('INSERT INTO human_tasks (ticket_id, agent, title, spec, blocking, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(t.id, input.agent, title, JSON.stringify(spec), blocking ? 1 : 0, at, at).lastInsertRowid,
+      );
+      this.addMessage(t.id, input.agent, 'note', `Te he puesto la tarea T${id} «${title}»${blocking ? '. El ticket espera a que la hagas.' : ', sin parar el ticket.'}`);
+      if (blocking) this.update(t.id, { awaiting: 'task', wake: 0 });
+      return this.task(id);
+    });
+  }
+
+  /**
+   * The Chat gives the person a task, outside any ticket. It never blocks: the Chat has nothing to
+   * put to sleep. What the person says on it reaches the Chat as one of their messages.
+   */
+  createChatTask(input: Omit<NewTask, 'ticketId' | 'blocking'> & { chatMessageId: number }): HumanTask {
+    const { title, spec } = normalizeTask({ ...input, ticketId: 0 });
+    if (this.config.planners[0] !== input.agent) throw new BusError('solo el agente del Chat pone tareas fuera de un ticket');
+    const at = now();
+    const id = Number(
+      this.db
+        .prepare('INSERT INTO human_tasks (ticket_id, chat_agent, chat_message_id, agent, title, spec, blocking, created_at, updated_at) VALUES (NULL, ?, ?, ?, ?, ?, 0, ?, ?)')
+        .run(input.agent, input.chatMessageId, input.agent, title, JSON.stringify(spec), at, at).lastInsertRowid,
+    );
+    return this.task(id);
+  }
+
+  /** What the person did on a Chat task reaches the Chat as their message, and it answers. */
+  private tellChat(task: HumanTask, body: string) {
+    this.addChat({ agent: task.chatAgent!, author: HUMAN, body });
+  }
+
+  /** «Necesito más información»: the question goes to the task's chat and wakes whoever gave it. */
+  askAboutTask(input: { taskId: number; body: string }): HumanTask {
+    return this.tx(() => {
+      const task = this.task(input.taskId);
+      if (task.status !== 'open') throw new BusError(`la tarea T${task.id} ya está cerrada`);
+      const body = input.body?.trim();
+      if (!body) throw new BusError('di qué necesitas saber');
+      this.addTaskMessage(task.id, HUMAN, 'question', body);
+      this.db.prepare('UPDATE human_tasks SET asking = 1 WHERE id = ?').run(task.id);
+      if (task.ticketId === null) {
+        this.tellChat(task, `Sobre la tarea T${task.id} «${task.title}», necesito más información:\n\n${body}\n\n(Respóndeme con task_reply, task_id: ${task.id}.)`);
+        return this.task(task.id);
+      }
+      const t = this.ticket(task.ticketId);
+      this.addMessage(t.id, HUMAN, 'note', `Sobre la tarea T${task.id} «${task.title}», la persona necesita más información:\n\n${body}\n\nRespóndele con task_reply (task_id: ${task.id}).`);
+      this.nudgeTicket(t);
+      return this.task(task.id);
+    });
+  }
+
+  /** The agent answers in a task's chat (whoever gave it, or the ticket's owner now). */
+  replyToTask(input: { agent: string; taskId: number; body: string }): HumanTask {
+    return this.tx(() => {
+      const task = this.task(input.taskId);
+      const owner = task.ticketId === null ? task.agent : this.ticket(task.ticketId).owner;
+      if (input.agent !== task.agent && input.agent !== owner) throw new BusError(`la tarea T${task.id} es de «${task.agent}», no tuya`);
+      const body = input.body?.trim();
+      if (!body) throw new BusError('el mensaje está vacío');
+      this.addTaskMessage(task.id, input.agent, 'answer', body);
+      this.db.prepare('UPDATE human_tasks SET asking = 0 WHERE id = ?').run(task.id);
+      return this.task(task.id);
+    });
+  }
+
+  /** The agent takes a task back: it found another way, or doesn't need it. */
+  cancelTask(input: { agent: string; taskId: number; reason: string }): HumanTask {
+    return this.tx(() => {
+      const task = this.task(input.taskId);
+      const owner = task.ticketId === null ? task.agent : this.ticket(task.ticketId).owner;
+      if (input.agent !== task.agent && input.agent !== owner) throw new BusError(`la tarea T${task.id} es de «${task.agent}», no tuya`);
+      if (task.status !== 'open') throw new BusError(`la tarea T${task.id} ya está cerrada`);
+      const reason = input.reason?.trim();
+      if (!reason) throw new BusError('falta «reason»: por qué ya no hace falta');
+      this.db.prepare("UPDATE human_tasks SET status = 'cancelled', resolution = ?, asking = 0, resolved_at = ?, updated_at = ? WHERE id = ?").run(reason, now(), now(), task.id);
+      this.addTaskMessage(task.id, input.agent, 'system', `Ya no hace falta: ${reason}`);
+      return this.task(task.id);
+    });
+  }
+
+  /**
+   * The person closes a task: done (with what it asked to send back) or «no puedo» (with why).
+   * A blocking task done lets its ticket go on once nothing else holds it; «no puedo» always
+   * wakes the agent, which has to find another way.
+   */
+  resolveTask(input: { taskId: number; outcome: 'done' | 'cant'; body?: string; form?: unknown }): HumanTask {
+    return this.tx(() => {
+      const task = this.task(input.taskId);
+      if (task.status !== 'open') throw new BusError(`la tarea T${task.id} ya está cerrada`);
+      let body = input.body?.trim() ?? '';
+      if (input.outcome === 'cant' && !body) throw new BusError('di por qué no puedes hacerla: el agente lo necesita para buscar otro camino');
+      // Its form is what it gives back: done means filled in.
+      const answers = input.outcome === 'done' && task.form ? checkAnswers(task.form, input.form) : null;
+      // In the task's own thread the panel shows the answers apart: there, just the note.
+      const note = body;
+      if (answers) body = formatAnswers(task.form!, answers, body);
+      else if (input.outcome === 'done' && task.giveBack && !body) throw new BusError(`la tarea pide que devuelvas algo: ${task.giveBack}`);
+      this.db
+        .prepare('UPDATE human_tasks SET status = ?, resolution = ?, answers = ?, asking = 0, resolved_at = ?, updated_at = ? WHERE id = ?')
+        .run(input.outcome, body || null, answers ? JSON.stringify(answers) : null, now(), now(), task.id);
+      const said = answers ? `Formulario enviado.${note ? `\n\n${note}` : ''}` : body;
+      this.addTaskMessage(task.id, HUMAN, 'answer', input.outcome === 'done' ? `Hecho.${said ? `\n\n${said}` : ''}` : `No puedo hacerla: ${body}`);
+      if (task.ticketId === null) {
+        this.tellChat(
+          task,
+          input.outcome === 'done'
+            ? `He hecho la tarea T${task.id} «${task.title}».${body ? `\n\n${body}` : ''}`
+            : `No puedo hacer la tarea T${task.id} «${task.title}»: ${body}\n\nBusca otro camino, o dime qué necesitas.`,
+        );
+        return this.task(task.id);
+      }
+      const t = this.ticket(task.ticketId);
+      if (input.outcome === 'done') {
+        this.addMessage(t.id, HUMAN, 'answer', `Tarea T${task.id} «${task.title}» hecha.${body ? `\n\n${body}` : ''}`);
+        this.update(t.id, { runs_since_human: 0 });
+        // Waiting on it: go on when nothing else holds the ticket. A non-blocking one is just news.
+        if (task.blocking && t.status === 'doing' && t.awaiting === 'task' && !this.blockingTasks(t.id))
+          this.update(t.id, t.waitFor.length ? { awaiting: 'tickets' } : this.openChildren(t.id) ? { awaiting: 'children' } : { wake: 1, awaiting: null });
+      } else {
+        this.addMessage(
+          t.id,
+          HUMAN,
+          'answer',
+          `No puedo hacer la tarea T${task.id} «${task.title}»: ${body}\n\nBusca otro camino; si no lo hay, pregúntame con ask_human o cierra el ticket como failed.`,
+        );
+        this.nudgeTicket(t);
+      }
+      return this.task(task.id);
+    });
   }
 
   // ── Human-only writes ────────────────────────────────────────────────
 
-  answer(input: { ticketId: number; body: string }) {
+  /** With `form`, the answers to the form of the question it waits on; `body` is then an optional note. */
+  answer(input: { ticketId: number; body: string; form?: unknown }) {
     this.tx(() => {
       const t = this.ticket(input.ticketId);
       if (t.status !== 'waiting') throw new BusError(`el ticket #${t.id} no está esperando respuesta`);
-      this.addMessage(t.id, HUMAN, 'answer', input.body);
+      if (input.form !== undefined) {
+        const question = this.messages(t.id).reverse().find((m) => m.kind === 'question');
+        if (!question?.form) throw new BusError(`el ticket #${t.id} no espera un formulario`);
+        const answers = checkAnswers(question.form, input.form);
+        this.addMessage(t.id, HUMAN, 'answer', formatAnswers(question.form, answers, input.body), undefined, { answers });
+      } else {
+        if (!input.body.trim()) throw new BusError('la respuesta está vacía');
+        this.addMessage(t.id, HUMAN, 'answer', input.body);
+      }
       this.update(t.id, t.sessionId
-        ? { status: 'doing', wake: 1, awaiting: null, runs_since_human: 0 }
-        : { status: 'backlog', wake: 0, awaiting: null, runs_since_human: 0 });
+        ? { status: 'doing', wake: 1, awaiting: null, runs_since_human: 0, check_backs: 0 }
+        : { status: 'backlog', wake: 0, awaiting: null, runs_since_human: 0, check_backs: 0 });
     });
   }
 
@@ -2373,6 +3095,7 @@ export class Bus {
       if (t.status === 'done') throw new BusError(`el ticket #${t.id} ya está cerrado`);
       this.addMessage(t.id, HUMAN, 'result', input.body?.trim() || 'Cerrado a mano.');
       this.update(t.id, { status: 'done', outcome: 'cancelled', awaiting: null, wake: 0 });
+      this.dropBlockingTasks(t.id, `Cerraste el ticket #${t.id}.`);
       if (t.parentId) this.reportToParent(t, HUMAN, 'cancelled', input.body?.trim() || 'Cerrado a mano.');
       this.releaseWaiters(t, 'cancelled', input.body?.trim() || 'Cerrado a mano.');
     });
@@ -2456,6 +3179,7 @@ export class Bus {
         status: 'doing',
         wake: 0,
         awaiting: null,
+        wake_at: null,
         runs_since_human: before.runsSinceHuman + 1,
         last_seen_message_id: lastSeen,
       });
@@ -2494,6 +3218,8 @@ export class Bus {
       if (t.status !== 'doing' || t.wake || t.awaiting === 'requester') return;
       if (this.openChildren(t.id) > 0) return this.update(t.id, { awaiting: 'children' });
       if (t.waitFor.length) return this.update(t.id, { awaiting: 'tickets' });
+      if (this.blockingTasks(t.id)) return this.update(t.id, { awaiting: 'task' });
+      if (t.wakeAt) return this.update(t.id, { awaiting: 'timer' });
 
       // A run that was cut (too long or stuck) usually just needs another go: retry it,
       // resuming the session so the agent carries on, and only bother the human if it keeps happening.

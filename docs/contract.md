@@ -49,7 +49,7 @@ Las herramientas de Foreman Crew son un servidor MCP llamado `foreman`: aparecen
 | Estado | Columna del panel | Significa |
 |---|---|---|
 | `backlog` | Backlog | Creado. El dispatcher despertará a su dueño. |
-| `doing` | Doing, o Bloqueado mientras espera | Su dueño lo está trabajando. Si espera a un subticket (`awaiting: children`), a otros tickets (`awaiting: tickets`, con `wait_for`) o a quien lo pidió (`awaiting: requester`), sale en **Bloqueado**: no ocupa ninguna ejecución. |
+| `doing` | Doing, o Bloqueado mientras espera | Su dueño lo está trabajando. Si espera a un subticket (`awaiting: children`), a otros tickets (`awaiting: tickets`, con `wait_for`) a quien lo pidió (`awaiting: requester`), a una tarea de la persona (`awaiting: task`) o a la hora de revisar algo (`awaiting: timer`), sale en **Bloqueado**: no ocupa ninguna ejecución. |
 | `backlog` con `after` | Bloqueado | Abierto con `after`: no empieza hasta que se cierren esos tickets. |
 | `waiting` | Esperando a ti | Espera a la persona. |
 | `done` | Done | Cerrado: `outcome` es `done`, `failed` o `cancelled`. |
@@ -66,9 +66,13 @@ Las herramientas de Foreman Crew son un servidor MCP llamado `foreman`: aparecen
 | `get_ticket` | `ticket_id?` | Petición, conversación y subtickets. Por defecto, el tuyo. |
 | `list_tickets` | `status?`, `owner?` | Los 50 más recientes. |
 | `create_ticket` | `to`, `title`, `why`, `done_when?`, `context?`, `limits?`, `notes?`, `priority?`, `images?`, `parent_id?`, `after?` | Abre un ticket con el estándar de abajo. Desde el dispatcher siempre es un subticket del tuyo. En una sesión interactiva, `parent_id` dice de qué ticket es dependencia. Sin padre, solo si eres planificador (ver *Quién abre tickets*). Con `after`, no empieza hasta que se cierren esos tickets (ver *Esperar a otros tickets*). |
+| `task_for_human` | `title`, `why`, `steps`, `commands?`, `done_when`, `give_back?`, `form?`, `blocking?` | Una tarea para la persona (ver *Tareas para la persona*). |
+| `chat_form` | `form` | Solo en el Chat: un formulario debajo de tu respuesta (ver *Formularios*). |
+| `task_reply` / `task_cancel` | `task_id`, `body` / `reason` | Responder en una tarea o retirarla. |
+| `check_back` | `minutes`, `reason`, `ticket_id?` | Volver a mirar algo que sigue en marcha fuera de tu ejecución (ver *Algo que sigue en marcha…*). |
 | `wait_for` | `tickets`, `reason`, `ticket_id?` | Tu ticket no puede seguir hasta que se cierren otros que ya están en el tablero. Duerme sin ocupar ejecución y se te despierta cuando se cierran todos (ver *Esperar a otros tickets*). |
 | `reply` | `body`, `images?`, `ticket_id?` | Nota en un ticket. Si lo escribe alguien distinto del dueño, el dueño se despierta. Se usa también para responder a `ask_requester`. |
-| `ask_human` | `question`, `options?`, `images?`, `ticket_id?` | Pasa el ticket a `waiting` con tu pregunta. Las `options` aparecen como botones en el panel; si la persona escribe además un texto, te llega la opción y el texto debajo. Para pedir que apruebe algo que se ve, adjúntalo con `images`. |
+| `ask_human` | `question`, `options?`, `images?`, `form?`, `ticket_id?` | Pasa el ticket a `waiting` con tu pregunta. Las `options` aparecen como botones en el panel; si la persona escribe además un texto, te llega la opción y el texto debajo. Para pedir que apruebe algo que se ve, adjúntalo con `images`. Con `form`, rellena un formulario (ver *Formularios*) y no hay botones. |
 | `ask_requester` | `question`, `images?`, `ticket_id?` | Pregunta al agente que te abrió el ticket y lo despierta. Si te lo abrió la persona, equivale a `ask_human`. |
 | `reassign` | `to`, `reason`, `ticket_id?` | Pasa tu ticket al agente al que pertenece. Empieza de cero con él. |
 | `complete` | `summary`, `files?`, `verified?`, `pending?`, `docs?`, `changes?`, `images?`, `outcome?` (`done`, `failed`), `ticket_id?` | Cierra tu ticket con el estándar de cierre. Llega a quien lo pidió, con sus imágenes. `docs` solo existe si el proyecto tiene agente de documentación, y es obligatorio al cerrar como `done` un ticket sin padre (ver *Estándar de cierre*), salvo en un deploy. `changes` solo existe en los deploys y es obligatorio al cerrarlos como `done`: la lista de novedades. |
@@ -90,10 +94,52 @@ A veces un ticket depende de trabajo que ya está en el tablero y no es subticke
 
 No se puede esperar a uno mismo, a un ticket ya cerrado ni hacer un círculo (que alguno de esos ya espere, directa o indirectamente, al tuyo). Como mucho, 10 a la vez.
 
+## Algo que sigue en marcha fuera de tu ejecución
+
+Lo que dejas en segundo plano dentro de tu ejecución muere cuando esta termina. Para algo largo (un import, un build, una descarga), lánzalo aparte, con su salida a un log: `setsid nohup comando > /tmp/algo.log 2>&1 < /dev/null &`. Luego usa **`check_back`** con los minutos que convenga (si tarda una hora, cada 15 o 20) y qué vas a mirar, y termina tu turno. Al despertar, mira el log o el proceso: si no ha terminado, vuelve a llamarlo; si ha terminado, sigue con el ticket. Nunca digas «me avisarán cuando acabe»: nadie te avisa si no usas esto.
+
+## Tareas para la persona
+
+Cuando necesitas que la persona haga algo que no puedes hacer tú (iniciar sesión, pagar o renovar, crear una cuenta o una clave, ejecutar algo en su máquina, comprobar algo físico), usa **`task_for_human`**, no `ask_human`, que es para decisiones. La tarea le sale en *Mis tareas* y tiene que poder hacerla sin preguntarte nada:
+
+- `title`: qué hacer, en una línea; `why`: por qué hace falta y qué desbloquea.
+- `steps`: los pasos, en orden y concretos.
+- `commands`: cada comando exacto (`run`), dónde ejecutarlo (`where`) y qué debería salir (`expect`).
+- `done_when`: cómo sabe que está hecha; `give_back`: qué tiene que devolverte, si algo. **Nunca secretos:** di en qué fichero o variable ponerlos y que solo confirme.
+- `blocking`: `true` (por defecto) si tu ticket no puede seguir sin ella: termina tu turno y te despertarán cuando la cierre. `false` si puedes seguir mientras tanto.
+
+El agente del Chat también puede ponerlas, sin `ticket_id`: no paran nada, y lo que la persona haga en ellas le llega como un mensaje suyo en el Chat. Si pide más información, te despiertan con su pregunta: respóndele con `task_reply`. Si dice que no puede, te llega el motivo: busca otro camino, o pregúntale con `ask_human`. Si ya no la necesitas, retírala con `task_cancel`. Al cerrar tu ticket se retiran las bloqueantes; las otras siguen para la persona.
+
+## Formularios
+
+Cuando necesitas de la persona **varios datos a la vez, o datos con forma** (una de varias opciones conocidas, una fecha, una cantidad, los datos para dar de alta algo), pídelos con un formulario en vez de una pregunta suelta. El panel lo dibuja, comprueba lo obligatorio y te llega todo de una vez. Para **una sola pregunta**, pregunta sin formulario; para aprobar algo, usa `options`.
+
+Dónde:
+
+- **En un ticket:** `form` en `ask_human`. Lo rellena en *Esperando a ti*; puede añadir una nota, o responder solo con texto si el formulario no le encaja.
+- **En una tarea:** `form` en `task_for_human`. *Hecho* no se activa hasta que complete lo obligatorio; es lo que te devuelve (mejor que `give_back` cuando son varios datos).
+- **En el Chat:** `chat_form` añade el formulario debajo de la respuesta que estás escribiendo (uno por respuesta). Lo que envía te llega como un mensaje suyo.
+
+Cómo es `form`: `title?`, `submit?` (texto del botón) y `fields`, como mucho 25. Cada campo:
+
+| Campo | Qué es |
+|---|---|
+| `id` | Con qué nombre te llega: minúsculas, cifras y `_` (`fecha_inicio`). |
+| `label` | Lo que ve la persona. |
+| `type` | `text` (una línea), `textarea`, `number`, `date` (AAAA-MM-DD), `email`, `url`, `boolean` (sí/no), `select` (una de `options`) o `multiselect` (varias). |
+| `help?` | Lo que hace falta saber para contestar sin abrir nada más: para qué lo quieres, un ejemplo. |
+| `required?` | Por defecto `true`. Un `boolean` nunca lo es: sin marcar es «no». |
+| `options` | En `select` y `multiselect`, al menos dos. |
+| `default?`, `placeholder?` | Valor inicial y ejemplo dentro del campo vacío. |
+
+Te llega una línea por campo (``- **Etiqueta** (`id`): valor``, con «—» si lo dejó vacío), un bloque JSON con todos los valores por su `id` y, al final, su nota si escribió una.
+
+**Nunca pidas secretos en un formulario** (contraseñas, claves de API, tokens, tarjetas): Foreman lo rechaza. Para eso, una tarea que le diga en qué fichero o variable ponerlo, y que solo confirme.
+
 ## Reglas
 
-1. **Termina cada turno con el ticket en un estado claro:** `complete`, `ask_human`, `ask_requester`, un `create_ticket` del que esperas el resultado o un `wait_for`. Si terminas sin hacer nada de esto, el ticket vuelve a la persona como bloqueado.
-2. **No esperes ni consultes en bucle.** Termina tu turno: te despertarán. Si esperas a otro ticket, usa `wait_for` (ver *Esperar a otros tickets*).
+1. **Termina cada turno con el ticket en un estado claro:** `complete`, `ask_human`, `ask_requester`, un `create_ticket` del que esperas el resultado un `wait_for`, un `check_back` o una `task_for_human` bloqueante. Si terminas sin hacer nada de esto, el ticket vuelve a la persona como bloqueado.
+2. **No esperes ni consultes en bucle.** Termina tu turno: te despertarán. Si esperas a otro ticket, usa `wait_for` (ver *Esperar a otros tickets*); si esperas a algo que dejaste en marcha, `check_back`.
 3. **Cada uno lo suyo.** Lo que sea de otro rol se pide con `create_ticket`, nunca se hace (ver *A quién le toca*). Solo se piden dependencias del trabajo en curso (ver *Quién abre tickets*).
 4. **Cuándo preguntas lo dice tu forma de decidir**, que la persona elige para cada agente en la pestaña Agentes y que está en la regla 4 de tu protocolo:
    - **Pregunta siempre:** ante opciones razonables, preguntas con `ask_human`, con las opciones y tu recomendación.

@@ -66,7 +66,7 @@ const images = (v: unknown): Upload[] =>
   (Array.isArray(v) ? v : []).map((i) => ({ name: text(i?.name), type: text(i?.type), data: Buffer.from(text(i?.data), 'base64') }));
 
 type Send = (status: number, body: unknown, type?: string) => void;
-type ProjectSummary = { id: string; name: string; waiting: number; running: number };
+type ProjectSummary = { id: string; name: string; waiting: number; tasks: number; running: number };
 
 /**
  * One project: its bus, dispatcher and chat, and its part of the API. Each runs its own agents
@@ -167,8 +167,10 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
     today: bus.daySummary(),
     alerts: bus.alerts(),
     questions: bus.waitingQuestions(),
+    tasks: bus.taskCounts(),
+    reports: bus.reportCounts(),
     deploy: { agent: config.agents.some((a) => a.id === config.deployAgent) ? config.deployAgent : null, open: bus.openDeploy()?.id ?? null, steps: DEPLOY_STEPS },
-    chat: { agent: chat.agent()?.id ?? null, running: chat.status() },
+    chat: { agent: chat.agent()?.id ?? null, running: chat.status(), unread: chat.agent() ? bus.chatUnread(chat.agent()!.id) : 0 },
     autopilot: { enabled: config.autopilot, timezone: config.timezone, active: bus.schedules().filter((x) => x.status === 'active').length },
     loop: config.loopAgent ? { agent: config.loopAgent, status: bus.loop()?.status ?? null } : null,
     specs: { folders: config.specs.map((d) => relative(config.root, d).split(sep).join('/') || '.') },
@@ -194,7 +196,10 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
     runs: bus.runs(id),
     explanation: bus.explanation(id),
     explaining: explaining.has(id),
+    tasks: bus.tasks({ ticketId: id }),
   });
+
+  const taskList = () => bus.tasks().map((task) => ({ ...task, messages: bus.taskMessages(task.id) }));
 
   const handle = async (req: IncomingMessage, res: ServerResponse, url: URL, path: string, send: Send) => {
     if (req.method === 'GET') {
@@ -238,6 +243,8 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
         return send(200, bus.history({ q: url.searchParams.get('q') ?? '', owner: url.searchParams.get('agent') ?? '', limit: n('limit'), offset: n('offset') }));
       }
       if (path === '/api/chat') return send(200, chat.messages());
+      if (path === '/api/tasks') return send(200, taskList());
+      if (path === '/api/reports') return send(200, bus.reports());
       if (path === '/api/deploys') return send(200, { preview: bus.deployPreview(), deploys: bus.deploys() });
       const r = path.match(/^\/api\/runs\/(\d+)\/events$/);
       if (r) return send(200, bus.runEvents(Number(r[1])));
@@ -325,6 +332,19 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
       if (path === '/api/chat/clear') {
         chat.clearOld();
         return send(200, chat.messages());
+      }
+      const cf = path.match(/^\/api\/chat\/(\d+)\/form$/);
+      if (cf) {
+        const agent = chat.agent();
+        if (!agent) throw new BusError('no hay agente planificador para el chat');
+        bus.answerChatForm({ agent: agent.id, messageId: Number(cf[1]), form: body.form, note: text(body.body) });
+        chat.poke();
+        return send(200, chat.messages());
+      }
+      if (path === '/api/chat/read') {
+        const agent = chat.agent();
+        if (agent && bus.chatUnread(agent.id)) bus.markChatRead(agent.id);
+        return send(200, { ok: true });
       }
       if (path === '/api/chat/cancel') {
         chat.cancel();
@@ -429,12 +449,30 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
         explain(id);
         return send(202, { explaining: true });
       }
+      const rs = path.match(/^\/api\/reports\/(\d+)\/seen$/);
+      if (rs) {
+        bus.markReportSeen(Number(rs[1]));
+        changed();
+        return send(200, bus.reports());
+      }
+      const ta = path.match(/^\/api\/tasks\/(\d+)\/(done|cant|ask)$/);
+      if (ta) {
+        const taskId = Number(ta[1]);
+        const msg = text(body.body).trim();
+        if (ta[2] === 'ask') bus.askAboutTask({ taskId, body: msg });
+        else bus.resolveTask({ taskId, outcome: ta[2] as 'done' | 'cant', body: msg, form: body.form });
+        if (bus.task(taskId).ticketId === null) chat.poke();
+        changed();
+        tick();
+        return send(200, taskList());
+      }
       const m = path.match(/^\/api\/tickets\/(\d+)\/(answer|comment|close|reopen)$/);
       if (m) {
         const ticketId = Number(m[1]);
         const msg = text(body.body).trim();
-        if (m[2] !== 'close' && !msg) throw new BusError('el mensaje está vacío');
-        if (m[2] === 'answer') bus.answer({ ticketId, body: msg });
+        const withForm = m[2] === 'answer' && body.form !== undefined;
+        if (m[2] !== 'close' && !msg && !withForm) throw new BusError('el mensaje está vacío');
+        if (m[2] === 'answer') bus.answer({ ticketId, body: msg, form: body.form });
         if (m[2] === 'comment') bus.comment({ author: HUMAN, ticketId, body: msg });
         if (m[2] === 'close') {
           bus.closeTicket({ ticketId, body: msg });
@@ -459,6 +497,7 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
       id: project.id,
       name: project.name,
       waiting: bus.tickets({ status: 'waiting', archived: false }).length,
+      tasks: bus.taskCounts().open,
       running: dispatcher.runningRuns().length + (chat.status() ? 1 : 0),
     }),
     start() {

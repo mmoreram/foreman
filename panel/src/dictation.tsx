@@ -72,7 +72,29 @@ export function DictateButton(props: { value: string; onChange: (text: string) =
           : 'Dictar con el micrófono. El navegador transcribe el audio (Chrome y Edge, en sus servidores).'
       }
     >
-      {listening ? '● Parar' : '🎤 Dictar'}
+      <MicIcon listening={listening} />
+      {listening ? 'Parar' : 'Dictar'}
     </button>
+  );
+}
+
+/**
+ * A studio microphone drawn by hand: a capsule with a grille, its cradle and stand, in the text's
+ * colour. While it listens, two sound arcs pulse beside it.
+ */
+function MicIcon(props: { listening: boolean }) {
+  return (
+    <svg class="mic-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="8.5" y="2.75" width="7" height="11.5" rx="3.5" />
+      <path d="M8.5 7h2.2M8.5 9.6h2.2M13.3 7h2.2M13.3 9.6h2.2" stroke-width="1.2" opacity="0.7" />
+      <path d="M5.5 11.25a6.5 6.5 0 0 0 13 0" />
+      <path d="M12 17.75v3.5M8.75 21.25h6.5" />
+      {props.listening && (
+        <g class="mic-waves" stroke-width="1.4">
+          <path d="M2.5 8.5a5 5 0 0 0 0 5" />
+          <path d="M21.5 8.5a5 5 0 0 1 0 5" />
+        </g>
+      )}
+    </svg>
   );
 }

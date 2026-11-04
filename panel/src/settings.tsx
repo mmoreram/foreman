@@ -14,7 +14,7 @@ type Settings = {
 type TestResult = { ok: true; tools: string[] } | { ok: false; error: string };
 
 /** The project's settings, starting with the MCP servers its agents get besides Foreman's. */
-export function SettingsView(props: { state: State; version: number }) {
+export function SettingsView(props: { state: State; version: number; panel?: preact.ComponentChildren }) {
   const [data, setData] = useState<Settings | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -25,6 +25,7 @@ export function SettingsView(props: { state: State; version: number }) {
 
   return (
     <main class="settings">
+      {props.panel}
       <section class="settings-card">
         <h2>Proyecto</h2>
         <dl class="settings-terms">
@@ -53,7 +54,7 @@ export function SettingsView(props: { state: State; version: number }) {
           </dd>
         </dl>
         <p class="meta">
-          La forma de decidir de cada agente está en la pestaña Agentes, y las tareas a la vez, arriba. Lo demás se cambia en <code>{data.configFile}</code>: Foreman lo
+          La forma de decidir de cada agente está en la pestaña Agentes. Lo demás se cambia en <code>{data.configFile}</code>: Foreman lo
           relee solo.
         </p>
       </section>

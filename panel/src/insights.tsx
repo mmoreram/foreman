@@ -47,6 +47,9 @@ export function whyStopped(t: Ticket, state: State): Reason | null {
     const list = open.map((c) => `#${c.id} (${name(c.owner)}, ${STATUS_LABEL[c.status].toLowerCase()})`).join(', ');
     return { tone: 'wait', text: `Espera a ${open.length === 1 ? 'su subticket' : `${open.length} subtickets`}: ${list}` };
   }
+  if (t.awaiting === 'timer' && t.wakeAt && !t.wake)
+    return { tone: 'wait', text: `Vuelve a mirar a las ${new Date(t.wakeAt).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}${t.checkBack ? `: ${t.checkBack}` : ''}` };
+  if (t.awaiting === 'task' && t.status === 'doing' && !t.wake) return { tone: 'you', text: 'Espera a que hagas una tarea suya: la tienes en Mis tareas' };
   if (t.awaiting === 'requester') return { tone: 'wait', text: `Espera a que ${name(t.from)} responda una pregunta` };
   if (t.waitFor?.length) {
     const list = t.waitFor
@@ -179,7 +182,7 @@ export function AlertList(props: { alerts: Alert[]; open: (id: number) => void }
             <span class="alert-links">
               {a.ticketIds.slice(0, 6).map((id) => (
                 <button class="link" onClick={() => props.open(id)} key={id}>
-                  #{id}
+                  <span class="ref">#{id}</span>
                 </button>
               ))}
             </span>
@@ -207,7 +210,7 @@ export function TicketTree(props: { ticket: Ticket; tickets: Ticket[]; link: (id
       <div class={`tree-node ${t.id === props.ticket.id ? 'current' : ''}`}>
         <Chip id={t.from} /> <span class="arrow">→</span> <Chip id={t.owner} />{' '}
         <a href={props.link(t.id)}>
-          #{t.id} {t.title}
+          <span class="ref">#{t.id}</span> {t.title}
         </a>{' '}
         <span class={`badge status-${t.status}`}>{t.outcome && t.outcome !== 'done' ? t.outcome : STATUS_LABEL[t.status]}</span>
       </div>
@@ -310,7 +313,7 @@ export function ConversationsView(props: { state: State; version: number; open: 
               {newTicket && (
                 <div class="chat-ticket">
                   <button class="link" onClick={() => props.open(m.ticketId)}>
-                    #{m.ticketId} {m.ticketTitle}
+                    <span class="ref">#{m.ticketId}</span> {m.ticketTitle}
                   </button>
                 </div>
               )}

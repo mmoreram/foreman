@@ -6,6 +6,7 @@ import {
   BASE,
   Logo,
   THEME_LABEL,
+  type Theme,
   useTheme,
   useVersion,
   Agent,
@@ -45,12 +46,15 @@ import {
   useCloseOnOutsideClick,
 } from './shared.tsx';
 import { DeployConfirm, DeployDetail, DeployView } from './deploy.tsx';
+import { answerNote, FormAnswersView, FormFields, missingText, useForm } from './form.tsx';
 import { ChatView } from './chat.tsx';
 import { AutopilotView } from './autopilot.tsx';
 import { SpecsView } from './specs.tsx';
 import { LoopView } from './loop.tsx';
 import { NewProject } from './newproject.tsx';
 import { SettingsView } from './settings.tsx';
+import { TaskLinks, TasksView } from './tasks.tsx';
+import { ReportsView } from './reports.tsx';
 import { Gallery } from './gallery.tsx';
 import { AlertList, ConversationsView, DaySummaryBar, DigestLine, ExplainBox, TicketTree, WhyLine, whyStopped } from './insights.tsx';
 
@@ -63,13 +67,16 @@ function useTicker(ms = 5000) {
   }, []);
 }
 
+/** Views with something picked in the hash (`/f/…`): the spec open, by its path; the task or report open, by its id. */
+const DOC_VIEWS: View[] = ['specs', 'tasks', 'reports'];
+
 /** `doc` is the spec open in the Specs tab, by its path from the project root. */
 type Route = { view: View; ticket: number | null; doc: string | null };
 
 function useRoute(): [Route, (next: Partial<Route>) => void] {
   const read = (): Route => {
-    const [, view, doc, ticket] = location.hash.match(/^#\/(board|chat|autopilot|loop|todo|activity|agents|talk|specs|deploy|history|settings)?(?:\/f\/([^/]+))?(?:\/t\/(\d+))?/) ?? [];
-    return { view: (view as View) || 'board', ticket: Number(ticket) || null, doc: doc && view === 'specs' ? decodeURIComponent(doc) : null };
+    const [, view, doc, ticket] = location.hash.match(/^#\/(board|tasks|reports|chat|autopilot|loop|todo|activity|agents|talk|specs|deploy|history|settings)?(?:\/f\/([^/]+))?(?:\/t\/(\d+))?/) ?? [];
+    return { view: (view as View) || 'board', ticket: Number(ticket) || null, doc: doc && DOC_VIEWS.includes(view as View) ? decodeURIComponent(doc) : null };
   };
   const [route, setRoute] = useState(read);
   useEffect(() => {
@@ -79,7 +86,7 @@ function useRoute(): [Route, (next: Partial<Route>) => void] {
   }, []);
   const go = (next: Partial<Route>) => {
     const r = { ...read(), ...next };
-    location.hash = `/${r.view}${r.view === 'specs' && r.doc ? `/f/${encodeURIComponent(r.doc)}` : ''}${r.ticket ? `/t/${r.ticket}` : ''}`;
+    location.hash = `/${r.view}${DOC_VIEWS.includes(r.view) && r.doc ? `/f/${encodeURIComponent(r.doc)}` : ''}${r.ticket ? `/t/${r.ticket}` : ''}`;
   };
   return [route, go];
 }
@@ -93,14 +100,17 @@ function resetsAt(iso: string | null): string {
 }
 
 /** Plan usage, as Claude Code reports it: the 5-hour window and the week. */
-function QuotaMeters(props: { quota: Quota | null; refreshing: boolean }) {
+function QuotaMeters(props: { quota: Quota | null; refreshing: boolean; usage?: State['usage']; maxPerHour?: number | null }) {
   const { quota } = props;
+  const runs = props.usage
+    ? ` Ejecuciones en la última hora: ${props.usage.lastHour}${props.maxPerHour ? ` de ${props.maxPerHour}` : ''}; hoy: ${props.usage.today}.`
+    : '';
   const meter = (label: string, hint: string, w: QuotaWindow | null) => {
     if (!w) return null;
     const pct = Math.round(w.utilization * 100);
     const level = w.status === 'rejected' || pct >= 90 ? 'full' : pct >= 70 ? 'high' : '';
     return (
-      <span class={`quota ${level}`} title={`${hint}. ${pct}% usado${w.resetsAt ? `; se reinicia ${resetsAt(w.resetsAt)}` : ''}.`}>
+      <span class={`quota ${level}`} title={`${hint}. ${pct}% usado${w.resetsAt ? `; se reinicia ${resetsAt(w.resetsAt)}` : ''}.${runs}`}>
         <span class="quota-label">{label}</span>
         <span class="quota-bar" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} aria-label={`${label}: ${pct}%`}>
           <span style={{ width: `${Math.min(100, pct)}%` }} />
@@ -168,6 +178,21 @@ function useOtherProjectsWaiting(state: State | null) {
   }, [state]);
 }
 
+/** Desktop notification when a report is ready: everything asked for one request has closed. */
+function useReportNotifications(state: State | null) {
+  const known = useRef<number | null>(null);
+  useEffect(() => {
+    if (!state?.reports) return;
+    const before = known.current;
+    const latest = state.reports.latest;
+    known.current = Math.max(before ?? 0, latest?.id ?? 0);
+    if (before === null || !latest || latest.id <= before) return;
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    const n = new Notification('Informe listo', { body: latest.title, tag: `report-${latest.id}` });
+    n.onclick = () => (focus(), (location.hash = `#/reports/f/${latest.id}`));
+  }, [state]);
+}
+
 /** Desktop notification when the chat answers and you aren't looking. */
 function useChatNotifications(state: State | null) {
   const wasRunning = useRef(false);
@@ -183,8 +208,202 @@ function useChatNotifications(state: State | null) {
   }, [state]);
 }
 
-/** The switcher's option that leaves for «Nuevo proyecto» (not a valid project id). */
-const NEW_PROJECT = '+new';
+/** Tabs always in sight: where the work and the person's part of it are. */
+const PRIMARY_TABS: [View, string][] = [
+  ['board', 'Tablero'],
+  ['tasks', 'Mis tareas'],
+  ['chat', 'Chat'],
+  ['reports', 'Informes'],
+  ['deploy', 'Deploy'],
+];
+/** The rest, under «Más»: planning, what happened, and the team. Configuración is the ⚙ on the right. */
+const MORE_TABS: [View, string][] = [
+  ['todo', 'TODO'],
+  ['specs', 'Specs'],
+  ['autopilot', 'Autopilot'],
+  ['loop', 'Loop'],
+  ['activity', 'Actividad'],
+  ['talk', 'Conversaciones'],
+  ['history', 'Histórico'],
+  ['agents', 'Agentes'],
+];
+
+/** What a tab shows next to its name: something waiting on you, or running. */
+function TabBadge(props: { view: View; state: State; waiting: number }) {
+  const { view: v, state } = props;
+  if (v === 'board' && props.waiting > 0) return <span class="pill wait">{props.waiting}</span>;
+  if (v === 'tasks' && state.tasks?.open) return <span class="pill wait">{state.tasks.open}</span>;
+  if (v === 'reports' && state.reports?.unseen) return <span class="pill on">{state.reports.unseen}</span>;
+  if (v === 'autopilot' && state.autopilot.active > 0) return <span class="count"> {state.autopilot.active}</span>;
+  if (v === 'loop' && state.loop?.status === 'active') return <span class="pill on">en marcha</span>;
+  if (v === 'loop' && state.loop?.status === 'paused') return <span class="pill wait">en pausa</span>;
+  if (v === 'history' && state.archived > 0) return <span class="count"> {state.archived}</span>;
+  if (v === 'chat' && state.chat.running) return <span class="pill on">respondiendo</span>;
+  if (v === 'chat' && state.chat.unread) return <span class="pill wait" title={state.chat.unread === 1 ? 'Una respuesta sin leer' : `${state.chat.unread} respuestas sin leer`}>!</span>;
+  if (v === 'deploy' && state.deploy.open) return <span class="pill on">en curso</span>;
+  return null;
+}
+
+/** The project switcher: a spinner by each project with an agent at work, so you see it without going in. */
+function ProjectMenu(props: { state: State; view: View }) {
+  const { state } = props;
+  const [open, setOpen] = useState(false);
+  const [at, setAt] = useState({ left: 0, top: 0 });
+  const button = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: Event) => {
+      if (!(e.target as Element).closest?.('.project-menu, .project-switch')) setOpen(false);
+    };
+    const esc = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
+    document.addEventListener('pointerdown', close);
+    document.addEventListener('keydown', esc);
+    return () => (document.removeEventListener('pointerdown', close), document.removeEventListener('keydown', esc));
+  }, [open]);
+  const working = (n: number) => {
+    const label = n === 1 ? 'Un agente trabajando' : `${n} agentes trabajando`;
+    return <span class="spinner" role="img" aria-label={label} title={label} />;
+  };
+  const othersBusy = state.projects.some((p) => p.id !== state.project.id && p.running > 0);
+  return (
+    <>
+      <button
+        ref={button}
+        class="project-switch"
+        aria-expanded={open}
+        aria-haspopup="menu"
+        title="Cambiar de proyecto, o crear uno nuevo"
+        onClick={() => {
+          const r = button.current!.getBoundingClientRect();
+          setAt({ left: r.left, top: r.bottom + 4 });
+          setOpen(!open);
+        }}
+      >
+        {state.project.name}
+        {othersBusy && <span class="spinner small" role="img" aria-label="Hay agentes trabajando en otro proyecto" title="Hay agentes trabajando en otro proyecto" />}
+        <span aria-hidden="true">▾</span>
+      </button>
+      {open && (
+        <div class="more-menu project-menu" role="menu" style={{ left: `${Math.max(8, at.left)}px`, top: `${at.top}px` }}>
+          {state.projects.map((p) => (
+            <a role="menuitem" href={`/p/${p.id}/#/${props.view}`} class={p.id === state.project.id ? 'active' : ''} key={p.id}>
+              <span class="project-name">
+                {p.name}
+                {p.running > 0 && working(p.running)}
+              </span>
+              {p.id !== state.project.id && p.waiting > 0 && (
+                <span class="pill wait" title={`${p.waiting} ${p.waiting === 1 ? 'ticket te espera' : 'tickets te esperan'}`}>
+                  {p.waiting}
+                </span>
+              )}
+            </a>
+          ))}
+          <a role="menuitem" href="/new/" class="project-new">
+            ＋ Nuevo proyecto…
+          </a>
+        </div>
+      )}
+    </>
+  );
+}
+
+/** «Más ▾»: the secondary tabs. Shows the current one's name when it is one of them. */
+function MoreMenu(props: { items: [View, string][]; active: View; state: State; waiting: number }) {
+  const [open, setOpen] = useState(false);
+  const [at, setAt] = useState({ left: 0, top: 0 });
+  const button = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: Event) => {
+      if (!(e.target as Element).closest?.('.more-menu, .more-button')) setOpen(false);
+    };
+    const esc = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
+    document.addEventListener('pointerdown', close);
+    document.addEventListener('keydown', esc);
+    addEventListener('hashchange', () => setOpen(false), { once: true });
+    return () => (document.removeEventListener('pointerdown', close), document.removeEventListener('keydown', esc));
+  }, [open]);
+  if (!props.items.length) return null;
+  const current = props.items.find(([v]) => v === props.active);
+  // Something worth a look in there (the loop paused, say) shows on the button too.
+  const busy = props.items.some(([v]) => v !== props.active && (v === 'loop' ? props.state.loop?.status === 'paused' : false));
+  return (
+    <>
+      <button
+        ref={button}
+        class={`more-button ${current ? 'active' : ''}`}
+        aria-expanded={open}
+        aria-haspopup="menu"
+        onClick={() => {
+          const r = button.current!.getBoundingClientRect();
+          setAt({ left: Math.min(r.left, innerWidth - 240), top: r.bottom + 4 });
+          setOpen(!open);
+        }}
+      >
+        {current ? current[1] : 'Más'}
+        {busy && <span class="dot" aria-label="hay algo pendiente" />} ▾
+      </button>
+      {open && (
+        <div class="more-menu" role="menu" style={{ left: `${Math.max(8, at.left)}px`, top: `${at.top}px` }}>
+          {props.items.map(([v, label]) => (
+            <a role="menuitem" href={`#/${v}`} class={props.active === v ? 'active' : ''} key={v} onClick={() => setOpen(false)}>
+              {label}
+              <TabBadge view={v} state={props.state} waiting={props.waiting} />
+            </a>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
+/** Configuración → Panel: what used to crowd the header. */
+function PanelSettings(props: { state: State; theme: Theme; nextTheme: () => void; onNotify: () => void }) {
+  const { state } = props;
+  const notifications = typeof Notification === 'undefined' ? 'unsupported' : Notification.permission;
+  return (
+    <section class="settings-card">
+      <h2>Panel y funcionamiento</h2>
+      <dl class="settings-terms">
+        <dt>Tareas a la vez</dt>
+        <dd>
+          <select
+            value={state.limits.maxConcurrentRuns}
+            onChange={(e) => api('/api/concurrency', { runs: Number(e.currentTarget.value) })}
+            aria-label="Tareas a la vez"
+          >
+            {Array.from({ length: Math.max(state.maxConcurrency, state.limits.maxConcurrentRuns) }, (_, i) => i + 1).map((n) => (
+              <option value={n} key={n}>
+                {n === 1 ? '1 tarea a la vez' : `${n} tareas a la vez`}
+              </option>
+            ))}
+          </select>
+          <span class="meta"> Comparten el repositorio: con más de una, dos agentes pueden tocar los mismos ficheros a la vez.</span>
+        </dd>
+        <dt>Uso</dt>
+        <dd>
+          {state.usage.lastHour}
+          {state.limits.maxRunsPerHour ? ` de ${state.limits.maxRunsPerHour}` : ''} ejecuciones en la última hora · {state.usage.today} hoy
+          <span class="meta"> (de tu suscripción: cuentan para los límites del plan)</span>
+        </dd>
+        <dt>Tema</dt>
+        <dd>
+          <button onClick={props.nextTheme} title="Auto (el del sistema), oscuro o claro">
+            {THEME_LABEL[props.theme]}
+          </button>
+          <span class="meta"> Se recuerda en este navegador.</span>
+        </dd>
+        <dt>Avisos</dt>
+        <dd>
+          {notifications === 'granted' && 'Activados: te avisa cuando un ticket te necesita o el Chat te responde.'}
+          {notifications === 'denied' && <span class="meta">Bloqueados en este navegador: se activan desde los permisos del sitio.</span>}
+          {notifications === 'unsupported' && <span class="meta">Este navegador no tiene avisos.</span>}
+          {notifications === 'default' && <button onClick={() => Notification.requestPermission().then(props.onNotify)}>Activar avisos</button>}
+        </dd>
+      </dl>
+    </section>
+  );
+}
 
 function App() {
   const version = useVersion();
@@ -203,6 +422,7 @@ function App() {
   useWaitingNotifications(state, open);
   useChatNotifications(state);
   useOtherProjectsWaiting(state);
+  useReportNotifications(state);
 
   if (!state) return <p class="empty">{error || 'Cargando…'}</p>;
   PEOPLE.clear();
@@ -210,96 +430,56 @@ function App() {
   PEOPLE.set('system', { name: 'Sistema', color: '#888' });
   for (const a of state.agents) PEOPLE.set(a.id, { name: a.name, color: a.color });
   const waiting = state.tickets.filter((t) => t.status === 'waiting').length;
+  const shown = (v: View) =>
+    (v !== 'deploy' || !!state.deploy.agent) && (v !== 'autopilot' || state.autopilot.enabled) && (v !== 'loop' || !!state.loop?.agent) && (v !== 'specs' || !!state.specs?.folders.length);
+  const primary = PRIMARY_TABS.filter(([v]) => shown(v));
+  const secondary = MORE_TABS.filter(([v]) => shown(v));
 
   return (
     <>
       <header>
         <h1>
           <Logo />
-          <select
-            class="project-switch"
-            value={state.project.id}
-            aria-label="Proyecto"
-            title="Cambiar de proyecto, o crear uno nuevo"
-            onChange={(e) => (location.href = e.currentTarget.value === NEW_PROJECT ? '/new/' : `/p/${e.currentTarget.value}/#/${route.view}`)}
-          >
-            {state.projects.map((p) => (
-              <option value={p.id} key={p.id}>
-                {p.name}
-                {p.id !== state.project.id && p.waiting ? ` · ${p.waiting} te ${p.waiting === 1 ? 'espera' : 'esperan'}` : ''}
-              </option>
-            ))}
-            <option value={NEW_PROJECT}>＋ Nuevo proyecto…</option>
-          </select>
+          <ProjectMenu state={state} view={route.view} />
         </h1>
         <nav class="tabs">
-          {(
-            [
-              ['board', 'Tablero'],
-              ['chat', 'Chat'],
-              ['activity', 'Actividad'],
-              ['todo', 'TODO'],
-              ['agents', 'Agentes'],
-              ['talk', 'Conversaciones'],
-              ['specs', 'Specs'],
-              ['autopilot', 'Autopilot'],
-              ['loop', 'Loop'],
-              ['deploy', 'Deploy'],
-              ['history', 'Histórico'],
-              ['settings', 'Configuración'],
-            ] as [View, string][]
-          )
-            .filter(([v]) => (v !== 'deploy' || state.deploy.agent) && (v !== 'autopilot' || state.autopilot.enabled) && (v !== 'loop' || !!state.loop?.agent) && (v !== 'specs' || !!state.specs?.folders.length))
-            .map(([v, label]) => (
+          {primary.map(([v, label]) => (
             <a href={`#/${v}`} class={route.view === v ? 'active' : ''} key={v}>
               {label}
-              {v === 'board' && waiting > 0 && <span class="pill wait">{waiting}</span>}
-              {v === 'autopilot' && state.autopilot.active > 0 && <span class="count"> {state.autopilot.active}</span>}
-              {v === 'loop' && state.loop?.status === 'active' && <span class="pill on">en marcha</span>}
-              {v === 'loop' && state.loop?.status === 'paused' && <span class="pill wait">en pausa</span>}
-              {v === 'history' && state.archived > 0 && <span class="count"> {state.archived}</span>}
-              {v === 'chat' && state.chat.running && <span class="pill on">respondiendo</span>}
-              {v === 'deploy' && state.deploy.open && <span class="pill on">en curso</span>}
+              <TabBadge view={v} state={state} waiting={waiting} />
             </a>
           ))}
+          <MoreMenu items={secondary} active={route.view} state={state} waiting={waiting} />
         </nav>
         <div class="header-status">
-          <QuotaMeters quota={state.quota} refreshing={state.quotaRefreshing} />
-          <span class="usage" title="Las ejecuciones usan tu suscripción de Claude: no se pagan aparte, pero cuentan para los límites de uso del plan.">
-            Última hora: {state.usage.lastHour}
-            {state.limits.maxRunsPerHour ? `/${state.limits.maxRunsPerHour}` : ''} ejecuciones · hoy: {state.usage.today}
-          </span>
-          {state.running.map((r) => (
-            <a class="badge running" href={`#/${route.view}/t/${r.ticketId}`} key={r.runId}>
-              ● <Chip id={r.agent} /> en #{r.ticketId} · {duration(r.startedAt, null)}
+          {state.running.length === 1 &&
+            state.running.map((r) => (
+              <a class="badge running" href={`#/${route.view}/t/${r.ticketId}`} key={r.runId}>
+                ● <Chip id={r.agent} /> en <span class="ref">#{r.ticketId}</span> · {duration(r.startedAt, null)}
+              </a>
+            ))}
+          {state.running.length > 1 && (
+            <a class="badge running" href="#/board" title={state.running.map((r) => `${r.agent} en #${r.ticketId}`).join(' · ')}>
+              ● {state.running.length} trabajando
             </a>
-          ))}
-          {state.blocked && <span class="badge warn">{state.blocked}</span>}
+          )}
+          {state.blocked && (
+            <span class="badge warn" title={state.blocked}>
+              {state.blocked}
+            </span>
+          )}
         </div>
         <div class="header-actions">
-          {typeof Notification !== 'undefined' && Notification.permission === 'default' && (
-            <button onClick={() => Notification.requestPermission().then(() => setState({ ...state }))}>Activar avisos</button>
-          )}
-          <button onClick={nextTheme} title="Cambiar tema: auto (el del sistema), oscuro o claro">
-            {THEME_LABEL[theme]}
+          <QuotaMeters quota={state.quota} refreshing={state.quotaRefreshing} usage={state.usage} maxPerHour={state.limits.maxRunsPerHour} />
+          <button onClick={() => api('/api/pause', { paused: !state.paused })} class={state.paused ? 'paused' : ''} title={state.paused ? 'Los agentes están parados: reanudar' : 'Parar de lanzar agentes (lo que está en marcha termina)'}>
+            {state.paused ? '▶ Reanudar' : '❚❚ Pausar'}
           </button>
-          <label class="concurrency" title="Cuántos agentes pueden trabajar a la vez. Comparten el repositorio: con más de uno, pueden tocar los mismos ficheros a la vez.">
-            <select
-              value={state.limits.maxConcurrentRuns}
-              onChange={(e) => api('/api/concurrency', { runs: Number(e.currentTarget.value) })}
-              aria-label="Tareas a la vez"
-            >
-              {Array.from({ length: Math.max(state.maxConcurrency, state.limits.maxConcurrentRuns) }, (_, i) => i + 1).map((n) => (
-                <option value={n} key={n}>
-                  {n === 1 ? '1 tarea a la vez' : `${n} tareas a la vez`}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button onClick={() => api('/api/pause', { paused: !state.paused })}>{state.paused ? 'Reanudar' : 'Pausar'}</button>
           <button class="primary" onClick={() => setCreating({})}>
             Nuevo ticket
           </button>
+          <a href="#/settings" class={`icon-link ${route.view === 'settings' ? 'active' : ''}`} title="Configuración: proyecto, MCP, panel (tema, avisos, tareas a la vez)" aria-label="Configuración">
+            ⚙
+          </a>
         </div>
       </header>
 
@@ -310,7 +490,15 @@ function App() {
         {route.view === 'todo' && <TodoView state={state} version={version} open={open} request={setCreating} />}
         {route.view === 'autopilot' && <AutopilotView state={state} version={version} open={open} />}
         {route.view === 'loop' && <LoopView state={state} version={version} open={open} />}
-        {route.view === 'settings' && <SettingsView state={state} version={version} />}
+        {route.view === 'tasks' && <TasksView state={state} version={version} open={open} selected={route.doc} select={(doc) => go({ doc, ticket: null })} />}
+        {route.view === 'reports' && <ReportsView state={state} version={version} open={open} selected={route.doc} select={(doc) => go({ doc, ticket: null })} />}
+        {route.view === 'settings' && (
+          <SettingsView
+            state={state}
+            version={version}
+            panel={<PanelSettings state={state} theme={theme} nextTheme={nextTheme} onNotify={() => setState({ ...state })} />}
+          />
+        )}
         {route.view === 'specs' && <SpecsView state={state} version={version} doc={route.doc} select={(doc) => go({ doc })} />}
         {route.view === 'chat' && <ChatView state={state} version={version} />}
         {route.view === 'talk' && <ConversationsView state={state} version={version} open={open} />}
@@ -471,11 +659,33 @@ function TicketCard(props: {
         {!running && t.wake && <span class="badge">en cola</span>}
         {t.status === 'doing' && t.awaiting === 'children' && <span class="badge">espera subtickets</span>}
         {t.status === 'doing' && t.awaiting === 'requester' && <span class="badge">pregunta a {t.from}</span>}
-        {t.status !== 'done' && !!t.waitFor?.length && <span class="badge">espera a {t.waitFor.map((id) => `#${id}`).join(', ')}</span>}
+        {t.status === 'doing' && t.awaiting === 'task' && !t.wake && <span class="badge you">espera tu tarea</span>}
+        {t.status === 'doing' && t.awaiting === 'timer' && !t.wake && t.wakeAt && (
+          <span class="badge" title={t.checkBack ?? ''}>⏱ revisa a las {new Date(t.wakeAt).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}</span>
+        )}
+        {t.status !== 'done' && !!t.waitFor?.length && <span class="badge">
+            espera a{' '}
+            {t.waitFor.map((id, i) => (
+              <span key={id}>
+                {i > 0 && ', '}
+                {/* The card is a button: a link can't go inside, so this opens the ticket by hand. */}
+                <span
+                  class="ref ref-link"
+                  role="link"
+                  tabIndex={0}
+                  title={`Abrir #${id}`}
+                  onClick={(e) => (e.stopPropagation(), props.open(id))}
+                  onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), e.stopPropagation(), props.open(id))}
+                >
+                  #{id}
+                </span>
+              </span>
+            ))}
+          </span>}
         {t.reassigns > 0 && <span class="badge">reasignado ×{t.reassigns}</span>}
         {t.outcome === 'failed' && <span class="badge warn">fallido</span>}
         {t.outcome === 'cancelled' && <span class="badge">cancelado</span>}
-        {t.parentId && <span class="badge">de #{t.parentId}</span>}
+        {t.parentId && <span class="badge">de <span class="ref">#{t.parentId}</span></span>}
         {t.schedule && <span class="badge" title={t.schedule.rule}>⟳ programado</span>}
         {t.loopTurn && <span class="badge by-loop">turno del loop</span>}
         {t.fromLoop && <span class="badge by-loop">del loop</span>}
@@ -488,7 +698,7 @@ function TicketCard(props: {
 
 function activityLine(a: Activity): { icon: string; text: any; body?: string } {
   const who = <Chip id={a.actor} />;
-  const ticket = <strong>#{a.ticketId}</strong>;
+  const ticket = <strong><span class="ref">#{a.ticketId}</span></strong>;
   switch (a.kind) {
     case 'ticket':
       return { icon: '＋', text: <>{who} abre {ticket} para <Chip id={a.detail} /></> };
@@ -707,7 +917,7 @@ function TodoView(props: { state: State; version: number; open: (id: number) => 
                     <div class="todo-actions">
                       {link && (
                         <button class={`badge status-${link.status}`} onClick={() => props.open(link.ticketId)}>
-                          #{link.ticketId} · {link.outcome && link.outcome !== 'done' ? link.outcome : STATUS_LABEL[link.status]}
+                          <span class="ref">#{link.ticketId}</span> · {link.outcome && link.outcome !== 'done' ? link.outcome : STATUS_LABEL[link.status]}
                         </button>
                       )}
                       {link && <Chip id={link.owner} />}
@@ -856,7 +1066,7 @@ function AgentsView(props: { state: State; selected: number | null; open: (id: n
               </h2>
               {run ? (
                 <button class="badge running" onClick={() => props.open(run.ticketId)}>
-                  ● trabajando en #{run.ticketId} · {duration(run.startedAt, null)}
+                  ● trabajando en <span class="ref">#{run.ticketId}</span> · {duration(run.startedAt, null)}
                 </button>
               ) : (
                 <span class="badge">en espera</span>
@@ -940,11 +1150,15 @@ function TicketDetail(props: {
   useEffect(() => setDraft(''), [props.id]);
   useCloseOnOutsideClick(props.close);
 
-  const act = async (action: string, body = draft) => {
+  // The question it waits on, if it came with a form: filled in here, sent with «Enviar».
+  const asked = detail?.ticket.status === 'waiting' ? [...detail.messages].reverse().find((m) => m.kind === 'question') : null;
+  const askedForm = asked?.form ?? null;
+  const formState = useForm(askedForm, asked?.id);
+  const act = async (action: string, body = draft, form?: unknown) => {
     setBusy(true);
     setError('');
     try {
-      setDetail(await api<Detail>(`/api/tickets/${props.id}/${action}`, { body }));
+      setDetail(await api<Detail>(`/api/tickets/${props.id}/${action}`, form === undefined ? { body } : { body, form }));
       setDraft('');
     } catch (e) {
       setError((e as Error).message);
@@ -963,6 +1177,8 @@ function TicketDetail(props: {
   const { ticket: t, messages, children, runs } = detail;
   const question = t.status === 'waiting' ? [...messages].reverse().find((m) => m.kind === 'question') : null;
   const liveRun = props.running.find((r) => r.ticketId === t.id);
+  /** The form an answer answers: the last question with one before it. */
+  const formFor = (id: number) => messages.filter((x) => x.id < id && x.kind === 'question').pop()?.form ?? null;
   const link = (id: number) => `#/${props.view}/t/${id}`;
 
   return (
@@ -993,7 +1209,7 @@ function TicketDetail(props: {
         )}
         {t.fixesDeploy && (
           <a class="badge warn" href={`#/deploy/t/${t.fixesDeploy}`} title="Lo abrió Foreman al fallar ese deploy">
-            arregla el deploy #{t.fixesDeploy}
+            arregla el deploy <span class="ref">#{t.fixesDeploy}</span>
           </a>
         )}
         {t.schedule && (
@@ -1004,7 +1220,7 @@ function TicketDetail(props: {
         <span class="meta">creado {ago(t.createdAt)}</span>
         {t.parentId && (
           <span class="meta">
-            · subticket de <a href={link(t.parentId)}>#{t.parentId}</a>
+            · subticket de <a href={link(t.parentId)}><span class="ref">#{t.parentId}</span></a>
           </span>
         )}
         {t.todo && (
@@ -1014,9 +1230,15 @@ function TicketDetail(props: {
         )}
       </div>
       <WhyLine reason={whyStopped(t, props.state)} long />
+      <TaskLinks tasks={detail.tasks} />
       <h3>Conversación <span class="meta">· lo más nuevo arriba</span></h3>
       <div class="compose" id="compose">
-        {question?.options && (
+        {askedForm && (
+          <div class="form-box">
+            <FormFields form={askedForm} values={formState.values} set={formState.set} disabled={busy} />
+          </div>
+        )}
+        {question?.options && !askedForm && (
           <div class="options">
             {question.options.map((o) => (
               <button
@@ -1035,15 +1257,25 @@ function TicketDetail(props: {
           value={draft}
           onInput={(e) => setDraft(e.currentTarget.value)}
           placeholder={
-            t.status === 'waiting' ? 'Tu respuesta… (admite Markdown)' : t.status === 'done' ? 'Qué falta (para reabrir)…' : 'Comentario para el agente…'
+            t.status === 'waiting' ? (askedForm ? 'Una nota con el formulario (opcional), o tu respuesta si prefieres no rellenarlo…' : 'Tu respuesta… (admite Markdown)') : t.status === 'done' ? 'Qué falta (para reabrir)…' : 'Comentario para el agente…'
           }
           rows={4}
         />
         {error && <p class="error">{error}</p>}
         <div class="actions">
+          {t.status === 'waiting' && askedForm && (
+            <button
+              class="primary"
+              disabled={busy || formState.missing.length > 0}
+              title={missingText(formState.missing) || 'Envía el formulario, con lo que hayas escrito debajo como nota'}
+              onClick={() => act('answer', draft, formState.values)}
+            >
+              {askedForm.submit || 'Enviar'}
+            </button>
+          )}
           {t.status === 'waiting' && (
-            <button class="primary" disabled={busy || !draft.trim()} onClick={() => act('answer')}>
-              Responder
+            <button class={askedForm ? '' : 'primary'} disabled={busy || !draft.trim()} onClick={() => act('answer')} title={askedForm ? 'Responder solo con el texto, sin el formulario' : undefined}>
+              {askedForm ? 'Responder sin formulario' : 'Responder'}
             </button>
           )}
           {/* Foreman handed it back (a failed or cut run, a limit): going on is the usual answer. */}
@@ -1089,7 +1321,20 @@ function TicketDetail(props: {
                 {KIND_LABEL[m.kind] ?? m.kind} · {clock(m.createdAt)} ({ago(m.createdAt)})
               </span>
             </div>
-            <Markdown text={m.body} />
+            {m.answers && formFor(m.id) ? (
+              <>
+                <FormAnswersView form={formFor(m.id)!} answers={m.answers} />
+                {answerNote(m.body) && <Markdown text={answerNote(m.body)} />}
+              </>
+            ) : (
+              <Markdown text={m.body} />
+            )}
+            {m.form && (
+              <p class="meta form-note">
+                📋 Con un formulario de {m.form.fields.length} {m.form.fields.length === 1 ? 'campo' : 'campos'}
+                {m.id === asked?.id ? ': lo tienes arriba.' : '.'}
+              </p>
+            )}
             {m.images.length > 0 && <Gallery images={m.images} src={(i) => url(`/api/messages/${m.id}/images/${i}`)} />}
           </li>
         ))}

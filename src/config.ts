@@ -61,6 +61,12 @@ export type Limits = {
    */
   resultGraceSeconds: number;
   /**
+   * Times one ticket can ask to be woken later (check_back) to look at something running outside
+   * its run, such as a long import. Those wakes don't count for maxRunsPerTicket; past this, the
+   * ticket goes to the person.
+   */
+  maxCheckBacks: number;
+  /**
    * Runs cut in a row (timeout or stuck) that are retried on their own, resuming the session.
    * Past it, the ticket goes to the human.
    */
@@ -156,6 +162,7 @@ const DEFAULT_LIMITS: Limits = {
   runTimeoutMinutes: 30,
   stallMinutes: 10,
   resultGraceSeconds: 20,
+  maxCheckBacks: 30,
   maxTimeoutRetries: 2,
   compactAtPercent: 50,
   pauseAtQuotaPercent: 90,

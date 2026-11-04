@@ -155,7 +155,7 @@ function Turn(props: { turn: LoopTurn; open: (id: number) => void }) {
   const { turn } = props;
   const link = (t: LoopTicket) => (
     <button class="link" onClick={() => props.open(t.id)} key={t.id}>
-      #{t.id} {t.title}
+      <span class="ref">#{t.id}</span> {t.title}
     </button>
   );
   const pending = !turn.decision;
@@ -171,7 +171,7 @@ function Turn(props: { turn: LoopTurn; open: (id: number) => void }) {
       <div class="loop-turn-head">
         <span class="loop-decision">{label}</span>
         <button class="link meta" onClick={() => props.open(turn.ticketId)}>
-          {when(turn.openedAt)} · turno #{turn.ticketId}
+          {when(turn.openedAt)} · turno <span class="ref">#{turn.ticketId}</span>
         </button>
         {(turn.fiveHour !== null || turn.sevenDay !== null) && (
           <span class="meta">
