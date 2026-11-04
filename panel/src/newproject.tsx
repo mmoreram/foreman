@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { Steps } from './chat.tsx';
+import { DictateButton } from './dictation.tsx';
 import { Markdown } from './markdown.tsx';
 import { api, clock, duration, Logo, THEME_LABEL, useTheme, useVersion, type ProjectSummary } from './shared.tsx';
 
@@ -286,7 +287,7 @@ function Conversation(props: { setup: Setup }) {
             ref={input}
             rows={3}
             value={draft}
-            placeholder="Responde al asistente… (Intro envía, Mayús+Intro salta de línea)"
+            placeholder="Responde al asistente, o dícteselo con 🎤… (Intro envía, Mayús+Intro salta de línea)"
             onInput={(e) => setDraft(e.currentTarget.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -295,9 +296,12 @@ function Conversation(props: { setup: Setup }) {
               }
             }}
           />
-          <button class="primary" type="submit" disabled={!draft.trim() || busy}>
-            Enviar
-          </button>
+          <div class="compose-actions">
+            <DictateButton value={draft} onChange={setDraft} onError={setError} disabled={busy} />
+            <button class="primary" type="submit" disabled={!draft.trim() || busy}>
+              Enviar
+            </button>
+          </div>
         </form>
       </section>
       <ProposalCard setup={setup} busy={busy} onCreate={create} />

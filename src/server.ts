@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, watchFile } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, join, relative, sep } from 'node:path';
-import { Bus, BusError, DEPLOY_STEPS, MAX_CONCURRENCY, MAX_IMAGE_BYTES, MAX_IMAGES, type DeployTarget, type Priority, type Upload } from './bus.ts';
+import { Bus, BusError, DECISION_MODES, DEPLOY_STEPS, MAX_CONCURRENCY, MAX_IMAGE_BYTES, MAX_IMAGES, type DecisionMode, type DeployTarget, type Priority, type Upload } from './bus.ts';
 import { HUMAN, loadConfig } from './config.ts';
 import { openEntry, registryPath, type Project } from './projects.ts';
 import { Chat } from './chat.ts';
@@ -134,7 +134,7 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
   const state = () => ({
     project: { id: project.id, name: project.name },
     projects: others(),
-    agents: config.agents.map(({ id, name, description, owns, color }) => ({ id, name, description, owns: owns ?? [], color })),
+    agents: config.agents.map(({ id, name, description, owns, color }) => ({ id, name, description, owns: owns ?? [], color, decisions: bus.decisionMode(id) })),
     human: { id: HUMAN, name: 'Tú', color: config.humanColor },
     planners: config.planners,
     tickets: bus.tickets({ archived: false }),
@@ -328,6 +328,13 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
       if (path === '/api/quota') {
         refreshQuota();
         return send(202, { refreshing: true });
+      }
+      if (path === '/api/decisions') {
+        const mode = text(body.mode) as DecisionMode;
+        if (!DECISION_MODES.includes(mode)) throw new BusError('modo de decisión desconocido');
+        bus.setDecisionMode(text(body.agent), mode);
+        changed();
+        return send(200, { agent: text(body.agent), mode });
       }
       if (path === '/api/concurrency') {
         bus.setConcurrency(Number(body.runs));

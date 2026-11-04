@@ -28,7 +28,12 @@ const schema = (properties: Record<string, unknown>, required: string[] = []) =>
  * AGENT_BUS_*, from a dispatcher started before the rename). An interactive session without
  * them passes `as` to say which agent it is.
  */
-export function tools(bus: Bus, env: { agent?: string; ticketId?: number }): Tool[] {
+/**
+ * `waits`: whether the dispatcher that launched this server knows how to wake a ticket that waits
+ * on others (wait_for, «after»). One started before they existed doesn't: it would leave the
+ * ticket to the person and start an «after» ticket early, so they are left out until it restarts.
+ */
+export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?: boolean }): Tool[] {
   const me = (a: Args): string => {
     const id = env.agent ?? a.as;
     if (!id) throw new BusError('falta «as»: di qué agente eres');
@@ -132,6 +137,17 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number }): Too
           ...(env.ticketId
             ? {}
             : { parent_id: int('El ticket tuyo en curso del que esto es una dependencia. Sin él, solo si eres planificador.') }),
+          ...(env.waits === false
+            ? {}
+            : {
+                after: {
+                  type: 'array',
+                  items: { type: 'integer' },
+                  description:
+                    'Tickets que tienen que cerrarse antes de que este empiece (opcional): se queda en Backlog hasta entonces y le llegan sus resultados. ' +
+                    'Para ordenar trabajo que depende de otro que ya está en el tablero.',
+                },
+              }),
         },
         ['to', 'title', 'why'],
       ),
@@ -148,6 +164,7 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number }): Too
           priority: a.priority,
           repoImages: a.images,
           parentId: env.ticketId ?? a.parent_id ?? null,
+          after: a.after,
         });
         const wrong = misroutes(bus.config, a.to, [a.title, a.why, a.context, ...(a.done_when ?? [])].join('\n'));
         const warning = wrong.length
@@ -157,6 +174,30 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number }): Too
         return `Creado ${ticketLine(t)}. Termina tu turno; te despertaremos con el resultado.${warning}`;
       },
     },
+    ...(env.waits === false
+      ? []
+      : [
+          {
+            name: 'wait_for',
+            description:
+              'Tu ticket no puede seguir hasta que se cierren otros que ya están en el tablero (no subtickets tuyos: para pedir algo nuevo, create_ticket). ' +
+              'El ticket se queda esperando sin molestar a nadie; cada vez que se cierra uno, su resultado llega aquí, y cuando se han cerrado todos ' +
+              'se te despierta en este mismo ticket. No pidas a la persona que te avise: usa esto. Después termina tu turno.',
+            inputSchema: schema(
+              {
+                ...as,
+                tickets: { type: 'array', items: { type: 'integer' }, description: 'Los números de los tickets a los que esperas: [212, 213].' },
+                reason: str('Qué necesitas de ellos para seguir, en una frase.'),
+                ticket_id: int('Por defecto, tu ticket actual.'),
+              },
+              ['tickets', 'reason'],
+            ),
+            call: (a: Args) => {
+              const t = bus.waitForTickets({ agent: me(a), ticketId: ticketId(a), tickets: a.tickets, reason: a.reason });
+              return `Esperando a ${t.waitFor.map((id) => `#${id}`).join(', ')}. Termina tu turno ahora; te despertaremos cuando se cierren.`;
+            },
+          } satisfies Tool,
+        ]),
     {
       name: 'reply',
       description:
@@ -171,7 +212,7 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number }): Too
       name: 'ask_human',
       description:
         'Pregunta o pide aprobación al humano. El ticket pasa a «Esperando a ti» en su panel. ' +
-        'Úsalo para decisiones de producto, cualquier cosa irreversible o hacia fuera (deploy, publicar, borrar) ' +
+        'Úsalo cuando tu forma de decidir dice que preguntes (la regla 4 de tu protocolo; sin él, antes de cualquier cosa irreversible o hacia fuera) ' +
         'y cuando te falte algo que solo esa persona sabe. Después termina tu turno: se te despertará con su respuesta.',
       inputSchema: schema(
         {
@@ -480,6 +521,8 @@ export function serveMcp(config: Config) {
   const env = {
     agent: fromEnv('AGENT') || undefined,
     ticketId: fromEnv('TICKET') ? Number(fromEnv('TICKET')) : undefined,
+    // Only a dispatcher from before the rename passes AGENT_BUS_*, and it predates waits too.
+    waits: !(process.env.AGENT_BUS_AGENT && !process.env.FOREMAN_AGENT),
   };
   const list = tools(bus, env);
   const send = (msg: unknown) => process.stdout.write(JSON.stringify(msg) + '\n');

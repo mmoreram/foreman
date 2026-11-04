@@ -58,7 +58,7 @@ header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; pad
 .error { color: var(--warn); }
 .empty { padding: 24px; }
 
-.board { display: grid; grid-template-columns: repeat(4, minmax(220px, 1fr)); gap: 12px; padding: 16px; overflow-x: auto; }
+.board { display: grid; grid-template-columns: repeat(5, minmax(200px, 1fr)); gap: 12px; padding: 16px; overflow-x: auto; }
 .column { min-width: 0; }
 .column h2 { margin-bottom: 8px; }
 .column.waiting h2 { color: var(--wait); }
@@ -66,6 +66,8 @@ header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; pad
 .card { display: block; width: 100%; text-align: left; margin-bottom: 8px; padding: 10px; }
 .card.selected { outline: 2px solid var(--accent); }
 .column.waiting .card { border-color: var(--wait); }
+.column.blocked h2 { color: var(--muted); }
+.column.blocked .card { border-style: dashed; }
 .card-title { font-weight: 600; }
 .id { color: var(--muted); font-weight: normal; }
 .tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
@@ -657,4 +659,20 @@ a.button.primary { background: var(--accent); border-color: var(--accent); color
   .newp { grid-template-columns: minmax(0, 1fr); height: auto; }
   .newp-chat { height: calc(100vh - 57px); }
   .newp-proposal { border-left: 0; border-top: 1px solid var(--line); }
+}
+
+/* Cómo decide cada agente */
+.decisions { margin: 8px 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.decisions .meta { margin: 0; }
+.segmented { display: flex; flex-wrap: wrap; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.segmented button { flex: 1 1 auto; border: 0; border-radius: 0; padding: 4px 6px; font-size: 12px; background: var(--surface); color: var(--muted); }
+.segmented button + button { border-left: 1px solid var(--line); }
+.segmented button.on { background: var(--accent); color: #fff; }
+
+/* Dictado */
+.compose-actions { display: flex; gap: 8px; align-items: center; }
+button.dictate.on { border-color: var(--warn); color: var(--warn); }
+@media (max-width: 720px) {
+  .newp-chat .chat-compose { grid-template-columns: minmax(0, 1fr); }
+  .newp-chat .compose-actions { justify-content: flex-end; }
 }

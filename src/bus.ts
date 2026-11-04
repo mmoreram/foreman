@@ -15,7 +15,15 @@ import {
 export type Status = 'backlog' | 'doing' | 'waiting' | 'done';
 export type Outcome = 'done' | 'failed' | 'cancelled';
 /** What a `doing` ticket is waiting on while no agent runs it. `waiting` tickets always wait on the human. */
-export type Awaiting = 'children' | 'requester' | 'human';
+export type Awaiting = 'children' | 'requester' | 'human' | 'tickets';
+/**
+ * How an agent decides when there are options: «ask» asks the person every time; «safe» takes the
+ * option it recommends except for anything irreversible or outward (the default, as it always
+ * was); «auto» always takes it. What Foreman forbids (git push, deploys nobody confirmed, a
+ * project's disallowedTools) stays forbidden in all three.
+ */
+export type DecisionMode = 'ask' | 'safe' | 'auto';
+export const DECISION_MODES: DecisionMode[] = ['ask', 'safe', 'auto'];
 export type MessageKind = 'note' | 'question' | 'answer' | 'result' | 'system' | 'step';
 export type Priority = 'alta' | 'normal' | 'baja';
 export const PRIORITIES: Priority[] = ['alta', 'normal', 'baja'];
@@ -51,6 +59,8 @@ export type NewTicket = {
   /** Images from the repo an agent sends along, in order: copied when the ticket is opened. */
   repoImages?: string[];
   parentId?: number | null;
+  /** Tickets that have to close first: until then the dispatcher leaves it in the backlog. */
+  after?: number[];
 };
 
 /** The standard close-out: what was done, where, how it was checked and what's left. */
@@ -162,6 +172,11 @@ export type Ticket = {
   depth: number;
   wake: boolean;
   awaiting: Awaiting | null;
+  /**
+   * Other tickets (not its subtickets) it is waiting on, still open: one in the backlog doesn't
+   * start, one in doing sleeps. When the last of them closes, it is cleared and the ticket goes on.
+   */
+  waitFor: number[];
   sessionId: string | null;
   runsSinceHuman: number;
   reassigns: number;
@@ -515,6 +530,7 @@ function toTicket(r: Record<string, any>): Ticket {
     depth: r.depth,
     wake: !!r.wake,
     awaiting: r.awaiting,
+    waitFor: r.wait_for ? JSON.parse(r.wait_for) : [],
     sessionId: r.session_id,
     runsSinceHuman: r.runs_since_human,
     reassigns: r.reassigns,
@@ -664,6 +680,7 @@ export class Bus {
     if (!columns.has('from_loop')) this.db.exec('ALTER TABLE tickets ADD COLUMN from_loop INTEGER');
     if (!runColumns.has('digest')) this.db.exec('ALTER TABLE runs ADD COLUMN digest TEXT');
     if (!columns.has('priority')) this.db.exec("ALTER TABLE tickets ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'");
+    if (!columns.has('wait_for')) this.db.exec('ALTER TABLE tickets ADD COLUMN wait_for TEXT');
     this.migrateSearch();
   }
 
@@ -1076,6 +1093,26 @@ export class Bus {
     this.db
       .prepare("INSERT INTO settings (key, value) VALUES ('maxConcurrentRuns', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
       .run(String(runs));
+  }
+
+  /** Each agent's decision mode, as chosen in the panel; those not in it use «safe». */
+  decisionModes(): Record<string, DecisionMode> {
+    const raw = this.db.prepare("SELECT value FROM settings WHERE key = 'decisionModes'").get()?.value;
+    return raw ? JSON.parse(String(raw)) : {};
+  }
+
+  decisionMode(agent: string): DecisionMode {
+    return this.decisionModes()[agent] ?? 'safe';
+  }
+
+  setDecisionMode(agent: string, mode: DecisionMode) {
+    this.assertAgent(agent);
+    if (!DECISION_MODES.includes(mode)) throw new BusError(`modo de decisión: ${DECISION_MODES.join(', ')}`);
+    const modes = { ...this.decisionModes(), [agent]: mode };
+    if (mode === 'safe') delete modes[agent];
+    this.db
+      .prepare("INSERT INTO settings (key, value) VALUES ('decisionModes', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(JSON.stringify(modes));
   }
 
   /** The chat with an agent, oldest first: the last `limit` messages. */
@@ -1707,6 +1744,7 @@ export class Bus {
       } else throw new BusError('decision: work, wait o done');
       this.addMessage(t.id, input.agent, 'result', summary);
       this.update(t.id, { status: 'done', outcome: 'done', awaiting: null, wake: 0 });
+      this.releaseWaiters(t, 'done', summary);
       this.db
         .prepare('UPDATE loop_turns SET decided_at = ?, decision = ?, reason = ?, wake_at = ?, tickets = ? WHERE id = ?')
         .run(now(), input.decision, reason, wakeAt, JSON.stringify(opened), t.loopTurn);
@@ -1789,6 +1827,101 @@ export class Bus {
     );
   }
 
+  /** Most tickets one ticket can wait on at once. */
+  static readonly MAX_WAITS = 10;
+
+  /**
+   * Checks the tickets `waiter` would wait on (null: a ticket not created yet) and returns them
+   * sorted and without repeats. They have to exist and be open, and none may already wait, through
+   * any chain of waits or subtickets, on `waiter`: that would be a deadlock.
+   */
+  private checkWaits(waiter: number | null, ids: unknown): number[] {
+    if (!Array.isArray(ids) || !ids.length) throw new BusError('di a qué tickets esperas: una lista de números');
+    const list = [...new Set(ids.map(Number))].sort((a, b) => a - b);
+    if (list.some((n) => !Number.isInteger(n) || n <= 0)) throw new BusError('los tickets se dicen por su número: [12, 15]');
+    if (list.length > Bus.MAX_WAITS) throw new BusError(`como mucho ${Bus.MAX_WAITS} tickets a la vez`);
+    for (const id of list) {
+      if (id === waiter) throw new BusError('un ticket no puede esperarse a sí mismo');
+      const t = this.ticketOrNull(id);
+      if (!t) throw new BusError(`no existe el ticket #${id}`);
+      if (t.status === 'done') throw new BusError(`el ticket #${id} ya está cerrado: no hay que esperarlo`);
+    }
+    if (waiter !== null) {
+      // What each open ticket waits on: its own waits and its open subtickets.
+      const next = (id: number) => {
+        const t = this.ticketOrNull(id);
+        if (!t || t.status === 'done') return [];
+        const children = this.db.prepare("SELECT id FROM tickets WHERE parent_id = ? AND status != 'done'").all(id).map((r) => Number(r.id));
+        return [...t.waitFor, ...children];
+      };
+      const seen = new Set<number>();
+      const stack = [...list];
+      while (stack.length) {
+        const id = stack.pop()!;
+        if (id === waiter) throw new BusError(`#${waiter} no puede esperar a esos tickets: alguno ya espera, directa o indirectamente, a #${waiter}`);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        stack.push(...next(id));
+      }
+    }
+    return list;
+  }
+
+  /**
+   * The owner of a ticket in progress can't go on until other tickets close (not its subtickets:
+   * work already on the board). It sleeps until the last one closes, gets their results, and is
+   * woken in the same session. The tickets it waits on are worked as usual.
+   */
+  waitForTickets(input: { agent: string; ticketId: number; tickets: unknown; reason: string }): Ticket {
+    return this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      this.assertOwner(t, input.agent);
+      if (t.status !== 'doing') throw new BusError(`solo puedes esperar desde un ticket que estés haciendo, y el #${t.id} está en ${t.status}`);
+      if (t.loopTurn) throw new BusError('un turno del loop no espera: ciérralo con loop_decide (wait)');
+      const reason = input.reason?.trim();
+      if (!reason) throw new BusError('falta «reason»: qué necesitas de esos tickets');
+      const list = [...new Set([...t.waitFor, ...this.checkWaits(t.id, input.tickets)])].sort((a, b) => a - b);
+      this.addMessage(t.id, input.agent, 'note', `Espera a ${this.ticketList(list)} para seguir: ${reason}`);
+      this.update(t.id, { wait_for: JSON.stringify(list), awaiting: 'tickets', wake: 0 });
+      return this.ticket(t.id);
+    });
+  }
+
+  /** «#12 «Título» y #15 «Otro»», for messages. */
+  private ticketList(ids: number[]): string {
+    const one = (id: number) => `#${id} «${this.ticketOrNull(id)?.title ?? '?'}»`;
+    return ids.length === 1 ? one(ids[0]) : `${ids.slice(0, -1).map(one).join(', ')} y ${one(ids.at(-1)!)}`;
+  }
+
+  /**
+   * A ticket closed: tells every ticket that waited on it, with its result, and lets go of those
+   * that have nothing left to wait on (one in doing wakes; one in the backlog can start).
+   */
+  private releaseWaiters(closed: Ticket, outcome: Outcome, summary: string) {
+    const label = outcome === 'done' ? 'terminado' : outcome === 'failed' ? 'fallido' : 'cancelado';
+    const waiters = this.db
+      .prepare("SELECT * FROM tickets WHERE wait_for IS NOT NULL AND status != 'done' AND EXISTS (SELECT 1 FROM json_each(wait_for) WHERE value = ?)")
+      .all(closed.id)
+      .map(toTicket);
+    for (const w of waiters) {
+      const left = w.waitFor.filter((id) => id !== closed.id && this.ticketOrNull(id)?.status !== 'done');
+      this.addMessage(
+        w.id,
+        'system',
+        'result',
+        `#${closed.id} «${closed.title}», al que esperaba, ${label}:\n\n${summary}` +
+          (left.length ? `\n\nSigue esperando a ${this.ticketList(left)}.` : outcome === 'done' ? '' : '\n\nYa no espera a nada más: decide cómo seguir.'),
+      );
+      if (left.length) {
+        this.update(w.id, { wait_for: JSON.stringify(left) });
+        continue;
+      }
+      this.update(w.id, { wait_for: null });
+      // With subtickets still open it keeps sleeping: the last of those wakes it.
+      if (w.status === 'doing') this.update(w.id, this.openChildren(w.id) ? { awaiting: 'children' } : { wake: 1, awaiting: null });
+    }
+  }
+
   private assertAgent(id: string) {
     if (!this.config.agents.some((a) => a.id === id)) throw new BusError(`no existe el agente «${id}»`);
   }
@@ -1810,6 +1943,7 @@ export class Bus {
       throw new BusError('no puedes abrirte un ticket a ti mismo');
     if (!canMessage(this.config, from, to)) throw new BusError(`«${from}» no puede abrir tickets a «${to}»`);
     return this.tx(() => {
+      const after = input.after?.length ? this.checkWaits(null, input.after) : [];
       let depth = 0;
       const parentId = input.parentId ?? null;
       if (input.todo) {
@@ -1848,6 +1982,10 @@ export class Bus {
           .run(title, JSON.stringify(spec), priority, input.todo ? JSON.stringify(input.todo) : null, from, to, parentId, depth, at, at)
           .lastInsertRowid,
       );
+      if (after.length) {
+        this.update(id, { wait_for: JSON.stringify(after) });
+        this.addMessage(id, 'system', 'system', `No empieza hasta que se cierren ${this.ticketList(after)}.`);
+      }
       if (input.images?.length) this.update(id, { attachments: JSON.stringify(this.saveImages(id, input.images)) });
       if (input.repoImages?.length) this.update(id, { attachments: JSON.stringify(this.copyRepoImages(id, input.repoImages)) });
       if (parentId) {
@@ -1968,6 +2106,7 @@ export class Bus {
       if (t.deploy)
         this.update(t.id, { deploy: JSON.stringify({ ...t.deploy, changes: changes.length ? changes : null, finishedAt: outcome === 'done' ? now() : undefined }) });
       if (t.parentId) this.reportToParent(t, input.agent, outcome, result, images);
+      this.releaseWaiters(t, outcome, result);
       if (t.todo && outcome === 'done') this.tickTodo(t);
       if (needsDocs && !isNoDocs(docs)) this.openDocsTicket(t, input.agent, input, docs);
       if (t.deploy && outcome === 'failed') this.openDeployFix(t, input.agent, input.summary.trim());
@@ -2211,7 +2350,8 @@ export class Bus {
     const parent = this.ticket(t.parentId!);
     const label = outcome === 'done' ? 'terminado' : outcome === 'failed' ? 'fallido' : 'cancelado';
     this.addMessage(parent.id, author, 'result', `Subticket #${t.id} «${t.title}» ${label}:\n\n${summary}`, undefined, undefined, images);
-    if (this.openChildren(parent.id) === 0) this.wake(parent);
+    // Still waiting on other tickets: the last of those wakes it.
+    if (this.openChildren(parent.id) === 0) parent.waitFor.length ? this.update(parent.id, { awaiting: 'tickets' }) : this.wake(parent);
   }
 
   // ── Human-only writes ────────────────────────────────────────────────
@@ -2234,6 +2374,7 @@ export class Bus {
       this.addMessage(t.id, HUMAN, 'result', input.body?.trim() || 'Cerrado a mano.');
       this.update(t.id, { status: 'done', outcome: 'cancelled', awaiting: null, wake: 0 });
       if (t.parentId) this.reportToParent(t, HUMAN, 'cancelled', input.body?.trim() || 'Cerrado a mano.');
+      this.releaseWaiters(t, 'cancelled', input.body?.trim() || 'Cerrado a mano.');
     });
   }
 
@@ -2293,7 +2434,8 @@ export class Bus {
       )
       .all()
       .map(toTicket)
-      .filter((t) => this.config.agents.some((a) => a.id === t.owner));
+      // A backlog ticket opened with «after» waits for those to close before it starts.
+      .filter((t) => this.config.agents.some((a) => a.id === t.owner) && !(t.status === 'backlog' && t.waitFor.length));
   }
 
   /** Hand a ticket back to the human with an explanation, e.g. when a limit is hit. */
@@ -2351,6 +2493,7 @@ export class Bus {
       const t = this.ticket(run.ticketId);
       if (t.status !== 'doing' || t.wake || t.awaiting === 'requester') return;
       if (this.openChildren(t.id) > 0) return this.update(t.id, { awaiting: 'children' });
+      if (t.waitFor.length) return this.update(t.id, { awaiting: 'tickets' });
 
       // A run that was cut (too long or stuck) usually just needs another go: retry it,
       // resuming the session so the agent carries on, and only bother the human if it keeps happening.

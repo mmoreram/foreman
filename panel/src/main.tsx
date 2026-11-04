@@ -9,8 +9,10 @@ import {
   useTheme,
   useVersion,
   Agent,
+  DecisionMode,
   AgentStats,
   COLUMNS,
+  columnOf,
   Chip,
   Detail,
   Draft,
@@ -378,7 +380,7 @@ function Board(props: { state: State; selected: number | null; open: (id: number
       </div>
       <main class="board">
         {COLUMNS.map((col) => {
-          const tickets = visible.filter((t) => t.status === col.status);
+          const tickets = visible.filter((t) => columnOf(t, running.has(t.id)) === col.status);
           const shown = col.status === 'done' ? tickets.slice(0, 40) : tickets;
           return (
             <section class={`column ${col.status}`} key={col.status}>
@@ -460,12 +462,13 @@ function TicketCard(props: {
       <div class="meta">{ago(t.updatedAt)}</div>
       <WhyLine reason={props.why ?? null} />
       <div class="tags">
-        {props.showStatus && <span class={`badge status-${t.status}`}>{STATUS_LABEL[t.status]}</span>}
+        {props.showStatus && (columnOf(t, running) === 'blocked' ? <span class="badge">Bloqueado</span> : <span class={`badge status-${t.status}`}>{STATUS_LABEL[t.status]}</span>)}
         {t.priority !== 'normal' && <span class={`badge prio-${t.priority}`}>prioridad {t.priority}</span>}
         {running && <span class="badge running">● trabajando</span>}
         {!running && t.wake && <span class="badge">en cola</span>}
         {t.status === 'doing' && t.awaiting === 'children' && <span class="badge">espera subtickets</span>}
         {t.status === 'doing' && t.awaiting === 'requester' && <span class="badge">pregunta a {t.from}</span>}
+        {t.status !== 'done' && !!t.waitFor?.length && <span class="badge">espera a {t.waitFor.map((id) => `#${id}`).join(', ')}</span>}
         {t.reassigns > 0 && <span class="badge">reasignado ×{t.reassigns}</span>}
         {t.outcome === 'failed' && <span class="badge warn">fallido</span>}
         {t.outcome === 'cancelled' && <span class="badge">cancelado</span>}
@@ -794,6 +797,43 @@ function HistoryView(props: { state: State; version: number; selected: number | 
 const STATUS_ORDER: Record<Status, number> = { waiting: 0, doing: 1, backlog: 2, done: 3 };
 
 /** One column per agent, with the same cards as the board. */
+const DECISIONS: { mode: DecisionMode; label: string; help: string }[] = [
+  { mode: 'ask', label: 'Pregunta siempre', help: 'Cuando hay opciones, te pregunta con las alternativas y cuál recomienda.' },
+  {
+    mode: 'safe',
+    label: 'Decide, salvo lo irreversible',
+    help: 'Elige la opción que recomienda y sigue. Te pregunta antes de algo irreversible o hacia fuera: borrar, publicar, desplegar, escribir a alguien.',
+  },
+  {
+    mode: 'auto',
+    label: 'Decide siempre',
+    help: 'Elige siempre la opción que recomienda, también en lo irreversible que sus permisos le dejen. Solo pregunta si le falta un dato tuyo.',
+  },
+];
+
+/** How an agent decides when there are options. Applies from its next run. */
+function DecisionPicker(props: { agent: Agent }) {
+  const mode = props.agent.decisions ?? 'safe';
+  const [error, setError] = useState('');
+  const pick = (next: DecisionMode) =>
+    next !== mode && api('/api/decisions', { agent: props.agent.id, mode: next }).then(() => setError(''), (e) => setError((e as Error).message));
+  return (
+    <div class="decisions">
+      <div class="segmented" role="radiogroup" aria-label={`Cómo decide ${props.agent.name}`}>
+        {DECISIONS.map((d) => (
+          <button role="radio" aria-checked={d.mode === mode} class={d.mode === mode ? 'on' : ''} title={d.help} onClick={() => pick(d.mode)} key={d.mode}>
+            {d.label}
+          </button>
+        ))}
+      </div>
+      <p class="meta">
+        {DECISIONS.find((d) => d.mode === mode)!.help} Lo que tiene prohibido (git push, desplegar sin tu confirmación) sigue prohibido.
+      </p>
+      {error && <p class="error">{error}</p>}
+    </div>
+  );
+}
+
 function AgentsView(props: { state: State; selected: number | null; open: (id: number) => void }) {
   const { state } = props;
   const running = new Set(state.running.map((r) => r.ticketId));
@@ -819,6 +859,7 @@ function AgentsView(props: { state: State; selected: number | null; open: (id: n
                 <span class="badge">en espera</span>
               )}
               <p class="meta">{a.description}</p>
+              <DecisionPicker agent={a} />
               {stats && (
                 <p class="agent-stats meta">
                   <span class={stats.open.waiting ? 'wait' : ''}>{stats.open.waiting} esperando a ti</span> · {stats.open.doing} doing ·{' '}

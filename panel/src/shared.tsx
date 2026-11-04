@@ -15,7 +15,9 @@ export type Ticket = {
   status: Status;
   outcome: 'done' | 'failed' | 'cancelled' | null;
   parentId: number | null;
-  awaiting: 'children' | 'requester' | 'human' | null;
+  awaiting: 'children' | 'requester' | 'human' | 'tickets' | null;
+  /** Other open tickets it waits on (wait_for, or «after» when it was opened). */
+  waitFor?: number[];
   wake: boolean;
   reassigns: number;
   todo: TodoRef | null;
@@ -134,7 +136,9 @@ export type Activity = {
   costUsd: number | null;
   digest: RunDigest | null;
 };
-export type Agent = { id: string; name: string; description: string; owns: string[]; color: string };
+/** How an agent decides when there are options (see DecisionMode in the server). */
+export type DecisionMode = 'ask' | 'safe' | 'auto';
+export type Agent = { id: string; name: string; description: string; owns: string[]; color: string; decisions?: DecisionMode };
 export type AgentStats = {
   id: string;
   open: Record<'backlog' | 'doing' | 'waiting', number>;
@@ -251,12 +255,26 @@ export type TodoData = { file: string; sections: TodoSection[]; links: Record<st
 /** What the new-ticket form starts with, e.g. a TODO.md task. */
 export type Draft = { to?: string; title?: string; why?: string; doneWhen?: string; todo?: TodoRef };
 
-export const COLUMNS: { status: Status; label: string }[] = [
+/** The board's columns: the ticket's status, plus «blocked» for what can't move until something else does. */
+export type Column = Status | 'blocked';
+export const COLUMNS: { status: Column; label: string }[] = [
   { status: 'backlog', label: 'Backlog' },
   { status: 'doing', label: 'Doing' },
+  { status: 'blocked', label: 'Bloqueado' },
   { status: 'waiting', label: 'Esperando a ti' },
   { status: 'done', label: 'Done' },
 ];
+
+/**
+ * Where a ticket goes on the board. Blocked: in doing but asleep until its subtickets, the
+ * tickets it waits on or its requester answer; or in the backlog and not allowed to start yet.
+ * Nothing runs for them, so they don't hold up the tickets running at the same time.
+ */
+export function columnOf(t: Ticket, running: boolean): Column {
+  if (t.status === 'backlog' && t.waitFor?.length) return 'blocked';
+  if (t.status === 'doing' && !running && !t.wake && t.awaiting && t.awaiting !== 'human') return 'blocked';
+  return t.status;
+}
 export const STATUS_LABEL: Record<Status, string> = { backlog: 'Backlog', doing: 'Doing', waiting: 'Esperando a ti', done: 'Done' };
 export const KIND_LABEL: Record<string, string> = {
   note: 'nota',

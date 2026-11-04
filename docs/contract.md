@@ -48,7 +48,8 @@ Las herramientas de Foreman Crew son un servidor MCP llamado `foreman`: aparecen
 | Estado | Columna del panel | Significa |
 |---|---|---|
 | `backlog` | Backlog | Creado. El dispatcher despertará a su dueño. |
-| `doing` | Doing | Su dueño lo está trabajando, o espera a un subticket (`awaiting: children`) o a quien lo pidió (`awaiting: requester`). |
+| `doing` | Doing, o Bloqueado mientras espera | Su dueño lo está trabajando. Si espera a un subticket (`awaiting: children`), a otros tickets (`awaiting: tickets`, con `wait_for`) o a quien lo pidió (`awaiting: requester`), sale en **Bloqueado**: no ocupa ninguna ejecución. |
+| `backlog` con `after` | Bloqueado | Abierto con `after`: no empieza hasta que se cierren esos tickets. |
 | `waiting` | Esperando a ti | Espera a la persona. |
 | `done` | Done | Cerrado: `outcome` es `done`, `failed` o `cancelled`. |
 
@@ -63,7 +64,8 @@ Las herramientas de Foreman Crew son un servidor MCP llamado `foreman`: aparecen
 | `who_owns` | `paths` | De qué agente es cada ruta, y por qué patrón. |
 | `get_ticket` | `ticket_id?` | Petición, conversación y subtickets. Por defecto, el tuyo. |
 | `list_tickets` | `status?`, `owner?` | Los 50 más recientes. |
-| `create_ticket` | `to`, `title`, `why`, `done_when?`, `context?`, `limits?`, `notes?`, `priority?`, `images?`, `parent_id?` | Abre un ticket con el estándar de abajo. Desde el dispatcher siempre es un subticket del tuyo. En una sesión interactiva, `parent_id` dice de qué ticket es dependencia. Sin padre, solo si eres planificador (ver *Quién abre tickets*). |
+| `create_ticket` | `to`, `title`, `why`, `done_when?`, `context?`, `limits?`, `notes?`, `priority?`, `images?`, `parent_id?`, `after?` | Abre un ticket con el estándar de abajo. Desde el dispatcher siempre es un subticket del tuyo. En una sesión interactiva, `parent_id` dice de qué ticket es dependencia. Sin padre, solo si eres planificador (ver *Quién abre tickets*). Con `after`, no empieza hasta que se cierren esos tickets (ver *Esperar a otros tickets*). |
+| `wait_for` | `tickets`, `reason`, `ticket_id?` | Tu ticket no puede seguir hasta que se cierren otros que ya están en el tablero. Duerme sin ocupar ejecución y se te despierta cuando se cierran todos (ver *Esperar a otros tickets*). |
 | `reply` | `body`, `images?`, `ticket_id?` | Nota en un ticket. Si lo escribe alguien distinto del dueño, el dueño se despierta. Se usa también para responder a `ask_requester`. |
 | `ask_human` | `question`, `options?`, `images?`, `ticket_id?` | Pasa el ticket a `waiting` con tu pregunta. Las `options` aparecen como botones en el panel; si la persona escribe además un texto, te llega la opción y el texto debajo. Para pedir que apruebe algo que se ve, adjúntalo con `images`. |
 | `ask_requester` | `question`, `images?`, `ticket_id?` | Pregunta al agente que te abrió el ticket y lo despierta. Si te lo abrió la persona, equivale a `ask_human`. |
@@ -78,12 +80,26 @@ Las herramientas de Foreman Crew son un servidor MCP llamado `foreman`: aparecen
 
 Solo el dueño de un ticket puede preguntar con él o cerrarlo. Solo su dueño y quien lo pidió pueden escribir en él.
 
+## Esperar a otros tickets
+
+A veces un ticket depende de trabajo que ya está en el tablero y no es subticket suyo: otro agente tiene abierto lo que necesitas. Entonces **no** pidas a la persona ni a nadie que te avise, y **no** esperes dentro de tu ejecución comprobando si ya está: eso ocupa el hueco de ejecución y, con una sola tarea a la vez, el otro ticket no llega a empezar nunca.
+
+- **`wait_for`**, desde el ticket que estás haciendo: di a qué tickets esperas y para qué, y termina tu turno. El ticket pasa a la columna **Bloqueado**. Cada vez que se cierra uno, su resultado llega a tu ticket. Cuando se han cerrado todos (bien, mal o cancelados), se te despierta en la misma sesión y decides cómo seguir.
+- **`after`**, al abrir un ticket con `create_ticket`: el ticket nuevo se queda en Bloqueado y el dispatcher no lo empieza hasta que se cierren esos. Es lo que usa un planificador para ordenar trabajo: «primero #212 y #213, luego esto».
+
+No se puede esperar a uno mismo, a un ticket ya cerrado ni hacer un círculo (que alguno de esos ya espere, directa o indirectamente, al tuyo). Como mucho, 10 a la vez.
+
 ## Reglas
 
-1. **Termina cada turno con el ticket en un estado claro:** `complete`, `ask_human`, `ask_requester` o un `create_ticket` del que esperas el resultado. Si terminas sin hacer nada de esto, el ticket vuelve a la persona como bloqueado.
-2. **No esperes ni consultes en bucle.** Termina tu turno: te despertarán.
+1. **Termina cada turno con el ticket en un estado claro:** `complete`, `ask_human`, `ask_requester`, un `create_ticket` del que esperas el resultado o un `wait_for`. Si terminas sin hacer nada de esto, el ticket vuelve a la persona como bloqueado.
+2. **No esperes ni consultes en bucle.** Termina tu turno: te despertarán. Si esperas a otro ticket, usa `wait_for` (ver *Esperar a otros tickets*).
 3. **Cada uno lo suyo.** Lo que sea de otro rol se pide con `create_ticket`, nunca se hace (ver *A quién le toca*). Solo se piden dependencias del trabajo en curso (ver *Quién abre tickets*).
-4. **Lo irreversible o hacia fuera pasa por la persona** con `ask_human`: deploy, publicar, `git push`, borrar datos, tocar sistemas reales. Si lo que tiene que aprobar se ve (una imagen, un diseño, un post), va en `images` y las respuestas en `options`. Sin supervisión están bloqueados los comandos de `defaults.disallowedTools` (como `git push` o el deploy). La única excepción: un deploy que la persona lanza y confirma desde la pestaña Deploy del panel, para el agente de deploy y solo los comandos del objetivo elegido.
+4. **Cuándo preguntas lo dice tu forma de decidir**, que la persona elige para cada agente en la pestaña Agentes y que está en la regla 4 de tu protocolo:
+   - **Pregunta siempre:** ante opciones razonables, preguntas con `ask_human`, con las opciones y tu recomendación.
+   - **Decide, salvo lo irreversible** (por defecto): eliges lo que recomiendas y sigues, y preguntas antes de lo irreversible o hacia fuera (deploy, publicar, `git push`, borrar datos, tocar sistemas reales, escribir a alguien).
+   - **Decide siempre:** eliges siempre lo que recomiendas, y solo preguntas si te falta un dato de la persona.
+
+   En los tres, lo que tus permisos prohíben sigue prohibido, y cuentas en el cierre qué elegiste y por qué. Si lo que tiene que aprobar se ve (una imagen, un diseño, un post), va en `images` y las respuestas en `options`. Sin supervisión están bloqueados los comandos de `defaults.disallowedTools` (como `git push` o el deploy). La única excepción: un deploy que la persona lanza y confirma desde la pestaña Deploy del panel, para el agente de deploy y solo los comandos del objetivo elegido.
 5. **El repositorio es compartido.** Toca solo lo que el ticket necesita y no reformatees ficheros ajenos.
 6. **Las reglas del proyecto también cuentan:** las de su guía (`guide`), si la tiene.
 

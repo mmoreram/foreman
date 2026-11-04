@@ -2,7 +2,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createWriteStream, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEPLOY_FIX_STEPS, DEPLOY_STEPS, DEPLOY_TARGETS, type Bus, type DeployTarget, type Message, type RunDigest, type Ticket } from './bus.ts';
+import { DEPLOY_FIX_STEPS, DEPLOY_STEPS, DEPLOY_TARGETS, type Bus, type DecisionMode, type DeployTarget, type Message, type RunDigest, type Ticket } from './bus.ts';
 import type { AgentConfig, Config } from './config.ts';
 import { messageText, ticketText } from './format.ts';
 import { LOOP_CHECK_MS } from './loop.ts';
@@ -12,7 +12,7 @@ const CONTRACT = resolve(dirname(fileURLToPath(import.meta.url)), '../docs/contr
 
 export type RunningRun = { runId: number; ticketId: number; agent: string; startedAt: string };
 
-function protocol(config: Config): string {
+function protocol(config: Config, mode: DecisionMode): string {
   const planners = config.planners.length ? config.planners.map((p) => `«${p}»`).join(' y ') : 'quien planifica';
   return `
 ## Cómo trabajas: Foreman Crew
@@ -25,12 +25,13 @@ Reglas:
    - ask_human: necesitas una decisión, una aprobación o un dato que solo tiene el humano.
    - ask_requester: necesitas aclarar algo con el agente que te lo pidió.
    - create_ticket: necesitas trabajo de otro agente. Te despertarán en este ticket con su resultado.
+   - wait_for: no puedes seguir hasta que se cierren otros tickets que ya están en el tablero. Te despertarán en este ticket cuando se cierren todos, con sus resultados. No le pidas a la persona ni a nadie que te avise: espera con esto.
    Si terminas sin hacer nada de esto, el ticket vuelve al humano como bloqueado.
 2. Nunca esperes, duermas ni consultes en bucle a ver si algo cambió: termina tu turno y te despertarán.
 3. Solo abres tickets para dependencias del ticket en el que trabajas: create_ticket crea un subticket del tuyo. Nada de tareas nuevas por iniciativa propia; si ves algo que habría que hacer, menciónalo en tu cierre (pending) y lo decidirán la persona y ${planners}.
    Lo que sea de otro rol, pídeselo con create_ticket al agente que corresponde. Para saber de quién es un fichero, usa who_owns; para lo demás, las descripciones de list_agents. El otro agente no ve tu conversación: pon todo el contexto en el ticket.
    Si el ticket que te ha llegado no es de tu rol, no lo hagas: pásalo con reassign al agente correcto.
-4. Antes de cualquier cosa irreversible o hacia fuera (deploy, publicar, borrar datos, git push), pregunta con ask_human. Para que apruebe algo que se ve (una imagen, un diseño, un post), adjúntalo con «images» y da las opciones con «options».
+4. ${DECISION_RULE[mode]} Para que apruebe algo que se ve (una imagen, un diseño, un post), adjúntalo con «images» y da las opciones con «options».
 5. Otros agentes trabajan en el mismo repositorio. Toca solo lo que el ticket necesita.
 6. La memoria del proyecto puede estar escrita desde el punto de vista de otro agente. Tu rol es el que se describe aquí.
 `;
@@ -54,11 +55,28 @@ Al terminar bien, cierra con complete y rellena «changes»: una lista breve (de
 `;
 }
 
-function systemPrompt(config: Config, agent: AgentConfig, ticket: Ticket): string {
+/**
+ * Rule 4 of the protocol, by the agent's decision mode (see DecisionMode). Whatever the mode, what
+ * its permissions forbid stays forbidden: the mode only says when it asks.
+ */
+const DECISION_RULE: Record<DecisionMode, string> = {
+  ask:
+    'Cómo decides: la persona quiere decidir. Cuando haya que elegir entre opciones razonables (enfoque, alcance, diseño, nombres, qué tocar), no elijas tú: ' +
+    'pregunta con ask_human, con las opciones en «options» y cuál recomiendas y por qué. Lo que no tenga alternativas de verdad, hazlo sin preguntar. ' +
+    'Y antes de cualquier cosa irreversible o hacia fuera (deploy, publicar, borrar datos, git push, escribir a alguien), pregunta siempre.',
+  safe:
+    'Cómo decides: cuando haya varias opciones razonables, elige la que recomendarías y sigue; cuenta en el cierre qué elegiste y por qué. ' +
+    'Pregunta con ask_human solo antes de cualquier cosa irreversible o hacia fuera (deploy, publicar, borrar datos, git push, escribir a alguien) y cuando te falte algo que solo sabe la persona.',
+  auto:
+    'Cómo decides: elige siempre la opción que recomendarías y sigue, también en lo irreversible o hacia fuera que tus permisos te dejen hacer; cuenta en el cierre qué elegiste y por qué. ' +
+    'Pregunta con ask_human solo cuando te falte algo que solo sabe la persona. Lo que tus permisos prohíben (git push, desplegar fuera de un deploy confirmado) sigue prohibido: no lo intentes rodear.',
+};
+
+function systemPrompt(config: Config, agent: AgentConfig, ticket: Ticket, mode: DecisionMode = 'safe'): string {
   return `# Tu rol: ${agent.name} (agente «${agent.id}»)
 
 ${agent.prompt}
-${protocol(config)}${ticket.deploy ? deployProtocol(ticket.deploy.target, config.deployFixAgent) : ''}
+${protocol(config, mode)}${ticket.deploy ? deployProtocol(ticket.deploy.target, config.deployFixAgent) : ''}
 Ahora trabajas en el ticket #${ticket.id}.`;
 }
 
@@ -220,7 +238,7 @@ export class Dispatcher {
       '--output-format', 'stream-json',
       '--verbose',
       '--name', `foreman #${ticket.id} ${agent.id}`,
-      '--append-system-prompt', systemPrompt(this.config, agent, deploy ? ticket : { ...ticket, deploy: null }),
+      '--append-system-prompt', systemPrompt(this.config, agent, deploy ? ticket : { ...ticket, deploy: null }, this.bus.decisionMode(agent.id)),
       '--mcp-config', JSON.stringify(mcpConfig),
       // Only our server: the project's .mcp.json registers it too, without an identity.
       '--strict-mcp-config',

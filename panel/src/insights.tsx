@@ -48,6 +48,15 @@ export function whyStopped(t: Ticket, state: State): Reason | null {
     return { tone: 'wait', text: `Espera a ${open.length === 1 ? 'su subticket' : `${open.length} subtickets`}: ${list}` };
   }
   if (t.awaiting === 'requester') return { tone: 'wait', text: `Espera a que ${name(t.from)} responda una pregunta` };
+  if (t.waitFor?.length) {
+    const list = t.waitFor
+      .map((id) => {
+        const w = state.tickets.find((x) => x.id === id);
+        return w ? `#${id} (${name(w.owner)}, ${STATUS_LABEL[w.status].toLowerCase()})` : `#${id}`;
+      })
+      .join(', ');
+    return { tone: 'wait', text: `${t.status === 'backlog' ? 'No empieza hasta que se cierren' : 'Espera a que se cierren'} ${list}` };
+  }
   const queued = queue(state);
   const pos = queued.findIndex((q) => q.id === t.id);
   if (pos < 0) return { tone: 'wait', text: 'Nadie lo tiene en marcha ni en cola' };
