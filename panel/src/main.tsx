@@ -264,7 +264,6 @@ function ProjectMenu(props: { state: State; view: View }) {
     const label = n === 1 ? 'Un agente trabajando' : `${n} agentes trabajando`;
     return <span class="spinner" role="img" aria-label={label} title={label} />;
   };
-  const othersBusy = state.projects.some((p) => p.id !== state.project.id && p.running > 0);
   return (
     <>
       <button
@@ -280,7 +279,6 @@ function ProjectMenu(props: { state: State; view: View }) {
         }}
       >
         {state.project.name}
-        {othersBusy && <span class="spinner small" role="img" aria-label="Hay agentes trabajando en otro proyecto" title="Hay agentes trabajando en otro proyecto" />}
         <span aria-hidden="true">▾</span>
       </button>
       {open && (

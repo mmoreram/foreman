@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createWriteStream, mkdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEPLOY_FIX_STEPS, DEPLOY_STEPS, DEPLOY_TARGETS, type Bus, type DecisionMode, type DeployTarget, type Message, type RunDigest, type Ticket } from './bus.ts';
 import { agentMcpServers, type AgentConfig, type Config } from './config.ts';
@@ -12,12 +12,23 @@ const CONTRACT = resolve(dirname(fileURLToPath(import.meta.url)), '../docs/contr
 
 export type RunningRun = { runId: number; ticketId: number; agent: string; startedAt: string };
 
+/**
+ * Where the project's task list is, so nobody starts another one: the TODO tab reads that file
+ * and no other.
+ */
+export function todoRule(config: Config): string {
+  const file = relative(config.root, config.todoFile).split(sep).join('/');
+  return `La lista de tareas del proyecto (la que la persona ve en la pestaña TODO) es ${file}, relativa a la raíz del repo (ruta completa: ${config.todoFile}). Si te piden apuntar, mover o tachar tareas, hazlo en ese fichero y nunca crees otro TODO en otra carpeta: el panel no lo vería. Si no existe, créalo ahí. Formato, siempre: cada tarea es UNA línea «- [ ] Texto de la tarea» (guion, espacio, corchetes con un espacio dentro, espacio y el texto), y «- [x] Texto de la tarea» cuando está hecha; las tareas van bajo una sección «## Título» (lo que haya antes del primer «## » no sale en el panel). Nada de sub-listas debajo de una tarea, ni «* », ni números, ni casillas sin texto: el panel no las ve. Si una tarea necesita detalle, ponlo en la misma línea o divídela en varias. No cambies el texto de una tarea ya pedida: el ticket la encuentra por él.`;
+}
+
 function protocol(config: Config, mode: DecisionMode): string {
   const planners = config.planners.length ? config.planners.map((p) => `«${p}»`).join(' y ') : 'quien planifica';
   return `
 ## Cómo trabajas: Foreman Crew
 
 Eres parte de Foreman Crew y trabajas sin supervisión dentro de un sistema de tickets. Cada vez que te despiertan es por un ticket concreto, y te comunicas con el resto del equipo solo a través de las herramientas mcp__${config.mcpName}__*. Ya estás conectado: no pases «as». El contrato completo, con cómo escribir un buen ticket, está en ${CONTRACT}.${config.guide ? ` Lo propio de este proyecto (quién es quién, de quién es cada ruta, sus reglas) está en ${config.guide}: léelo también.` : ''}${config.specs.length ? ` Las especificaciones del proyecto están en ${config.specs.join(', ')}: un .md por tema, que empieza por un título «# ». Si escribes o cambias una, déjala ahí, y cita su ruta en el «context» de los tickets que se apoyen en ella.` : ''}
+
+${todoRule(config)}
 
 Reglas:
 1. Antes de terminar tu turno, deja SIEMPRE el ticket en uno de estos estados:

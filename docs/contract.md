@@ -20,7 +20,23 @@ Si un agente ve algo que habría que hacer y no es una dependencia de su ticket,
 
 ### Tareas de TODO.md
 
-Si el proyecto tiene una lista de tareas (`todoFile`, por defecto `TODO.md`), la persona puede pedir una desde el panel (vista TODO). Eso abre un ticket enlazado a la tarea, que lo dice en su sección «TODO.md».
+La lista de tareas del proyecto es **un solo fichero**: `todoFile` del `foreman.json`, por defecto `TODO.md` en la raíz del repo. Tu protocolo te dice su ruta exacta. Apunta, mueve y tacha tareas ahí y nunca crees otro TODO en otra carpeta (`docs/TODO.md`, por ejemplo): la pestaña TODO no lo vería.
+
+El formato es fijo, porque el panel solo ve lo que lo cumple:
+
+```markdown
+## Pendiente
+
+- [ ] Texto de la tarea, en una sola línea
+- [x] Una tarea ya hecha
+```
+
+- Cada tarea es **una línea** `- [ ] Texto` (o `- [x] Texto` hecha): guion, espacio, corchetes con un espacio dentro, espacio y el texto.
+- Va bajo una sección `## Título`. Lo que esté antes del primer `##` no sale.
+- **Sin sub-listas** debajo de una tarea, ni `* `, ni números, ni casillas vacías: el panel no los ve. Si necesita detalle, en la misma línea o en varias tareas.
+- No cambies el texto de una tarea ya pedida: su ticket la encuentra por ese texto para tacharla.
+
+La persona puede pedir una tarea desde el panel (vista TODO). Eso abre un ticket enlazado a la tarea, que lo dice en su sección «TODO.md».
 
 - **No marques la casilla a mano:** al cerrar con `complete` (outcome `done`), Foreman la marca.
 - Si cambias el texto de una tarea que ya está pedida, Foreman no podrá marcarla y lo avisará en el ticket.

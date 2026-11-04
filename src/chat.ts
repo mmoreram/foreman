@@ -3,7 +3,7 @@ import { createWriteStream, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { BusError, type Bus, type ChatMessage } from './bus.ts';
 import { HUMAN, type AgentConfig, type Config } from './config.ts';
-import { describeTool, killTree, mcpSetup, runEnv, runError } from './dispatcher.ts';
+import { describeTool, killTree, mcpSetup, runEnv, runError, todoRule } from './dispatcher.ts';
 
 export type ChatStatus = { agent: string; startedAt: string; steps: string[] } | null;
 
@@ -138,7 +138,7 @@ export class Chat {
       '--output-format', 'stream-json',
       '--verbose',
       '--name', `foreman chat ${agent.id}`,
-      '--append-system-prompt', `# Tu rol: ${agent.name} (agente «${agent.id}»)\n\n${agent.prompt}\n${CHAT_PROTOCOL}`,
+      '--append-system-prompt', `# Tu rol: ${agent.name} (agente «${agent.id}»)\n\n${agent.prompt}\n${CHAT_PROTOCOL}\n- ${todoRule(this.config)}\n`,
       '--mcp-config', mcp.mcpConfig,
       '--strict-mcp-config',
       '--permission-mode', agent.permissionMode ?? defaults.permissionMode ?? 'auto',

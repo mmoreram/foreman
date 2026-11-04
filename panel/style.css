@@ -460,7 +460,6 @@ header .logo { flex: none; display: block; }
 .project-new { color: var(--muted) !important; border-top: 1px solid var(--line); border-radius: 0 0 6px 6px !important; margin-top: 2px; }
 /* An agent at work in that project. */
 .spinner { width: 11px; height: 11px; border: 2px solid var(--line); border-top-color: var(--accent); border-right-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; flex: none; box-sizing: border-box; }
-.spinner.small { width: 9px; height: 9px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
 
