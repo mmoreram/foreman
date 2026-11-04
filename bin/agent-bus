@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Foreman's name before it had one. Projects set up back then call it from their .mcp.json.
+exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/foreman" "$@"

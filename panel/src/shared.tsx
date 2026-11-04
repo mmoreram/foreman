@@ -1,0 +1,408 @@
+import { useEffect, useRef, useState } from 'preact/hooks';
+// Types, people and small helpers shared by the panel's views.
+
+export type Status = 'backlog' | 'doing' | 'waiting' | 'done';
+export type Priority = 'alta' | 'normal' | 'baja';
+export type Spec = { why: string; context: string; doneWhen: string[]; limits: string; notes: string };
+export type Ticket = {
+  id: number;
+  title: string;
+  body: string;
+  spec: Spec | null;
+  priority: Priority;
+  from: string;
+  owner: string;
+  status: Status;
+  outcome: 'done' | 'failed' | 'cancelled' | null;
+  parentId: number | null;
+  awaiting: 'children' | 'requester' | 'human' | null;
+  wake: boolean;
+  reassigns: number;
+  todo: TodoRef | null;
+  attachments: Attachment[];
+  deploy: DeployInfo | null;
+  archivedAt: string | null;
+  /** Set on tickets the autopilot opened. */
+  schedule: { id: number; due: string; rule: string; preview?: string } | null;
+  /** Set on the ticket the bus opens when a deploy fails on its checks or build. */
+  fixesDeploy: number | null;
+  loopTurn?: number | null;
+  fromLoop?: number | null;
+  createdAt: string;
+  updatedAt: string;
+};
+export type Message = {
+  id: number;
+  author: string;
+  kind: string;
+  body: string;
+  options: string[] | null;
+  step: Step | null;
+  images: Attachment[];
+  createdAt: string;
+};
+/** An image on a ticket or a message. `source` is the repo path an agent attached it from. */
+export type Attachment = { name: string; type: string; size: number; source?: string };
+export type Weekday = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
+export type Schedule = {
+  id: number;
+  template: { to: string; title: string; why: string; priority: Priority; images: Attachment[]; preview: string };
+  when: { at: string | null; repeat: unknown | null };
+  rule: string;
+  skipIfOpen: boolean;
+  catchUp: 'once' | 'skip';
+  status: 'active' | 'paused' | 'finished' | 'deleted';
+  pausedBy: string | null;
+  createdBy: string;
+  nextRunAt: string | null;
+  lastTicket: Ticket | null;
+  createdAt: string;
+  updatedAt: string;
+};
+export type ScheduleRun = {
+  id: number;
+  dueAt: string;
+  at: string;
+  outcome: 'opened' | 'manual' | 'skipped_open' | 'skipped_late' | 'skipped_limit' | 'failed';
+  ticketId: number | null;
+  note: string | null;
+};
+/** One occurrence in the Autopilot calendar: past ones with what happened, the rest to come. */
+export type CalendarOccurrence = {
+  scheduleId: number;
+  at: string;
+  /** Local to the project: "YYYY-MM-DD" and "HH:mm". */
+  date: string;
+  time: string;
+  state: 'upcoming' | 'paused' | ScheduleRun['outcome'];
+  ticketId: number | null;
+  note: string | null;
+};
+export type StepStatus = 'running' | 'done' | 'failed' | 'skipped';
+export type Step = { title: string; status: StepStatus; detail: string };
+export type DeployTarget = 'hosting' | 'all';
+export type DeployInfo = { target: DeployTarget; since: string | null; changes: string[] | null; finishedAt?: string };
+export type Deploy = {
+  ticketId: number;
+  target: DeployTarget;
+  status: Status;
+  outcome: Ticket['outcome'];
+  changes: string[] | null;
+  createdAt: string;
+  endedAt: string | null;
+};
+export type DeployPreview = {
+  agent: string | null;
+  open: number | null;
+  since: string | null;
+  targets: Record<DeployTarget, string>;
+  steps: string[];
+  tickets: { id: number; title: string; owner: string; closedAt: string }[];
+};
+export type Run = {
+  id: number;
+  agent: string;
+  status: string;
+  startedAt: string;
+  endedAt: string | null;
+  costUsd: number | null;
+  error: string | null;
+  digest: RunDigest | null;
+};
+export type RunDigest = {
+  read: string[];
+  edited: string[];
+  commands: number;
+  tests: number;
+  searches: number;
+  web: number;
+  toolErrors: number;
+  bus: string[];
+  compacted: number;
+};
+export type RunEvent = { id: number; at: string; kind: 'text' | 'tool' | 'tool_error' | 'info'; summary: string; detail: string | null };
+export type Activity = {
+  key: string;
+  at: string;
+  kind: 'ticket' | 'message' | 'run_start' | 'run_end';
+  ticketId: number;
+  ticketTitle: string;
+  actor: string;
+  detail: string;
+  text: string;
+  runId: number | null;
+  costUsd: number | null;
+  digest: RunDigest | null;
+};
+export type Agent = { id: string; name: string; description: string; owns: string[]; color: string };
+export type AgentStats = {
+  id: string;
+  open: Record<'backlog' | 'doing' | 'waiting', number>;
+  doneToday: number;
+  runsToday: number;
+  costToday: number;
+  lastRunAt: string | null;
+};
+export type RunningRun = { runId: number; ticketId: number; agent: string; startedAt: string };
+export type ProjectSummary = { id: string; name: string; waiting: number; running: number };
+export type State = {
+  project: { id: string; name: string };
+  /** Every project the panel serves, this one included. */
+  projects: ProjectSummary[];
+  agents: Agent[];
+  human: { id: string; name: string; color: string };
+  planners: string[];
+  agentStats: AgentStats[];
+  tickets: Ticket[];
+  running: RunningRun[];
+  usage: { lastHour: number; today: number; freesAt: string | null };
+  limits: { maxRunsPerHour: number | null; maxConcurrentRuns: number; scheduleCatchUpHours: number };
+  /** The most runs at the same time the panel offers. */
+  maxConcurrency: number;
+  paused: boolean;
+  blocked: string | null;
+  quota: Quota | null;
+  quotaRefreshing: boolean;
+  today: DaySummary;
+  alerts: Alert[];
+  questions: Record<number, { text: string; at: string; author: string; messageId: number; images: number }>;
+  deploy: { agent: string | null; open: number | null; steps: string[] };
+  /** How many tickets are in the history. */
+  archived: number;
+  autopilot: { enabled: boolean; timezone: string; active: number };
+  /** The loop's planner and status; null without one. Missing from a server not yet restarted. */
+  loop?: { agent: string; status: LoopStatus | null } | null;
+  /** Spec folders from the project root; empty hides the tab. Missing from a server not yet restarted. */
+  specs?: { folders: string[] };
+  chat: { agent: string | null; running: { agent: string; startedAt: string; steps: string[] } | null };
+};
+export type ChatMessage = { id: number; agent: string; author: string; body: string; steps: string[]; error: boolean; at: string };
+export type DaySummary = {
+  opened: number;
+  closed: number;
+  failed: number;
+  cancelled: number;
+  waitingYou: number;
+  runs: Record<string, number>;
+  cut: number;
+  errors: number;
+};
+export type Alert = { level: 'warn' | 'info'; text: string; ticketIds: number[]; agent?: string };
+export type Explanation = { text: string; at: string; messages: number; runs: number };
+export type ConversationItem = { at: string; ticketId: number; ticketTitle: string; author: string; kind: string; body: string };
+export type QuotaWindow = { utilization: number; resetsAt: string | null; status: string };
+export type Quota = { fiveHour: QuotaWindow | null; sevenDay: QuotaWindow | null; at: string };
+export type Detail = {
+  ticket: Ticket;
+  messages: Message[];
+  children: Ticket[];
+  runs: Run[];
+  explanation: Explanation | null;
+  explaining: boolean;
+};
+export type View = 'board' | 'chat' | 'autopilot' | 'loop' | 'todo' | 'activity' | 'agents' | 'talk' | 'specs' | 'deploy' | 'history';
+
+export type LoopStatus = 'active' | 'paused' | 'done' | 'stopped';
+export type Loop = {
+  goal: string;
+  doneWhen: string;
+  limits: string;
+  endsOn: string | null;
+  fiveHourPercent: number;
+  ticketsPerTurn: number;
+  status: LoopStatus;
+  reason: string | null;
+  pausedBy: 'human' | 'bus' | null;
+  wakeAt: string | null;
+  since: string;
+  createdAt: string;
+  updatedAt: string;
+};
+export type LoopTicket = { id: number; title: string; status: Status; outcome: string | null; owner: string };
+export type LoopTurn = {
+  id: number;
+  ticketId: number;
+  openedAt: string;
+  decidedAt: string | null;
+  decision: 'work' | 'wait' | 'done' | null;
+  reason: string | null;
+  wakeAt: string | null;
+  turn: LoopTicket | null;
+  tickets: LoopTicket[];
+  fiveHour: number | null;
+  sevenDay: number | null;
+};
+export type LoopData = {
+  agent: string | null;
+  loop: Loop | null;
+  gate: { open: boolean; why: string };
+  quota: Quota | null;
+  weekPace: number | null;
+  turns: LoopTurn[];
+};
+
+export type SpecFile = { path: string; title: string; size: number; modifiedAt: string };
+export type SpecDoc = SpecFile & { content: string };
+export type TodoRef = { key: string; section: string };
+export type TodoItem = { key: string; text: string; done: boolean; line: number };
+export type TodoSection = { title: string; line: number; items: TodoItem[] };
+export type TodoLink = { ticketId: number; status: Status; outcome: Ticket['outcome']; owner: string };
+export type TodoData = { file: string; sections: TodoSection[]; links: Record<string, TodoLink> };
+/** What the new-ticket form starts with, e.g. a TODO.md task. */
+export type Draft = { to?: string; title?: string; why?: string; doneWhen?: string; todo?: TodoRef };
+
+export const COLUMNS: { status: Status; label: string }[] = [
+  { status: 'backlog', label: 'Backlog' },
+  { status: 'doing', label: 'Doing' },
+  { status: 'waiting', label: 'Esperando a ti' },
+  { status: 'done', label: 'Done' },
+];
+export const STATUS_LABEL: Record<Status, string> = { backlog: 'Backlog', doing: 'Doing', waiting: 'Esperando a ti', done: 'Done' };
+export const KIND_LABEL: Record<string, string> = {
+  note: 'nota',
+  question: 'pregunta',
+  answer: 'respuesta',
+  result: 'resultado',
+  system: 'sistema',
+  step: 'paso',
+};
+
+/** Who is who, for the chips. Filled from /api/state. */
+export const PEOPLE = new Map<string, { name: string; color: string }>();
+
+/** An agent (or you), always in the same colour. */
+export function Chip(props: { id: string; label?: string }) {
+  const p = PEOPLE.get(props.id) ?? { name: props.id, color: '#888' };
+  return (
+    <span class={`chip ${props.id === 'human' ? 'human' : ''}`} style={{ '--c': p.color } as any} title={props.id}>
+      <span class="dot" />
+      {props.label ?? p.name}
+    </span>
+  );
+}
+
+/** The project this page is for: the panel lives at /p/<id>/, and plain / is the first project. /new/ is «Nuevo proyecto». */
+export const BASE = location.pathname.match(/^\/(p\/[a-z0-9-]+|new)(?=\/|$)/)?.[0] ?? '';
+
+/** A server path for this page's project. */
+export const url = (path: string) => BASE + path;
+
+export async function api<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(
+    url(path),
+    body === undefined
+      ? {}
+      : { method: 'POST', headers: { 'content-type': 'application/json', 'x-foreman': '1' }, body: JSON.stringify(body) },
+  );
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error ?? res.statusText);
+  return data;
+}
+
+export function ago(iso: string): string {
+  const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  if (s < 60) return 'ahora';
+  if (s < 3600) return `hace ${Math.floor(s / 60)} min`;
+  if (s < 86400) return `hace ${Math.floor(s / 3600)} h`;
+  return `hace ${Math.floor(s / 86400)} d`;
+}
+
+export const clock = (iso: string) => new Date(iso).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+export function duration(from: string, to: string | null): string {
+  const s = ((to ? Date.parse(to) : Date.now()) - Date.parse(from)) / 1000;
+  return s < 60 ? `${Math.round(s)} s` : `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
+}
+
+/** First line of Markdown without its marks, for one-line previews. */
+export const plain = (md: string) =>
+  (md.split('\n').find((l) => l.trim() && !/^\s*(```|\|?\s*-{2,})/.test(l)) ?? '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/[*_`#>|]/g, '')
+    .trim()
+    .slice(0, 160);
+
+/**
+ * Closes the side panel on a click outside it, unless that click opened another ticket
+ * (a card, a link to a ticket…), which swaps the panel's content instead.
+ */
+export function useCloseOnOutsideClick(close: () => void) {
+  const latest = useRef(close);
+  latest.current = close;
+  useEffect(() => {
+    let startedOutside = false;
+    let hash = '';
+    let at = [0, 0];
+    const down = (e: PointerEvent) => {
+      startedOutside = !inPanel(e.target);
+      hash = location.hash;
+      at = [e.clientX, e.clientY];
+    };
+    // Bubble phase on document: the clicked element's own handlers have already run.
+    const click = (e: MouseEvent) => {
+      if (!startedOutside || inPanel(e.target)) return; // also a text selection dragged out of the panel
+      if (Math.hypot(e.clientX - at[0], e.clientY - at[1]) > 5) return; // a drag, not a click
+      if (location.hash !== hash) return; // the click opened another ticket
+      if ((e.target as Element).closest?.('a[href*="/t/"]')) return; // a link to a ticket, about to navigate
+      latest.current();
+    };
+    document.addEventListener('pointerdown', down, true);
+    document.addEventListener('click', click);
+    return () => {
+      document.removeEventListener('pointerdown', down, true);
+      document.removeEventListener('click', click);
+    };
+  }, []);
+}
+
+/** The side panel and the dialogs opened over it. */
+const inPanel = (target: EventTarget | null) => !!(target as Element | null)?.closest?.('.detail, .modal');
+
+// The bus mark: tickets queued, the first one leaving.
+export function Logo() {
+  return (
+    <svg class="logo" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+      <rect width="24" height="24" rx="6" fill="currentColor" />
+      <rect x="5" y="6" width="9" height="3" rx="1.5" fill="var(--surface)" />
+      <rect x="5" y="10.5" width="9" height="3" rx="1.5" fill="var(--surface)" />
+      <rect x="5" y="15" width="9" height="3" rx="1.5" fill="var(--surface)" />
+      <circle cx="18" cy="7.5" r="1.75" fill="var(--surface)" />
+    </svg>
+  );
+}
+
+/** Bumps on every change the server pushes. */
+export function useVersion(): number {
+  const [version, setVersion] = useState(0);
+  useEffect(() => {
+    const es = new EventSource(url('/api/events'));
+    es.addEventListener('change', () => setVersion((v) => v + 1));
+    es.onopen = () => setVersion((v) => v + 1);
+    return () => es.close();
+  }, []);
+  return version;
+}
+
+export type Theme = 'auto' | 'light' | 'dark';
+export const THEME_LABEL: Record<Theme, string> = { auto: '◐ Auto', light: '☀ Claro', dark: '☾ Oscuro' };
+
+/** Light, dark or the system's, remembered in this browser. */
+export function useTheme(): [Theme, () => void] {
+  const [theme, setTheme] = useState<Theme>(() => {
+    try {
+      // agent-bus-theme: what it was called before Foreman had its name.
+      return (localStorage.getItem('foreman-theme') as Theme) || (localStorage.getItem('agent-bus-theme') as Theme) || 'auto';
+    } catch {
+      return 'auto';
+    }
+  });
+  useEffect(() => {
+    if (theme === 'auto') delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem('foreman-theme', theme);
+    } catch {}
+  }, [theme]);
+  const next = () => setTheme((t) => (t === 'auto' ? 'dark' : t === 'dark' ? 'light' : 'auto'));
+  return [theme, next];
+}

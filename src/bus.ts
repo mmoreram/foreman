@@ -1,0 +1,2505 @@
+import { randomBytes } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readSync, closeSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { canMessage, HUMAN, type Config } from './config.ts';
+import {
+  addDays, describeWhen, formatLocal, isDate, localDate, nextOccurrence, normalizeWhen, occurrencesBetween, ScheduleError, shortLocalDate, startOfLocalDay, zonedToUtc, type When,
+} from './schedule.ts';
+import { findTodo, markTodoDone, readTodo, type TodoRef } from './todo.ts';
+import {
+  budgetBlock, LOOP_DEFAULTS, LOOP_FAILURES_IN_A_ROW, LOOP_MIN_GAP_MS, LOOP_QUOTA_FRESH_MS, LOOP_STALLED_TURNS, LOOP_WAIT_DEFAULT_MIN, LOOP_WAIT_RANGE_MIN, weeklyPace,
+  type Loop, type LoopGate, type LoopInput, type LoopTurn,
+} from './loop.ts';
+
+export type Status = 'backlog' | 'doing' | 'waiting' | 'done';
+export type Outcome = 'done' | 'failed' | 'cancelled';
+/** What a `doing` ticket is waiting on while no agent runs it. `waiting` tickets always wait on the human. */
+export type Awaiting = 'children' | 'requester' | 'human';
+export type MessageKind = 'note' | 'question' | 'answer' | 'result' | 'system' | 'step';
+export type Priority = 'alta' | 'normal' | 'baja';
+export const PRIORITIES: Priority[] = ['alta', 'normal', 'baja'];
+
+/** The standard parts of a ticket besides what (title), for whom (owner) and from whom. See docs/contract.md. */
+export type TicketSpec = {
+  /** Por qué: the problem or goal behind it. */
+  why: string;
+  /** Contexto: what already exists (files, functions, data, decisions) to work from. */
+  context: string;
+  /** Hecho cuando: checkable criteria to call it done. Empty: when what it asks for is done. */
+  doneWhen: string[];
+  /** Límites: what not to touch or do. */
+  limits: string;
+  /** Comentarios: anything else. */
+  notes: string;
+};
+
+export type NewTicket = {
+  from: string;
+  to: string;
+  title: string;
+  why: string;
+  context?: string;
+  doneWhen: string[];
+  limits?: string;
+  notes?: string;
+  priority?: Priority;
+  /** The TODO.md item this ticket is for. Closing it as done ticks the item. */
+  todo?: TodoRef | null;
+  /** Images to go with the ticket, e.g. a screenshot of the problem. */
+  images?: Upload[];
+  /** Images from the repo an agent sends along, in order: copied when the ticket is opened. */
+  repoImages?: string[];
+  parentId?: number | null;
+};
+
+/** The standard close-out: what was done, where, how it was checked and what's left. */
+export type Completion = {
+  summary: string;
+  files?: string[];
+  verified?: string;
+  pending?: string;
+  /**
+   * What changes for the product's users (`docsAudience`), or «ninguno». With a `docsAgent`, required
+   * to close a root ticket as done (except its own); anything but «ninguno» opens it a ticket.
+   */
+  docs?: string;
+  /** Deploys only: what's new in production with this deploy, in the person's words, one item each. */
+  changes?: string[];
+};
+
+/** What a deploy publishes. Backend only when the person picks it. */
+export type DeployTarget = 'hosting' | 'all';
+export const DEPLOY_TARGETS: Record<DeployTarget, string> = {
+  hosting: 'Hosting: panel, web pública y widget',
+  all: 'Hosting y backend: además, reglas de Firestore y Storage y Functions',
+};
+/** The steps a deploy reports, in order, so the panel can show what's left. The agent may add others. */
+export const DEPLOY_STEPS = ['Preparación', 'Comprobaciones', 'Build', 'Preview', 'Producción', 'Verificación'];
+/** The steps whose failure is the code's, not the infrastructure's: a deploy that fails on them opens a ticket to fix it. */
+export const DEPLOY_FIX_STEPS = ['Comprobaciones', 'Build'];
+export type DeployInfo = {
+  target: DeployTarget;
+  /** When the previous successful deploy finished; null for the first one. */
+  since: string | null;
+  /** What's new, filled in when the deploy closes as done. */
+  changes: string[] | null;
+  /** When it closed as done. */
+  finishedAt?: string;
+};
+/** A deploy in the panel's log. */
+export type Deploy = {
+  ticketId: number;
+  target: DeployTarget;
+  status: Status;
+  outcome: Outcome | null;
+  changes: string[] | null;
+  createdAt: string;
+  /** When it closed, if it has. */
+  endedAt: string | null;
+};
+export type StepStatus = 'running' | 'done' | 'failed' | 'skipped';
+export const STEP_STATUSES: StepStatus[] = ['running', 'done', 'failed', 'skipped'];
+/** A step an agent reports while it works, e.g. «Comprobaciones», done. */
+export type Step = { title: string; status: StepStatus; detail: string };
+
+/** The agent that keeps the shop-facing documentation; the bus opens it a ticket on every close that changes something shops see. */
+
+/** `docs` says nothing changes for the shops. */
+export function isNoDocs(docs: string): boolean {
+  return /^(ninguno|ninguna|nada|none)\.?$/i.test(docs.trim());
+}
+
+/** An image as it arrives, before it's saved. */
+export type Upload = { name: string; type: string; data: Buffer };
+/**
+ * An image saved with a ticket or a message. `path` is absolute, so agents can open it with Read.
+ * `source` is the repo path an agent sent it from: the copy is what was shown, even if that changes.
+ */
+export type Attachment = { name: string; type: string; size: number; path: string; source?: string };
+
+/** Everything an agent's images can take up on one ticket. */
+export const MAX_TICKET_IMAGE_BYTES = 200 * 1024 * 1024;
+
+/** Image types the panel can show and Claude Code's Read can open. No SVG: it can carry scripts. */
+export const IMAGE_TYPES: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
+export const MAX_IMAGES = 6;
+/** The most runs at the same time the panel offers. They share the repo, so more gets risky. */
+export const MAX_CONCURRENCY = 3;
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+
+/** One of the plan's usage windows, as Claude Code reports it. `utilization` goes from 0 to 1. */
+export type QuotaWindow = { utilization: number; resetsAt: string | null; status: string };
+/** Plan usage: the 5-hour window and the weekly one, and when it was last known. */
+export type Quota = { fiveHour: QuotaWindow | null; sevenDay: QuotaWindow | null; at: string };
+
+export type Ticket = {
+  id: number;
+  title: string;
+  /** Free text of tickets created before the standard; empty on new ones. */
+  body: string;
+  spec: TicketSpec | null;
+  priority: Priority;
+  todo: TodoRef | null;
+  attachments: Attachment[];
+  /** Set on deploys started from the panel's Deploy tab: only the person creates them. */
+  deploy: DeployInfo | null;
+  /** When it left the board for the history. Only closed tickets; reopening brings it back. */
+  archivedAt: string | null;
+  /** Set on tickets the autopilot opened: which schedule, and the occurrence it is for. */
+  schedule: TicketSchedule | null;
+  /** Set on the ticket the bus opens when a deploy fails on its checks or build: that deploy's id. */
+  fixesDeploy: number | null;
+  /** Set on a loop turn: the turn's id. */
+  loopTurn: number | null;
+  /** Set on the work tickets a loop turn opened: that turn's id. */
+  fromLoop: number | null;
+  from: string;
+  owner: string;
+  status: Status;
+  outcome: Outcome | null;
+  parentId: number | null;
+  depth: number;
+  wake: boolean;
+  awaiting: Awaiting | null;
+  sessionId: string | null;
+  runsSinceHuman: number;
+  reassigns: number;
+  lastSeenMessageId: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type Message = {
+  id: number;
+  ticketId: number;
+  author: string;
+  kind: MessageKind;
+  body: string;
+  options: string[] | null;
+  /** On `step` messages. */
+  step: Step | null;
+  /** Images an agent attached, in order. */
+  images: Attachment[];
+  createdAt: string;
+};
+
+/** `preview` is the schedule's, when it has one. */
+export type TicketSchedule = { id: number; due: string; rule: string; preview?: string };
+
+export type ScheduleTemplate = {
+  to: string;
+  title: string;
+  why: string;
+  context: string;
+  doneWhen: string[];
+  limits: string;
+  notes: string;
+  priority: Priority;
+  /** Copies taken when it was programmed: every ticket it opens carries these. */
+  images: Attachment[];
+  /** Short Markdown that shows what each occurrence is about, for the panel and the ticket. */
+  preview: string;
+};
+export type ScheduleStatus = 'active' | 'paused' | 'finished' | 'deleted';
+export type CatchUp = 'once' | 'skip';
+/** A ticket the autopilot opens on a date or on a rule. */
+export type Schedule = {
+  id: number;
+  template: ScheduleTemplate;
+  when: When;
+  /** The rule in words. */
+  rule: string;
+  /** The local date «every N» counts from. */
+  anchor: string;
+  skipIfOpen: boolean;
+  catchUp: CatchUp;
+  status: ScheduleStatus;
+  pausedBy: string | null;
+  createdBy: string;
+  nextRunAt: string | null;
+  lastTicketId: number | null;
+  deletedReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+export type ScheduleOutcome = 'opened' | 'manual' | 'skipped_open' | 'skipped_late' | 'skipped_limit' | 'failed';
+export type ScheduleRun = { id: number; scheduleId: number; dueAt: string; at: string; outcome: ScheduleOutcome; ticketId: number | null; note: string | null };
+/**
+ * One occurrence in the calendar. Past ones come from the history, with what happened; the ones
+ * to come, from the rule. `date` and `time` are local to the project.
+ */
+export type CalendarOccurrence = {
+  scheduleId: number;
+  at: string;
+  date: string;
+  time: string;
+  state: 'upcoming' | 'paused' | ScheduleOutcome;
+  ticketId: number | null;
+  note: string | null;
+};
+/** What schedule_ticket and update_schedule take, as the agent sends it. */
+export type ScheduleInput = {
+  to?: string;
+  title?: string;
+  why?: string;
+  context?: string;
+  done_when?: string[];
+  limits?: string;
+  notes?: string;
+  priority?: Priority;
+  at?: string | null;
+  repeat?: unknown;
+  starts_on?: string | null;
+  ends_on?: string | null;
+  skip_if_open?: boolean;
+  catch_up?: CatchUp;
+  paused?: boolean;
+  /** Repo paths, like `images` in create_ticket. Replaces the schedule's images; [] removes them. */
+  images?: string[];
+  preview?: string | null;
+};
+
+/** An image from the repo that passed the checks, before it's copied. */
+type CheckedImage = { real: string; rel: string; type: string; size: number };
+
+/** The longest `preview` a schedule takes. */
+export const MAX_SCHEDULE_PREVIEW = 2000;
+/** The longest range the calendar asks for at once: a month view is six weeks. */
+const MAX_CALENDAR_DAYS = 62;
+
+/** How late a schedule with catch_up "skip" can still fire: the dispatcher's own slack. */
+const SKIP_TOLERANCE_MS = 10 * 60_000;
+
+export type Run = {
+  id: number;
+  ticketId: number;
+  agent: string;
+  status: 'running' | 'ok' | 'error' | 'timeout' | 'cancelled';
+  startedAt: string;
+  endedAt: string | null;
+  costUsd: number | null;
+  sessionId: string | null;
+  result: string | null;
+  error: string | null;
+  digest: RunDigest | null;
+};
+
+/** What a run did, counted while it runs, so the panel can say it in one line. Paths are repo-relative. */
+export type RunDigest = {
+  read: string[];
+  edited: string[];
+  commands: number;
+  tests: number;
+  searches: number;
+  web: number;
+  toolErrors: number;
+  /** What it did on the bus, in words: «abrió un ticket para frontend», «lo cerró»… */
+  bus: string[];
+  compacted: number;
+};
+
+/** A plain-language summary of a ticket, written on request, and how much of the ticket it had seen. */
+export type Explanation = { text: string; at: string; messages: number; runs: number };
+
+/** Something in the bus that looks wrong and is worth a look. */
+export type Alert = { level: 'warn' | 'info'; text: string; ticketIds: number[]; agent?: string };
+
+/** Today, in numbers. */
+export type DaySummary = {
+  opened: number;
+  closed: number;
+  failed: number;
+  cancelled: number;
+  waitingYou: number;
+  runs: Record<string, number>;
+  cut: number;
+  errors: number;
+};
+
+/** A message between two parties, or a ticket one opened for the other, in a conversation view. */
+export type ConversationItem = {
+  at: string;
+  ticketId: number;
+  ticketTitle: string;
+  author: string;
+  kind: string;
+  body: string;
+};
+
+/** One step of a run, as the agent does it: text it writes, a tool it calls, a tool that fails. */
+export type RunEvent = {
+  id: number;
+  runId: number;
+  at: string;
+  kind: 'text' | 'tool' | 'tool_error' | 'info';
+  summary: string;
+  detail: string | null;
+};
+
+/** A line of the activity timeline. */
+export type Activity = {
+  /** Unique within the timeline; with `at`, the cursor for the next page. */
+  key: string;
+  at: string;
+  kind: 'ticket' | 'message' | 'run_start' | 'run_end';
+  ticketId: number;
+  ticketTitle: string;
+  actor: string;
+  /** Message kind, run status… */
+  detail: string;
+  text: string;
+  runId: number | null;
+  costUsd: number | null;
+  /** On run_end: what the run did. */
+  digest: RunDigest | null;
+};
+
+export type AgentStats = {
+  id: string;
+  open: Record<'backlog' | 'doing' | 'waiting', number>;
+  doneToday: number;
+  runsToday: number;
+  costToday: number;
+  lastRunAt: string | null;
+};
+
+/**
+ * A message in the person's direct chat with an agent, outside the tickets. `author` is the
+ * person, the agent, or 'system' for markers such as «conversación nueva».
+ */
+export type ChatMessage = { id: number; agent: string; author: string; body: string; steps: string[]; error: boolean; at: string };
+
+export class BusError extends Error {}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS tickets (
+  id INTEGER PRIMARY KEY,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  from_agent TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  status TEXT NOT NULL,
+  outcome TEXT,
+  parent_id INTEGER REFERENCES tickets(id),
+  depth INTEGER NOT NULL DEFAULT 0,
+  wake INTEGER NOT NULL DEFAULT 0,
+  awaiting TEXT,
+  session_id TEXT,
+  runs_since_human INTEGER NOT NULL DEFAULT 0,
+  reassigns INTEGER NOT NULL DEFAULT 0,
+  spec TEXT,
+  todo TEXT,
+  attachments TEXT,
+  explanation TEXT,
+  deploy TEXT,
+  archived_at TEXT,
+  schedule TEXT,
+  priority TEXT NOT NULL DEFAULT 'normal',
+  last_seen_message_id INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY,
+  ticket_id INTEGER NOT NULL REFERENCES tickets(id),
+  author TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  body TEXT NOT NULL,
+  options TEXT,
+  meta TEXT,
+  attachments TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_ticket ON messages(ticket_id, id);
+CREATE TABLE IF NOT EXISTS runs (
+  id INTEGER PRIMARY KEY,
+  ticket_id INTEGER NOT NULL REFERENCES tickets(id),
+  agent TEXT NOT NULL,
+  status TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  cost_usd REAL,
+  session_id TEXT,
+  result TEXT,
+  error TEXT,
+  digest TEXT
+);
+CREATE TABLE IF NOT EXISTS run_events (
+  id INTEGER PRIMARY KEY,
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  at TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  detail TEXT
+);
+CREATE INDEX IF NOT EXISTS run_events_run ON run_events(run_id, id);
+CREATE INDEX IF NOT EXISTS tickets_created ON tickets(created_at);
+CREATE INDEX IF NOT EXISTS messages_created ON messages(created_at);
+CREATE INDEX IF NOT EXISTS runs_started ON runs(started_at);
+CREATE INDEX IF NOT EXISTS runs_ended ON runs(ended_at);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS chat (
+  id INTEGER PRIMARY KEY,
+  agent TEXT NOT NULL,
+  author TEXT NOT NULL,
+  body TEXT NOT NULL,
+  steps TEXT,
+  error INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_agent ON chat(agent, id);
+CREATE TABLE IF NOT EXISTS schedules (
+  id INTEGER PRIMARY KEY,
+  template TEXT NOT NULL,
+  rule TEXT NOT NULL,
+  anchor TEXT NOT NULL,
+  skip_if_open INTEGER NOT NULL DEFAULT 1,
+  catch_up TEXT NOT NULL DEFAULT 'once',
+  status TEXT NOT NULL,
+  paused_by TEXT,
+  created_by TEXT NOT NULL,
+  next_run_at TEXT,
+  last_ticket_id INTEGER,
+  deleted_reason TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schedule_runs (
+  id INTEGER PRIMARY KEY,
+  schedule_id INTEGER NOT NULL REFERENCES schedules(id),
+  due_at TEXT NOT NULL,
+  at TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  ticket_id INTEGER,
+  note TEXT
+);
+CREATE INDEX IF NOT EXISTS schedule_runs_schedule ON schedule_runs(schedule_id, id);
+CREATE TABLE IF NOT EXISTS loop_turns (
+  id INTEGER PRIMARY KEY,
+  ticket_id INTEGER,
+  opened_at TEXT NOT NULL,
+  decided_at TEXT,
+  decision TEXT,
+  reason TEXT,
+  wake_at TEXT,
+  tickets TEXT NOT NULL DEFAULT '[]',
+  five_hour INTEGER,
+  seven_day INTEGER
+);
+`;
+
+const now = () => new Date().toISOString();
+const today = () => new Date().toISOString().slice(0, 10);
+
+function toTicket(r: Record<string, any>): Ticket {
+  return {
+    id: r.id,
+    title: r.title,
+    body: r.body,
+    spec: r.spec ? JSON.parse(r.spec) : null,
+    priority: r.priority ?? 'normal',
+    todo: r.todo ? JSON.parse(r.todo) : null,
+    attachments: r.attachments ? JSON.parse(r.attachments) : [],
+    deploy: r.deploy ? JSON.parse(r.deploy) : null,
+    archivedAt: r.archived_at ?? null,
+    schedule: r.schedule ? JSON.parse(r.schedule) : null,
+    fixesDeploy: r.fixes_deploy == null ? null : Number(r.fixes_deploy),
+    loopTurn: r.loop_turn == null ? null : Number(r.loop_turn),
+    fromLoop: r.from_loop == null ? null : Number(r.from_loop),
+    from: r.from_agent,
+    owner: r.owner,
+    status: r.status,
+    outcome: r.outcome,
+    parentId: r.parent_id,
+    depth: r.depth,
+    wake: !!r.wake,
+    awaiting: r.awaiting,
+    sessionId: r.session_id,
+    runsSinceHuman: r.runs_since_human,
+    reassigns: r.reassigns,
+    lastSeenMessageId: r.last_seen_message_id,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+function toMessage(r: Record<string, any>): Message {
+  return {
+    id: r.id,
+    ticketId: r.ticket_id,
+    author: r.author,
+    kind: r.kind,
+    body: r.body,
+    options: r.options ? JSON.parse(r.options) : null,
+    step: r.kind === 'step' && r.meta ? JSON.parse(r.meta) : null,
+    images: r.attachments ? JSON.parse(r.attachments) : [],
+    createdAt: r.created_at,
+  };
+}
+
+function toSchedule(r: Record<string, any>, tz: string): Schedule {
+  const when: When = JSON.parse(r.rule);
+  return {
+    id: Number(r.id),
+    // Schedules made before images and preview don't have them.
+    template: { images: [], preview: '', ...JSON.parse(r.template) },
+    when,
+    rule: describeWhen(when, tz),
+    anchor: r.anchor,
+    skipIfOpen: !!r.skip_if_open,
+    catchUp: r.catch_up,
+    status: r.status,
+    pausedBy: r.paused_by ?? null,
+    createdBy: r.created_by,
+    nextRunAt: r.next_run_at ?? null,
+    lastTicketId: r.last_ticket_id == null ? null : Number(r.last_ticket_id),
+    deletedReason: r.deleted_reason ?? null,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+const toScheduleRun = (r: Record<string, any>): ScheduleRun => ({
+  id: Number(r.id),
+  scheduleId: Number(r.schedule_id),
+  dueAt: r.due_at,
+  at: r.at,
+  outcome: r.outcome,
+  ticketId: r.ticket_id == null ? null : Number(r.ticket_id),
+  note: r.note ?? null,
+});
+
+/** The image type from a file's first bytes, whatever its extension says. */
+function sniffImage(path: string): string | null {
+  const b = Buffer.alloc(12);
+  const fd = openSync(path, 'r');
+  try {
+    readSync(fd, b, 0, 12, 0);
+  } finally {
+    closeSync(fd);
+  }
+  if (b[0] === 0x89 && b.toString('latin1', 1, 4) === 'PNG') return 'image/png';
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b.toString('latin1', 0, 4) === 'GIF8') return 'image/gif';
+  if (b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
+function toRun(r: Record<string, any>): Run {
+  return {
+    id: r.id,
+    ticketId: r.ticket_id,
+    agent: r.agent,
+    status: r.status,
+    startedAt: r.started_at,
+    endedAt: r.ended_at,
+    costUsd: r.cost_usd,
+    sessionId: r.session_id,
+    result: r.result,
+    error: r.error,
+    digest: r.digest ? JSON.parse(r.digest) : null,
+  };
+}
+
+function normalizeSpec(input: NewTicket): TicketSpec {
+  const why = (input.why ?? '').trim();
+  if (!why) throw new BusError('falta «por qué»: el problema o el objetivo detrás del ticket');
+  const doneWhen = (input.doneWhen ?? []).map((c) => String(c).trim()).filter(Boolean);
+  return {
+    why,
+    context: (input.context ?? '').trim(),
+    doneWhen,
+    limits: (input.limits ?? '').trim(),
+    notes: (input.notes ?? '').trim(),
+  };
+}
+
+export function completionText(c: Completion): string {
+  const parts = [c.summary.trim()];
+  const changes = (c.changes ?? []).map((x) => x.trim()).filter(Boolean);
+  if (changes.length) parts.push(`Novedades:\n${changes.map((x) => `- ${x}`).join('\n')}`);
+  const files = (c.files ?? []).map((f) => f.trim()).filter(Boolean);
+  if (files.length) parts.push(`Ficheros:\n${files.map((f) => `- ${f}`).join('\n')}`);
+  if (c.verified?.trim()) parts.push(`Comprobado:\n${c.verified.trim()}`);
+  if (c.pending?.trim()) parts.push(`Pendiente:\n${c.pending.trim()}`);
+  if (c.docs?.trim()) parts.push(`Para la documentación:\n${c.docs.trim()}`);
+  return parts.join('\n\n');
+}
+
+/**
+ * The queue and its rules. Every process (panel server, dispatcher, one MCP server per
+ * agent run) opens its own Bus on the same SQLite file; WAL keeps them out of each other's way.
+ */
+export class Bus {
+  readonly db: DatabaseSync;
+  readonly config: Config;
+
+  constructor(config: Config, path = config.db) {
+    this.config = config;
+    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+    this.db = new DatabaseSync(path);
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+    this.db.exec(SCHEMA);
+    this.migrate();
+  }
+
+  /** Columns added after a database was created. */
+  private migrate() {
+    const columns = new Set(this.db.prepare('PRAGMA table_info(tickets)').all().map((c) => c.name));
+    if (!columns.has('reassigns')) this.db.exec('ALTER TABLE tickets ADD COLUMN reassigns INTEGER NOT NULL DEFAULT 0');
+    if (!columns.has('spec')) this.db.exec('ALTER TABLE tickets ADD COLUMN spec TEXT');
+    if (!columns.has('todo')) this.db.exec('ALTER TABLE tickets ADD COLUMN todo TEXT');
+    if (!columns.has('attachments')) this.db.exec('ALTER TABLE tickets ADD COLUMN attachments TEXT');
+    if (!columns.has('explanation')) this.db.exec('ALTER TABLE tickets ADD COLUMN explanation TEXT');
+    const runColumns = new Set(this.db.prepare('PRAGMA table_info(runs)').all().map((c) => c.name));
+    if (!columns.has('deploy')) this.db.exec('ALTER TABLE tickets ADD COLUMN deploy TEXT');
+    if (!columns.has('archived_at')) this.db.exec('ALTER TABLE tickets ADD COLUMN archived_at TEXT');
+    const messageColumns = new Set(this.db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name));
+    if (!messageColumns.has('meta')) this.db.exec('ALTER TABLE messages ADD COLUMN meta TEXT');
+    if (!messageColumns.has('attachments')) this.db.exec('ALTER TABLE messages ADD COLUMN attachments TEXT');
+    if (!columns.has('schedule')) this.db.exec('ALTER TABLE tickets ADD COLUMN schedule TEXT');
+    if (!columns.has('fixes_deploy')) this.db.exec('ALTER TABLE tickets ADD COLUMN fixes_deploy INTEGER');
+    if (!columns.has('loop_turn')) this.db.exec('ALTER TABLE tickets ADD COLUMN loop_turn INTEGER');
+    if (!columns.has('from_loop')) this.db.exec('ALTER TABLE tickets ADD COLUMN from_loop INTEGER');
+    if (!runColumns.has('digest')) this.db.exec('ALTER TABLE runs ADD COLUMN digest TEXT');
+    if (!columns.has('priority')) this.db.exec("ALTER TABLE tickets ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'");
+    this.migrateSearch();
+  }
+
+  /**
+   * Full-text indexes for searching the activity: ticket titles and message bodies, without
+   * accents. Triggers keep them in step; an existing database gets them filled once.
+   */
+  private migrateSearch() {
+    const exists = () => !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'messages_fts'").get();
+    if (exists()) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!exists()) {
+        for (const [table, column] of [['tickets', 'title'], ['messages', 'body']]) {
+          const fts = `${table}_fts`;
+          this.db.exec(`
+            CREATE VIRTUAL TABLE ${fts} USING fts5(${column}, content='${table}', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
+            CREATE TRIGGER ${fts}_ai AFTER INSERT ON ${table} BEGIN
+              INSERT INTO ${fts}(rowid, ${column}) VALUES (new.id, new.${column});
+            END;
+            CREATE TRIGGER ${fts}_ad AFTER DELETE ON ${table} BEGIN
+              INSERT INTO ${fts}(${fts}, rowid, ${column}) VALUES ('delete', old.id, old.${column});
+            END;
+            CREATE TRIGGER ${fts}_au AFTER UPDATE OF ${column} ON ${table} BEGIN
+              INSERT INTO ${fts}(${fts}, rowid, ${column}) VALUES ('delete', old.id, old.${column});
+              INSERT INTO ${fts}(rowid, ${column}) VALUES (new.id, new.${column});
+            END;
+            INSERT INTO ${fts}(${fts}) VALUES ('rebuild');`);
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  private txDepth = 0;
+
+  /** One transaction; a tx inside another joins it. */
+  private tx<T>(fn: () => T): T {
+    if (this.txDepth) return fn();
+    this.db.exec('BEGIN IMMEDIATE');
+    this.txDepth++;
+    try {
+      const out = fn();
+      this.db.exec('COMMIT');
+      return out;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    } finally {
+      this.txDepth--;
+    }
+  }
+
+  // ── Reads ────────────────────────────────────────────────────────────
+
+  /** Changes whenever any connection commits; the panel server polls it to push updates. */
+  dataVersion(): number {
+    return Number(this.db.prepare('PRAGMA data_version').get()!.data_version);
+  }
+
+  ticket(id: number): Ticket {
+    const r = this.db.prepare('SELECT * FROM tickets WHERE id = ?').get(id);
+    if (!r) throw new BusError(`no existe el ticket #${id}`);
+    return toTicket(r);
+  }
+
+  tickets(filter: { status?: Status; owner?: string; limit?: number; archived?: boolean } = {}): Ticket[] {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (filter.archived !== undefined) where.push(filter.archived ? 'archived_at IS NOT NULL' : 'archived_at IS NULL');
+    if (filter.status) (where.push('status = ?'), params.push(filter.status));
+    if (filter.owner) (where.push('owner = ?'), params.push(filter.owner));
+    const sql = `SELECT * FROM tickets ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY updated_at DESC LIMIT ?`;
+    return this.db.prepare(sql).all(...params, filter.limit ?? 500).map(toTicket);
+  }
+
+  messages(ticketId: number, afterId = 0): Message[] {
+    return this.db
+      .prepare('SELECT * FROM messages WHERE ticket_id = ? AND id > ? ORDER BY id')
+      .all(ticketId, afterId)
+      .map(toMessage);
+  }
+
+  children(ticketId: number): Ticket[] {
+    return this.db.prepare('SELECT * FROM tickets WHERE parent_id = ? ORDER BY id').all(ticketId).map(toTicket);
+  }
+
+  runs(ticketId?: number, limit = 50): Run[] {
+    const rows = ticketId
+      ? this.db.prepare('SELECT * FROM runs WHERE ticket_id = ? ORDER BY id DESC LIMIT ?').all(ticketId, limit)
+      : this.db.prepare('SELECT * FROM runs ORDER BY id DESC LIMIT ?').all(limit);
+    return rows.map(toRun);
+  }
+
+  runEvents(runId: number, afterId = 0): RunEvent[] {
+    return this.db
+      .prepare('SELECT * FROM run_events WHERE run_id = ? AND id > ? ORDER BY id')
+      .all(runId, afterId)
+      .map((r: Record<string, any>) => ({ id: r.id, runId: r.run_id, at: r.at, kind: r.kind, summary: r.summary, detail: r.detail }));
+  }
+
+  /** Every step of every run of a ticket, in order: a deploy's live log. */
+  ticketEvents(ticketId: number): RunEvent[] {
+    return this.db
+      .prepare('SELECT e.* FROM run_events e JOIN runs r ON r.id = e.run_id WHERE r.ticket_id = ? ORDER BY e.id')
+      .all(ticketId)
+      .map((r: Record<string, any>) => ({ id: r.id, runId: r.run_id, at: r.at, kind: r.kind, summary: r.summary, detail: r.detail }));
+  }
+
+  addRunEvent(runId: number, kind: RunEvent['kind'], summary: string, detail?: string | null) {
+    this.db
+      .prepare('INSERT INTO run_events (run_id, at, kind, summary, detail) VALUES (?, ?, ?, ?, ?)')
+      .run(runId, now(), kind, summary.slice(0, 500), detail ? detail.slice(0, 8000) : null);
+  }
+
+  /**
+   * Everything that happened, newest first: tickets opened, messages, runs started and finished.
+   * One page at a time: `before` is the `at|key` of the last line already shown. `q` finds the
+   * messages that contain it and every line of the tickets whose title does. Each part of the union
+   * walks its own date index and stops once it has a page, so it doesn't matter how long the history is.
+   */
+  activity(filter: { agent?: string; ticketId?: number; q?: string; before?: string; limit?: number } = {}): Activity[] {
+    const limit = Math.min(Math.max(filter.limit ?? 200, 1), 500);
+    const cut = filter.before?.indexOf('|') ?? -1;
+    const [beforeAt, beforeKey] = cut > 0 ? [filter.before!.slice(0, cut), filter.before!.slice(cut + 1)] : [null, null];
+    // Each word as a prefix, all of them required: «imag catal» finds «Imágenes del catálogo».
+    const words = (filter.q ?? '').split(/\s+/).filter(Boolean).slice(0, 8);
+    const match = words.length ? words.map((w) => `"${w.replaceAll('"', '""')}"*`).join(' ') : null;
+    const agent = filter.agent ?? null;
+    const ticket = filter.ticketId ?? null;
+    // Lines sharing a timestamp with the cursor are fetched again and sorted out by key below.
+    const part = (select: string, from: string, at: string, actor: string, other: string, messageId: string) =>
+      `SELECT * FROM (SELECT ${select} FROM ${from}
+         WHERE ${at} IS NOT NULL AND (:before IS NULL OR ${at} <= :before)
+           AND (:agent IS NULL OR ${actor} = :agent OR ${other} = :agent)
+           AND (:ticket IS NULL OR t.id = :ticket)
+           AND (:match IS NULL OR t.id IN (SELECT rowid FROM tickets_fts WHERE tickets_fts MATCH :match)${
+             messageId ? ` OR ${messageId} IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH :match)` : ''})
+         ORDER BY ${at} DESC LIMIT :fetch)`;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           ${part(`t.created_at AS at, 'ticket:' || printf('%012d', t.id) AS key, 'ticket' AS kind, t.id AS ticket_id, t.title AS title,
+                   t.from_agent AS actor, t.owner AS detail, t.title AS text, NULL AS run_id, NULL AS cost, NULL AS digest`,
+                  'tickets t', 't.created_at', 't.from_agent', 't.owner', '')}
+           UNION ALL
+           ${part(`m.created_at, 'message:' || printf('%012d', m.id), 'message', m.ticket_id, t.title, m.author, m.kind, m.body, NULL, NULL, NULL`,
+                  'messages m JOIN tickets t ON t.id = m.ticket_id', 'm.created_at', 'm.author', 't.owner', 'm.id')}
+           UNION ALL
+           ${part(`r.started_at, 'run_start:' || printf('%012d', r.id), 'run_start', r.ticket_id, t.title, r.agent, 'running', '', r.id, NULL, NULL`,
+                  'runs r JOIN tickets t ON t.id = r.ticket_id', 'r.started_at', 'r.agent', 'r.agent', '')}
+           UNION ALL
+           ${part(`r.ended_at, 'run_end:' || printf('%012d', r.id), 'run_end', r.ticket_id, t.title, r.agent, r.status, COALESCE(r.error, ''), r.id, r.cost_usd, r.digest`,
+                  'runs r JOIN tickets t ON t.id = r.ticket_id', 'r.ended_at', 'r.agent', 'r.agent', '')}
+         )
+         WHERE :before IS NULL OR at < :before OR (at = :before AND key < :beforeKey)
+         ORDER BY at DESC, key DESC LIMIT :limit`,
+      )
+      .all({ before: beforeAt, beforeKey, agent, ticket, limit, fetch: limit + 50, match });
+    return rows.map((r: Record<string, any>) => ({
+      key: r.key,
+      at: r.at,
+      kind: r.kind,
+      ticketId: r.ticket_id,
+      ticketTitle: r.title,
+      actor: r.actor,
+      detail: r.detail,
+      text: r.text,
+      runId: r.run_id,
+      costUsd: r.cost,
+      digest: r.digest ? JSON.parse(r.digest) : null,
+    }));
+  }
+
+  agentStats(): AgentStats[] {
+    const since = today();
+    return this.config.agents.map(({ id }) => {
+      const open = { backlog: 0, doing: 0, waiting: 0 };
+      for (const r of this.db.prepare("SELECT status, COUNT(*) AS n FROM tickets WHERE owner = ? AND status != 'done' GROUP BY status").all(id))
+        open[r.status as keyof typeof open] = Number(r.n);
+      const done = this.db.prepare("SELECT COUNT(*) AS n FROM tickets WHERE owner = ? AND status = 'done' AND updated_at >= ?").get(id, since)!;
+      const runs = this.db
+        .prepare('SELECT COUNT(*) AS n, COALESCE(SUM(cost_usd), 0) AS cost FROM runs WHERE agent = ? AND started_at >= ?')
+        .get(id, since)!;
+      const last = this.db.prepare('SELECT MAX(started_at) AS at FROM runs WHERE agent = ?').get(id)!;
+      return {
+        id,
+        open,
+        doneToday: Number(done.n),
+        runsToday: Number(runs.n),
+        costToday: Number(runs.cost),
+        lastRunAt: (last.at as string) ?? null,
+      };
+    });
+  }
+
+  // ── Insights for the panel ───────────────────────────────────────────
+
+  /** Today, in numbers: what was opened, closed and run, and what needs you. */
+  daySummary(): DaySummary {
+    const since = today();
+    const n = (sql: string, ...params: (string | number)[]) => Number(this.db.prepare(sql).get(...params)!.n);
+    const closed = (outcome: Outcome) =>
+      n("SELECT COUNT(*) AS n FROM tickets WHERE status = 'done' AND outcome = ? AND updated_at >= ?", outcome, since);
+    const runs: Record<string, number> = {};
+    for (const r of this.db.prepare('SELECT agent, COUNT(*) AS n FROM runs WHERE started_at >= ? GROUP BY agent').all(since))
+      runs[String(r.agent)] = Number(r.n);
+    return {
+      opened: n('SELECT COUNT(*) AS n FROM tickets WHERE created_at >= ?', since),
+      closed: closed('done'),
+      failed: closed('failed'),
+      cancelled: closed('cancelled'),
+      waitingYou: n("SELECT COUNT(*) AS n FROM tickets WHERE status = 'waiting'"),
+      runs,
+      cut: n("SELECT COUNT(*) AS n FROM runs WHERE status = 'timeout' AND started_at >= ?", since),
+      errors: n("SELECT COUNT(*) AS n FROM runs WHERE status = 'error' AND started_at >= ?", since),
+    };
+  }
+
+  /** Patterns that usually mean something is off, newest data only (the last day or week). */
+  alerts(nowMs = Date.now()): Alert[] {
+    const out: Alert[] = [];
+    // The autopilot: occurrences lost to the daily limit, and schedules stuck behind an open ticket.
+    if (this.config.autopilot) {
+      const dayStart = new Date(startOfLocalDay(nowMs, this.config.timezone)).toISOString();
+      const limited = Number(this.db.prepare("SELECT COUNT(*) AS n FROM schedule_runs WHERE outcome = 'skipped_limit' AND at >= ?").get(dayStart)!.n);
+      if (limited)
+        out.push({ level: 'warn', text: `El autopilot se ha saltado ${limited} ${limited === 1 ? 'ocurrencia' : 'ocurrencias'} hoy por el límite de ${this.config.limits.maxScheduledPerDay} tickets programados al día`, ticketIds: [] });
+      for (const sc of this.schedules()) {
+        const last = this.scheduleRuns(sc.id, 3);
+        if (last.length === 3 && last.every((r) => r.outcome === 'skipped_open'))
+          out.push({ level: 'warn', text: `La programación #${sc.id} «${sc.template.title}» lleva 3 ocurrencias saltadas: su ticket #${last[0].ticketId} sigue abierto`, ticketIds: last[0].ticketId ? [last[0].ticketId] : [] });
+      }
+    }
+    const dayAgo = new Date(nowMs - 86_400_000).toISOString();
+    const weekAgo = new Date(nowMs - 7 * 86_400_000).toISOString();
+    const name = (id: string) => this.config.agents.find((a) => a.id === id)?.name ?? id;
+
+    for (const t of this.db.prepare("SELECT * FROM tickets WHERE status = 'waiting' AND updated_at < ? ORDER BY updated_at").all(dayAgo).map(toTicket))
+      out.push({ level: 'warn', text: `#${t.id} te espera desde hace ${Math.floor((nowMs - Date.parse(t.updatedAt)) / 86_400_000)} d: «${t.title}»`, ticketIds: [t.id] });
+
+    for (const t of this.db.prepare("SELECT * FROM tickets WHERE status != 'done' AND reassigns >= 2").all().map(toTicket))
+      out.push({ level: 'warn', text: `#${t.id} se ha reasignado ${t.reassigns} veces: ningún agente lo reconoce como suyo`, ticketIds: [t.id] });
+
+    for (const r of this.db
+      .prepare(
+        `SELECT r.ticket_id, COUNT(*) AS n FROM runs r JOIN tickets t ON t.id = r.ticket_id
+         WHERE r.status IN ('timeout', 'error') AND r.started_at >= ? AND t.status != 'done'
+         GROUP BY r.ticket_id HAVING n >= 2`,
+      )
+      .all(dayAgo))
+      out.push({ level: 'warn', text: `#${r.ticket_id}: ${r.n} ejecuciones cortadas o fallidas en 24 h`, ticketIds: [Number(r.ticket_id)] });
+
+    for (const r of this.db
+      .prepare(
+        `SELECT t.owner AS agent, GROUP_CONCAT(DISTINCT m.ticket_id) AS ids, COUNT(*) AS n
+         FROM messages m JOIN tickets t ON t.id = m.ticket_id
+         WHERE m.author = 'system' AND m.body LIKE 'El agente terminó sin cerrar%' AND m.created_at >= ?
+         GROUP BY t.owner HAVING n >= 2`,
+      )
+      .all(weekAgo))
+      out.push({
+        level: 'info',
+        agent: String(r.agent),
+        text: `${name(String(r.agent))} ha acabado ${r.n} veces sin cerrar el ticket ni pedir nada (7 días): puede que no entienda qué se espera`,
+        ticketIds: String(r.ids).split(',').map(Number),
+      });
+
+    for (const r of this.db
+      .prepare(
+        `SELECT r.agent, COUNT(*) AS n, GROUP_CONCAT(DISTINCT r.ticket_id) AS ids FROM run_events e JOIN runs r ON r.id = e.run_id
+         WHERE e.kind = 'tool_error' AND e.at >= ? GROUP BY r.agent HAVING n >= 5`,
+      )
+      .all(dayAgo)) {
+      const top = this.db
+        .prepare(
+          `SELECT e.summary, COUNT(*) AS n FROM run_events e JOIN runs r ON r.id = e.run_id
+           WHERE e.kind = 'tool_error' AND e.at >= ? AND r.agent = ? GROUP BY e.summary ORDER BY n DESC LIMIT 1`,
+        )
+        .get(dayAgo, r.agent);
+      out.push({
+        level: 'info',
+        agent: String(r.agent),
+        text: `${name(String(r.agent))}: ${r.n} herramientas fallidas en 24 h${top ? `; la más repetida (×${top.n}): «${String(top.summary).slice(0, 120)}»` : ''}`,
+        ticketIds: String(r.ids).split(',').map(Number),
+      });
+    }
+
+    const editors = new Map<string, { agents: Set<string>; tickets: Set<number> }>();
+    for (const r of this.db.prepare('SELECT agent, ticket_id, digest FROM runs WHERE digest IS NOT NULL AND started_at >= ?').all(weekAgo)) {
+      for (const file of (JSON.parse(String(r.digest)) as RunDigest).edited) {
+        const e = editors.get(file) ?? { agents: new Set(), tickets: new Set() };
+        e.agents.add(String(r.agent));
+        e.tickets.add(Number(r.ticket_id));
+        editors.set(file, e);
+      }
+    }
+    for (const [file, e] of editors)
+      if (e.agents.size >= 2)
+        out.push({ level: 'info', text: `\`${file}\` lo han editado ${[...e.agents].map(name).join(' y ')} esta semana`, ticketIds: [...e.tickets] });
+
+    for (const r of this.db
+      .prepare(
+        `SELECT m.author AS agent, GROUP_CONCAT(m.ticket_id) AS ids, COUNT(*) AS n FROM messages m
+         WHERE m.kind = 'result' AND m.body LIKE '%' || char(10) || 'Pendiente:' || char(10) || '%' AND m.created_at >= ?
+         GROUP BY m.author HAVING n >= 2`,
+      )
+      .all(weekAgo))
+      out.push({
+        level: 'info',
+        agent: String(r.agent),
+        text: `${name(String(r.agent))} ha cerrado ${r.n} tickets dejando cosas pendientes esta semana`,
+        ticketIds: String(r.ids).split(',').map(Number),
+      });
+    return out;
+  }
+
+  /** Everything two parties have said to each other: tickets one opened for the other and their messages. */
+  conversation(a: string, b: string, limit = 400): ConversationItem[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT t.created_at AS at, t.id AS ticket_id, t.title, t.from_agent AS author, 'ticket' AS kind,
+                  COALESCE(json_extract(t.spec, '$.why'), t.body) AS body, 0 AS seq
+             FROM tickets t WHERE (t.from_agent = ? AND t.owner = ?) OR (t.from_agent = ? AND t.owner = ?)
+           UNION ALL
+           SELECT m.created_at, m.ticket_id, t.title, m.author, m.kind, m.body, m.id
+             FROM messages m JOIN tickets t ON t.id = m.ticket_id
+            WHERE ((t.from_agent = ? AND t.owner = ?) OR (t.from_agent = ? AND t.owner = ?))
+         ) ORDER BY at DESC, seq DESC LIMIT ?`,
+      )
+      .all(a, b, b, a, a, b, b, a, limit)
+      .reverse()
+      .map((r: Record<string, any>) => ({ at: r.at, ticketId: r.ticket_id, ticketTitle: r.title, author: r.author, kind: r.kind, body: r.body ?? '' }));
+  }
+
+  explanation(ticketId: number): Explanation | null {
+    const v = this.db.prepare('SELECT explanation FROM tickets WHERE id = ?').get(ticketId)?.explanation;
+    return v ? JSON.parse(String(v)) : null;
+  }
+
+  /** Stores an explanation without touching updated_at: it isn't news on the ticket. */
+  setExplanation(ticketId: number, e: Explanation) {
+    this.db.prepare('UPDATE tickets SET explanation = ? WHERE id = ?').run(JSON.stringify(e), ticketId);
+  }
+
+  /** The question each waiting ticket is waiting on, for the panel's «why is it stopped». */
+  /** The question each waiting ticket is waiting on, with its message id and how many images it shows. */
+  waitingQuestions(): Record<number, { text: string; at: string; author: string; messageId: number; images: number }> {
+    const out: Record<number, { text: string; at: string; author: string; messageId: number; images: number }> = {};
+    for (const r of this.db
+      .prepare(
+        `SELECT m.id, m.ticket_id, m.body, m.created_at, m.author, m.attachments FROM messages m JOIN tickets t ON t.id = m.ticket_id
+         WHERE t.status = 'waiting' AND m.kind = 'question' ORDER BY m.id`,
+      )
+      .all())
+      out[Number(r.ticket_id)] = {
+        text: String(r.body),
+        at: String(r.created_at),
+        author: String(r.author),
+        messageId: Number(r.id),
+        images: r.attachments ? JSON.parse(String(r.attachments)).length : 0,
+      };
+    return out;
+  }
+
+  /**
+   * Runs in the last hour (a rolling window, which the limit applies to) and today.
+   * When the hour is full, `freesAt` says when its oldest run leaves the window.
+   */
+  usage(maxPerHour = Infinity): { lastHour: number; today: number; freesAt: string | null } {
+    const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
+    const inHour = this.db
+      .prepare('SELECT started_at FROM runs WHERE started_at > ? ORDER BY started_at DESC')
+      .all(hourAgo)
+      .map((r) => String(r.started_at));
+    const day = this.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE started_at >= ?').get(today())!;
+    const freesAt =
+      inHour.length >= maxPerHour ? new Date(Date.parse(inHour[maxPerHour - 1]) + 3_600_000).toISOString() : null;
+    return { lastHour: inHour.length, today: Number(day.n), freesAt };
+  }
+
+  isPaused(): boolean {
+    return this.db.prepare("SELECT value FROM settings WHERE key = 'paused'").get()?.value === '1';
+  }
+
+  setPaused(paused: boolean) {
+    this.db
+      .prepare("INSERT INTO settings (key, value) VALUES ('paused', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(paused ? '1' : '0');
+  }
+
+  /** Runs at the same time, as chosen in the panel; without a choice, `limits.maxConcurrentRuns`. */
+  concurrency(): number {
+    const v = Number(this.db.prepare("SELECT value FROM settings WHERE key = 'maxConcurrentRuns'").get()?.value);
+    return v >= 1 ? v : this.config.limits.maxConcurrentRuns;
+  }
+
+  setConcurrency(runs: number) {
+    if (!Number.isInteger(runs) || runs < 1 || runs > MAX_CONCURRENCY)
+      throw new BusError(`tareas a la vez: de 1 a ${MAX_CONCURRENCY}`);
+    this.db
+      .prepare("INSERT INTO settings (key, value) VALUES ('maxConcurrentRuns', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(String(runs));
+  }
+
+  /** The chat with an agent, oldest first: the last `limit` messages. */
+  chat(agent: string, limit = 300): ChatMessage[] {
+    return this.db
+      .prepare('SELECT * FROM (SELECT * FROM chat WHERE agent = ? ORDER BY id DESC LIMIT ?) ORDER BY id')
+      .all(agent, limit)
+      .map((r) => ({
+        id: Number(r.id),
+        agent: String(r.agent),
+        author: String(r.author),
+        body: String(r.body),
+        steps: r.steps ? JSON.parse(String(r.steps)) : [],
+        error: !!r.error,
+        at: String(r.created_at),
+      }));
+  }
+
+  addChat(input: { agent: string; author: string; body: string; steps?: string[]; error?: boolean }): number {
+    if (!input.body.trim()) throw new BusError('el mensaje está vacío');
+    const r = this.db
+      .prepare('INSERT INTO chat (agent, author, body, steps, error, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(input.agent, input.author, input.body, input.steps?.length ? JSON.stringify(input.steps) : null, input.error ? 1 : 0, now());
+    return Number(r.lastInsertRowid);
+  }
+
+  /**
+   * Deletes the conversations before the current one (everything before the last
+   * «conversación nueva»). Returns how many messages it deleted.
+   */
+  clearOldChat(agent: string): number {
+    const mark = this.db.prepare("SELECT MAX(id) AS id FROM chat WHERE agent = ? AND author = 'system'").get(agent)?.id;
+    if (mark == null) return 0;
+    return Number(this.db.prepare('DELETE FROM chat WHERE agent = ? AND id < ?').run(agent, Number(mark)).changes);
+  }
+
+  /** The person's chat messages the agent hasn't been given yet. */
+  chatUnseen(agent: string): ChatMessage[] {
+    const seen = Number(this.setting(`chatSeen:${agent}`) ?? 0);
+    return this.chat(agent, 50).filter((m) => m.author === HUMAN && m.id > seen);
+  }
+
+  markChatSeen(agent: string, id: number) {
+    this.setSetting(`chatSeen:${agent}`, String(id));
+  }
+
+  /** The Claude session the chat resumes, so the agent remembers the conversation. */
+  chatSession(agent: string): string | null {
+    return this.setting(`chatSession:${agent}`);
+  }
+
+  setChatSession(agent: string, sessionId: string | null) {
+    if (sessionId) this.setSetting(`chatSession:${agent}`, sessionId);
+    else this.db.prepare('DELETE FROM settings WHERE key = ?').run(`chatSession:${agent}`);
+  }
+
+  private setting(key: string): string | null {
+    const v = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key)?.value;
+    return v == null ? null : String(v);
+  }
+
+  private setSetting(key: string, value: string) {
+    this.db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+  }
+
+  // ── Autopilot ────────────────────────────────────────────────────────
+
+  schedules(filter: { includeFinished?: boolean } = {}): Schedule[] {
+    const statuses = filter.includeFinished ? "('active', 'paused', 'finished')" : "('active', 'paused')";
+    return this.db
+      .prepare(`SELECT * FROM schedules WHERE status IN ${statuses} ORDER BY status = 'active' DESC, next_run_at IS NULL, next_run_at, id`)
+      .all()
+      .map((r) => toSchedule(r, this.config.timezone));
+  }
+
+  schedule(id: number): Schedule {
+    const r = this.db.prepare('SELECT * FROM schedules WHERE id = ?').get(id);
+    if (!r) throw new BusError(`no existe la programación #${id}`);
+    return toSchedule(r, this.config.timezone);
+  }
+
+  scheduleRuns(scheduleId: number, limit = 20): ScheduleRun[] {
+    return this.db.prepare('SELECT * FROM schedule_runs WHERE schedule_id = ? ORDER BY id DESC LIMIT ?').all(scheduleId, limit).map(toScheduleRun);
+  }
+
+  /** Only the person and the planners program tickets, and only with the autopilot on. */
+  private assertScheduler(by: string) {
+    if (!this.config.autopilot) throw new BusError('el autopilot está desactivado en este proyecto («autopilot»: false)');
+    if (by !== HUMAN && !this.config.planners.includes(by)) throw new BusError('solo los planificadores programan tickets');
+  }
+
+  /** The ticket a schedule would open, checked with the same rules as create_ticket. */
+  private scheduleTemplate(input: ScheduleInput, by: string, base?: ScheduleTemplate): ScheduleTemplate {
+    const pick = <T,>(v: T | undefined, b: T) => (v === undefined ? b : v);
+    const t: ScheduleTemplate = {
+      to: String(pick(input.to, base?.to ?? '')).trim(),
+      title: String(pick(input.title, base?.title ?? '')).trim(),
+      why: String(pick(input.why, base?.why ?? '')).trim(),
+      context: String(pick(input.context, base?.context ?? '') ?? '').trim(),
+      doneWhen: (pick(input.done_when, base?.doneWhen ?? []) ?? []).map((c) => String(c).trim()).filter(Boolean),
+      limits: String(pick(input.limits, base?.limits ?? '') ?? '').trim(),
+      notes: String(pick(input.notes, base?.notes ?? '') ?? '').trim(),
+      priority: pick(input.priority, base?.priority ?? 'normal') ?? 'normal',
+      images: base?.images ?? [],
+      preview: String(pick(input.preview, base?.preview ?? '') ?? '').trim(),
+    };
+    if (t.preview.length > MAX_SCHEDULE_PREVIEW)
+      throw new BusError(`«preview» tiene ${t.preview.length} caracteres (máximo ${MAX_SCHEDULE_PREVIEW}): resúmelo`);
+    if (!t.title) throw new BusError('falta «qué»: el título del ticket');
+    if (!t.why) throw new BusError('falta «por qué»: el problema o el objetivo detrás del ticket');
+    if (!PRIORITIES.includes(t.priority)) throw new BusError(`prioridad inválida: ${t.priority} (alta, normal o baja)`);
+    this.assertAgent(t.to);
+    if (!canMessage(this.config, by, t.to)) throw new BusError(`«${by}» no puede abrir tickets a «${t.to}»`);
+    return t;
+  }
+
+  private when(input: ScheduleInput, nowMs: number, base?: When): When {
+    const touched = ['at', 'repeat', 'starts_on', 'ends_on'].some((k) => (input as any)[k] !== undefined);
+    if (!touched && base) return base;
+    const fresh = input.at !== undefined || input.repeat !== undefined;
+    try {
+      return normalizeWhen(
+        {
+          at: fresh ? input.at : base?.at,
+          repeat: fresh ? input.repeat : base?.repeat && { ...base.repeat, month_days: base.repeat.monthDays },
+          starts_on: input.starts_on !== undefined ? input.starts_on : base?.startsOn,
+          ends_on: input.ends_on !== undefined ? input.ends_on : base?.endsOn,
+        },
+        this.config.timezone,
+        nowMs,
+      );
+    } catch (e) {
+      if (e instanceof ScheduleError) throw new BusError(e.message);
+      throw e;
+    }
+  }
+
+  private catchUp(v: unknown, base: CatchUp): CatchUp {
+    if (v === undefined) return base;
+    if (v !== 'once' && v !== 'skip') throw new BusError('catch_up: "once" o "skip"');
+    return v;
+  }
+
+  createSchedule(input: ScheduleInput, by: string, nowMs = Date.now()): Schedule {
+    this.assertScheduler(by);
+    const template = this.scheduleTemplate(input, by);
+    const when = this.when(input, nowMs);
+    const catchUp = this.catchUp(input.catch_up, 'once');
+    // Checked before anything is written: a bad path leaves no schedule behind.
+    const images = input.images === undefined ? [] : this.checkRepoImages(input.images);
+    return this.tx(() => {
+      const count = Number(this.db.prepare("SELECT COUNT(*) AS n FROM schedules WHERE status IN ('active', 'paused')").get()!.n);
+      if (count >= this.config.limits.maxSchedules)
+        throw new BusError(`ya hay ${count} programaciones (máximo ${this.config.limits.maxSchedules}): borra o reutiliza alguna`);
+      const anchor = when.startsOn ?? localDate(nowMs, this.config.timezone);
+      const next = nextOccurrence(when, this.config.timezone, nowMs, anchor);
+      if (next === null) throw new BusError('esa regla no tiene ninguna ocurrencia futura');
+      const at = new Date(nowMs).toISOString();
+      const id = Number(
+        this.db
+          .prepare(
+            `INSERT INTO schedules (template, rule, anchor, skip_if_open, catch_up, status, created_by, next_run_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+          )
+          .run(JSON.stringify(template), JSON.stringify(when), anchor, input.skip_if_open === false ? 0 : 1, catchUp, by, new Date(next).toISOString(), at, at)
+          .lastInsertRowid,
+      );
+      if (images.length) {
+        template.images = this.copyChecked(this.scheduleImagesDir(id), images);
+        this.db.prepare('UPDATE schedules SET template = ? WHERE id = ?').run(JSON.stringify(template), id);
+      }
+      return this.schedule(id);
+    });
+  }
+
+  /** Changes what's given. A new «when» counts from now; tickets already open stay as they are. */
+  updateSchedule(id: number, input: ScheduleInput, by: string, nowMs = Date.now()): Schedule {
+    this.assertScheduler(by);
+    return this.tx(() => {
+      const s = this.schedule(id);
+      if (s.status === 'deleted') throw new BusError(`la programación #${id} está borrada`);
+      if (input.paused === false && s.status === 'paused' && s.pausedBy === HUMAN && by !== HUMAN)
+        throw new BusError(`la programación #${id} la pausó la persona: pídele que la reanude`);
+      const template = this.scheduleTemplate(input, by, s.template);
+      const images = input.images === undefined ? null : this.checkRepoImages(input.images);
+      const catchUp = this.catchUp(input.catch_up, s.catchUp);
+      const when = this.when(input, nowMs, s.when);
+      const whenChanged = JSON.stringify(when) !== JSON.stringify(s.when);
+      const anchor = whenChanged ? (when.startsOn ?? localDate(nowMs, this.config.timezone)) : s.anchor;
+      let next = s.nextRunAt;
+      let status = s.status;
+      if (whenChanged || (s.status === 'paused' && input.paused === false)) {
+        const n = nextOccurrence(when, this.config.timezone, nowMs, anchor);
+        if (n === null && whenChanged) throw new BusError('esa regla no tiene ninguna ocurrencia futura');
+        next = n === null ? null : new Date(n).toISOString();
+        if (status === 'finished') status = 'active';
+      }
+      let pausedBy = s.pausedBy;
+      if (input.paused === true && status !== 'finished') (status = 'paused'), (pausedBy = by);
+      if (input.paused === false && status === 'paused') (status = next ? 'active' : 'finished'), (pausedBy = null);
+      // New images replace the old ones: copied now, so what's seen is what will open.
+      if (images) template.images = this.copyChecked(this.scheduleImagesDir(id), images);
+      this.db
+        .prepare(
+          `UPDATE schedules SET template = ?, rule = ?, anchor = ?, skip_if_open = ?, catch_up = ?, status = ?, paused_by = ?, next_run_at = ?, updated_at = ? WHERE id = ?`,
+        )
+        .run(
+          JSON.stringify(template), JSON.stringify(when), anchor,
+          (input.skip_if_open ?? s.skipIfOpen) ? 1 : 0, catchUp,
+          status, pausedBy, next, new Date(nowMs).toISOString(), id,
+        );
+      if (images) this.removeUnused(this.scheduleImagesDir(id), template.images);
+      return this.schedule(id);
+    });
+  }
+
+  /** Stops it for good. Its history stays, and its tickets keep pointing at it. */
+  deleteSchedule(id: number, by: string, reason: string) {
+    this.assertScheduler(by);
+    const s = this.schedule(id);
+    if (s.status === 'deleted') throw new BusError(`la programación #${id} ya está borrada`);
+    this.db
+      .prepare("UPDATE schedules SET status = 'deleted', next_run_at = NULL, deleted_reason = ?, updated_at = ? WHERE id = ?")
+      .run(`${by === HUMAN ? 'La persona' : `«${by}»`}: ${reason.trim() || 'sin motivo'}`, now(), id);
+  }
+
+  /** The panel's «Lanzar ahora»: its ticket now, whether or not the last one is open. The rule doesn't move. */
+  runScheduleNow(id: number, nowMs = Date.now()): Ticket {
+    this.assertScheduler(HUMAN);
+    return this.tx(() => {
+      const s = this.schedule(id);
+      if (s.status === 'deleted') throw new BusError(`la programación #${id} está borrada`);
+      return this.openScheduled(s, nowMs, 'manual', nowMs);
+    });
+  }
+
+  /**
+   * Opens the tickets that are due. Runs on every dispatcher tick. Nothing while the project is
+   * paused: what falls in a pause is late when it resumes, like with the computer off.
+   * Returns how many schedules it handled.
+   */
+  fireDueSchedules(nowMs = Date.now()): number {
+    if (!this.config.autopilot || this.isPaused()) return 0;
+    const due = this.db
+      .prepare("SELECT * FROM schedules WHERE status = 'active' AND next_run_at IS NOT NULL AND next_run_at <= ? ORDER BY next_run_at")
+      .all(new Date(nowMs).toISOString())
+      .map((r) => toSchedule(r, this.config.timezone));
+    for (const s of due) this.tx(() => this.fire(this.schedule(s.id), nowMs));
+    return due.length;
+  }
+
+  private fire(s: Schedule, nowMs: number) {
+    const record = (dueMs: number, outcome: ScheduleOutcome, ticketId: number | null, note: string | null) =>
+      this.recordScheduleRun(s.id, dueMs, outcome, ticketId, note, nowMs);
+    const tz = this.config.timezone;
+    // Every occurrence up to now: one if it's on time, several after a long gap.
+    const missed: number[] = [];
+    let t: number | null = Date.parse(s.nextRunAt!);
+    while (t !== null && t <= nowMs && missed.length < 1000) {
+      missed.push(t);
+      t = nextOccurrence(s.when, tz, t, s.anchor);
+    }
+    while (t !== null && t <= nowMs) t = nextOccurrence(s.when, tz, t, s.anchor);
+    const latest = missed[missed.length - 1];
+    const tolerance = s.catchUp === 'once' ? this.config.limits.scheduleCatchUpHours * 3_600_000 : SKIP_TOLERANCE_MS;
+    const onTime = nowMs - latest <= tolerance;
+    const skipped = onTime ? missed.slice(0, -1) : missed;
+    if (skipped.length)
+      record(skipped[0], 'skipped_late', null,
+        skipped.length === 1
+          ? 'Foreman no estaba en marcha (o el proyecto estaba en pausa) a esa hora.'
+          : `${skipped.length} ocurrencias, hasta el ${formatLocal(skipped[skipped.length - 1], tz)}, con Foreman parado o en pausa.`);
+    if (onTime) {
+      const last = s.lastTicketId ? this.ticketOrNull(s.lastTicketId) : null;
+      const opened = this.countScheduleRuns('opened', startOfLocalDay(nowMs, tz));
+      if (s.skipIfOpen && last && last.status !== 'done') {
+        record(latest, 'skipped_open', last.id, `#${last.id} sigue abierto.`);
+        this.addMessage(last.id, 'system', 'system', `El autopilot se ha saltado la ocurrencia del ${formatLocal(latest, tz)} de la programación #${s.id}: este ticket sigue abierto.`);
+      } else if (opened >= this.config.limits.maxScheduledPerDay) {
+        record(latest, 'skipped_limit', null, `Ya se han abierto ${opened} tickets programados hoy (limits.maxScheduledPerDay).`);
+      } else {
+        try {
+          this.openScheduled(s, latest, 'opened', nowMs);
+        } catch (e) {
+          if (!(e instanceof BusError)) throw e;
+          record(latest, 'failed', null, e.message);
+        }
+      }
+    }
+    this.db
+      .prepare('UPDATE schedules SET next_run_at = ?, status = ?, updated_at = ? WHERE id = ?')
+      .run(t === null ? null : new Date(t).toISOString(), t === null ? 'finished' : 'active', new Date(nowMs).toISOString(), s.id);
+  }
+
+  private openScheduled(s: Schedule, dueMs: number, outcome: 'opened' | 'manual', nowMs: number): Ticket {
+    const tz = this.config.timezone;
+    const tpl = s.template;
+    const t = this.createTicket({
+      from: s.createdBy,
+      to: tpl.to,
+      title: `${tpl.title} · ${shortLocalDate(dueMs, tz)}`,
+      why: tpl.why,
+      context: tpl.context,
+      doneWhen: tpl.doneWhen,
+      limits: tpl.limits,
+      notes: tpl.notes,
+      priority: tpl.priority,
+    });
+    const schedule: TicketSchedule = { id: s.id, due: new Date(dueMs).toISOString(), rule: s.rule, ...(tpl.preview ? { preview: tpl.preview } : {}) };
+    this.db.prepare('UPDATE tickets SET schedule = ? WHERE id = ?').run(JSON.stringify(schedule), t.id);
+    if (tpl.images.length) this.update(t.id, { attachments: JSON.stringify(this.copyScheduleImages(t.id, tpl.images)) });
+    this.addMessage(t.id, 'system', 'system',
+      outcome === 'manual' ? `Abierto a mano desde la programación #${s.id} (${s.rule}).` : `Abierto por el autopilot: programación #${s.id} (${s.rule}).`);
+    this.db.prepare('UPDATE schedules SET last_ticket_id = ?, updated_at = ? WHERE id = ?').run(t.id, now(), s.id);
+    this.recordScheduleRun(s.id, dueMs, outcome, t.id, null, nowMs);
+    return this.ticket(t.id);
+  }
+
+  private recordScheduleRun(scheduleId: number, dueMs: number, outcome: ScheduleOutcome, ticketId: number | null, note: string | null, nowMs: number) {
+    this.db
+      .prepare('INSERT INTO schedule_runs (schedule_id, due_at, at, outcome, ticket_id, note) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(scheduleId, new Date(dueMs).toISOString(), new Date(nowMs).toISOString(), outcome, ticketId, note);
+  }
+
+  private countScheduleRuns(outcome: ScheduleOutcome, sinceMs: number): number {
+    return Number(this.db.prepare('SELECT COUNT(*) AS n FROM schedule_runs WHERE outcome = ? AND at >= ?').get(outcome, new Date(sinceMs).toISOString())!.n);
+  }
+
+  /**
+   * The occurrences of every schedule from one local day to another, both included, in order.
+   * What already happened comes from the history; what's to come, from each rule (from its next
+   * occurrence if it's active, from now if it's paused). Deleted schedules don't show.
+   */
+  calendar(from: string, to: string, nowMs = Date.now()): CalendarOccurrence[] {
+    if (!isDate(from) || !isDate(to)) throw new BusError('from y to: fechas "YYYY-MM-DD"');
+    if (to < from) throw new BusError('to es anterior a from');
+    if (to > addDays(from, MAX_CALENDAR_DAYS - 1)) throw new BusError(`como mucho ${MAX_CALENDAR_DAYS} días de una vez`);
+    const tz = this.config.timezone;
+    const startMs = zonedToUtc(from, '00:00', tz);
+    const endMs = zonedToUtc(addDays(to, 1), '00:00', tz);
+    const item = (scheduleId: number, ms: number, state: CalendarOccurrence['state'], ticketId: number | null, note: string | null): CalendarOccurrence => {
+      const d = new Date(ms);
+      return {
+        scheduleId, at: d.toISOString(), date: localDate(ms, tz),
+        time: d.toLocaleTimeString('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }),
+        state, ticketId, note,
+      };
+    };
+    const out = this.db
+      .prepare(
+        `SELECT r.* FROM schedule_runs r JOIN schedules s ON s.id = r.schedule_id
+         WHERE s.status != 'deleted' AND r.due_at >= ? AND r.due_at < ? ORDER BY r.due_at, r.id`,
+      )
+      .all(new Date(startMs).toISOString(), new Date(endMs).toISOString())
+      .map(toScheduleRun)
+      .map((r) => item(r.scheduleId, Date.parse(r.dueAt), r.outcome, r.ticketId, r.note));
+    for (const s of this.schedules()) {
+      const after = s.status === 'paused' ? nowMs : s.nextRunAt ? Date.parse(s.nextRunAt) - 1 : null;
+      if (after === null) continue;
+      for (const ms of occurrencesBetween(s.when, tz, Math.max(after, startMs - 1), endMs, s.anchor))
+        out.push(item(s.id, ms, s.status === 'paused' ? 'paused' : 'upcoming', null, null));
+    }
+    return out.sort((a, b) => a.at.localeCompare(b.at) || a.scheduleId - b.scheduleId);
+  }
+
+  // ── Loop ─────────────────────────────────────────────────────────────
+
+  /** The person's standing order for this project, or null if there is none. */
+  loop(): Loop | null {
+    const v = this.setting('loop');
+    return v ? JSON.parse(v) : null;
+  }
+
+  private setLoop(loop: Loop) {
+    this.setSetting('loop', JSON.stringify({ ...loop, updatedAt: now() }));
+  }
+
+  /** Writes the standing order and switches it on. Editing it keeps the diary. */
+  saveLoop(input: LoopInput): Loop {
+    if (!this.config.loopAgent) throw new BusError('este proyecto no tiene agente de loop (loopAgent)');
+    const old = this.loop();
+    const goal = (input.goal ?? old?.goal ?? '').trim();
+    if (!goal) throw new BusError('falta el objetivo del encargo');
+    const endsOn = input.endsOn === undefined ? (old?.endsOn ?? null) : input.endsOn || null;
+    if (endsOn && !isDate(endsOn)) throw new BusError('la fecha de fin va como YYYY-MM-DD');
+    const pct = Number(input.fiveHourPercent ?? old?.fiveHourPercent ?? LOOP_DEFAULTS.fiveHourPercent);
+    if (!Number.isInteger(pct) || pct < 10 || pct > 90) throw new BusError('el tope de la ventana de 5 h va del 10 al 90 %');
+    const perTurn = Number(input.ticketsPerTurn ?? old?.ticketsPerTurn ?? LOOP_DEFAULTS.ticketsPerTurn);
+    if (!Number.isInteger(perTurn) || perTurn < 1 || perTurn > 10) throw new BusError('los tickets por turno van de 1 a 10');
+    const at = now();
+    const loop: Loop = {
+      goal,
+      doneWhen: (input.doneWhen ?? old?.doneWhen ?? '').trim(),
+      limits: (input.limits ?? old?.limits ?? '').trim(),
+      endsOn,
+      fiveHourPercent: pct,
+      ticketsPerTurn: perTurn,
+      status: 'active',
+      reason: null,
+      pausedBy: null,
+      wakeAt: old?.status === 'active' ? old.wakeAt : null,
+      skipWait: false,
+      since: old?.status === 'active' ? old.since : at,
+      createdAt: old?.createdAt ?? at,
+      updatedAt: at,
+    };
+    this.setLoop(loop);
+    return loop;
+  }
+
+  /** The panel's buttons. «now» skips the waits on the next check, never the budget. */
+  loopAction(action: 'pause' | 'resume' | 'stop' | 'now'): Loop {
+    const loop = this.loop();
+    if (!loop) throw new BusError('no hay encargo');
+    const next: Loop =
+      action === 'pause'
+        ? { ...loop, status: 'paused', pausedBy: 'human', reason: 'Lo has pausado tú.' }
+        : action === 'resume'
+          ? { ...loop, status: 'active', pausedBy: null, reason: null, since: now() }
+          : action === 'stop'
+            ? { ...loop, status: 'stopped', pausedBy: null, reason: 'Lo has parado tú.', wakeAt: null }
+            : { ...loop, wakeAt: null, skipWait: true };
+    if (action === 'now' && loop.status !== 'active') throw new BusError('el loop no está activo');
+    this.tx(() => {
+      this.setLoop(next);
+      const turn = this.openLoopTurn();
+      if (action === 'stop' && turn) this.closeTicket({ ticketId: turn.id, body: 'Loop parado desde el panel.' });
+    });
+    return this.loop()!;
+  }
+
+  loopTurns(limit = 30): LoopTurn[] {
+    return this.db
+      .prepare('SELECT * FROM loop_turns ORDER BY id DESC LIMIT ?')
+      .all(limit)
+      .map((r: Record<string, any>) => ({
+        id: r.id,
+        ticketId: r.ticket_id,
+        openedAt: r.opened_at,
+        decidedAt: r.decided_at,
+        decision: r.decision,
+        reason: r.reason,
+        wakeAt: r.wake_at,
+        tickets: JSON.parse(r.tickets),
+        fiveHour: r.five_hour,
+        sevenDay: r.seven_day,
+      }));
+  }
+
+  private openLoopTurn(): Ticket | null {
+    const r = this.db.prepare("SELECT * FROM tickets WHERE loop_turn IS NOT NULL AND status != 'done' ORDER BY id DESC LIMIT 1").get();
+    return r ? toTicket(r) : null;
+  }
+
+  private openLoopWork(): Ticket[] {
+    return this.db.prepare("SELECT * FROM tickets WHERE from_loop IS NOT NULL AND status != 'done' ORDER BY id").all().map(toTicket);
+  }
+
+  /** Whether a turn can open now, and if not, the first thing in the way. Cheap: no agent runs. */
+  loopGate(nowMs = Date.now()): LoopGate {
+    const at = (ms: number) => formatLocal(ms, this.config.timezone);
+    const loop = this.loop();
+    if (!this.config.loopAgent) return { open: false, why: 'Este proyecto no tiene agente de loop.' };
+    if (!loop) return { open: false, why: 'Todavía no hay encargo.' };
+    if (loop.status !== 'active') return { open: false, why: loop.reason ?? 'El loop no está activo.' };
+    if (this.isPaused()) return { open: false, why: 'El proyecto está en pausa.' };
+    const turn = this.openLoopTurn();
+    if (turn)
+      return { open: false, why: turn.status === 'waiting' ? `Esperando tu respuesta en el turno #${turn.id}.` : `Turno en curso: #${turn.id}.` };
+    const work = this.openLoopWork();
+    if (work.length) return { open: false, why: `Esperando a que terminen ${work.map((t) => `#${t.id}`).join(', ')}.` };
+    if (!loop.skipWait) {
+      if (loop.wakeAt && Date.parse(loop.wakeAt) > nowMs) return { open: false, why: `El último turno pidió esperar: vuelve a mirar ${at(Date.parse(loop.wakeAt))}.` };
+      const last = this.db.prepare('SELECT COALESCE(decided_at, opened_at) AS at FROM loop_turns ORDER BY id DESC LIMIT 1').get()?.at;
+      if (last && nowMs - Date.parse(String(last)) < LOOP_MIN_GAP_MS)
+        return { open: false, why: `Entre turnos pasan al menos 15 minutos: vuelve a mirar ${at(Date.parse(String(last)) + LOOP_MIN_GAP_MS)}.` };
+    }
+    const quota = this.quota();
+    if (!quota || nowMs - Date.parse(quota.at) > LOOP_QUOTA_FRESH_MS) return { open: false, why: 'Comprobando la cuota del plan.', quotaStale: true };
+    const budget = budgetBlock(quota, loop.fiveHourPercent, nowMs, at);
+    if (budget) return { open: false, why: budget };
+    return { open: true, why: 'Listo para un turno.' };
+  }
+
+  /**
+   * The dispatcher's heartbeat for the loop: applies the end date and the brakes, and opens a
+   * turn when the gate lets it. True when something changed.
+   */
+  loopTick(nowMs = Date.now()): boolean {
+    const loop = this.loop();
+    if (!loop || loop.status !== 'active' || !this.config.loopAgent) return false;
+    if (loop.endsOn && localDate(nowMs, this.config.timezone) > loop.endsOn) {
+      this.setLoop({ ...loop, status: 'done', reason: `Ha llegado la fecha de fin (${loop.endsOn}).`, wakeAt: null });
+      return true;
+    }
+    const brake = this.loopBrake(loop);
+    if (brake) {
+      this.pauseLoop(brake);
+      return true;
+    }
+    if (!this.loopGate(nowMs).open) return false;
+    this.openTurn(loop, nowMs);
+    return true;
+  }
+
+  private pauseLoop(reason: string) {
+    const loop = this.loop();
+    if (loop?.status === 'active') this.setLoop({ ...loop, status: 'paused', pausedBy: 'bus', reason });
+  }
+
+  /** Too many failures, or work turns that closed nothing well: stop and let the person look. */
+  private loopBrake(loop: Loop): string | null {
+    const closed = this.db
+      .prepare("SELECT id, outcome FROM tickets WHERE from_loop IS NOT NULL AND status = 'done' AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?")
+      .all(loop.since, LOOP_FAILURES_IN_A_ROW);
+    if (closed.length === LOOP_FAILURES_IN_A_ROW && closed.every((r) => r.outcome === 'failed'))
+      return `Los últimos ${LOOP_FAILURES_IN_A_ROW} tickets del loop han fallado (${closed.map((r) => `#${r.id}`).join(', ')}). Míralos antes de reanudar.`;
+    const turns = this.loopTurns(LOOP_STALLED_TURNS).filter((t) => t.decidedAt && t.decidedAt >= loop.since);
+    if (turns.length < LOOP_STALLED_TURNS || turns.some((t) => t.decision !== 'work')) return null;
+    const tickets = turns.flatMap((t) => t.tickets).map((id) => this.ticketOrNull(id));
+    if (tickets.some((t) => !t || t.status !== 'done' || t.outcome === 'done')) return null;
+    return `${LOOP_STALLED_TURNS} turnos de trabajo seguidos sin cerrar bien ninguno de sus tickets. Mira qué pasa antes de reanudar.`;
+  }
+
+  private openTurn(loop: Loop, nowMs: number): Ticket {
+    const agent = this.config.loopAgent!;
+    const tz = this.config.timezone;
+    const at = (ms: number) => formatLocal(ms, tz);
+    const quota = this.quota();
+    const pct = (w: Quota['fiveHour']) => (w ? Math.round(w.utilization * 100) : null);
+    const window = (w: Quota['fiveHour']) => (w ? `al ${pct(w)} %${w.resetsAt ? ` (se reinicia ${at(Date.parse(w.resetsAt))})` : ''}` : 'sin datos');
+    const pace = quota?.sevenDay?.resetsAt ? weeklyPace(quota.sevenDay.resetsAt, nowMs).allowed : null;
+    const line = (t: Ticket) => `- #${t.id} [${t.status}${t.outcome ? ` · ${t.outcome}` : ''}] → ${t.owner}: ${t.title}`;
+    const turns = this.loopTurns(5).reverse();
+    const ours = this.db.prepare('SELECT * FROM tickets WHERE from_loop IS NOT NULL ORDER BY id DESC LIMIT 15').all().map(toTicket).reverse();
+    const board = this.db
+      .prepare("SELECT * FROM tickets WHERE status != 'done' AND from_loop IS NULL AND loop_turn IS NULL ORDER BY id DESC LIMIT 20")
+      .all()
+      .map(toTicket);
+    const sources = [
+      `TODO: ${this.config.todoFile}`,
+      ...(this.config.specs.length ? [`especificaciones: ${this.config.specs.join(', ')}`] : []),
+      ...(this.config.guide ? [`guía del proyecto: ${this.config.guide}`] : []),
+    ];
+    const spec: TicketSpec = {
+      why: `Eres el loop de este proyecto: decide qué conviene hacer ahora para avanzar en el encargo de la persona, y cómo.\n\n**Encargo:** ${loop.goal}`,
+      context: [
+        `- **Cumplido cuando:** ${loop.doneWhen || 'no lo ha dicho; juzga tú cuándo está cumplido el objetivo.'}`,
+        `- **Límites del encargo:** ${loop.limits || 'ninguno aparte de los de este ticket.'}`,
+        `- **Cuota del plan:** ventana de 5 h ${window(quota?.fiveHour ?? null)}; el loop para al ${loop.fiveHourPercent} %. ` +
+          `Semana ${window(quota?.sevenDay ?? null)}${pace !== null ? `; el ritmo permite ${pace} % hasta hoy` : ''}. Cada ticket gasta cuota: que cada uno valga la pena.`,
+        `- **Turnos anteriores:**${turns.length ? '\n' + turns.map((t) => `  - ${at(Date.parse(t.openedAt))} · ${t.decision ?? 'sin decidir'}${t.reason ? `: ${t.reason}` : ''}${t.tickets.length ? ` (abrió ${t.tickets.map((id) => `#${id}`).join(', ')})` : ''}`).join('\n') : ' este es el primero.'}`,
+        `- **Tickets que ha abierto el loop:**${ours.length ? '\n' + ours.map((t) => `  ${line(t)}`).join('\n') : ' ninguno todavía.'}`,
+        `- **Abierto ahora en el tablero** (no lo dupliques):${board.length ? '\n' + board.map((t) => `  ${line(t)}`).join('\n') : ' nada.'}`,
+        `- **Dónde mirar:** ${sources.join('; ')}.`,
+      ].join('\n'),
+      doneWhen: ['Has cerrado este turno con loop_decide, o has preguntado a la persona con ask_human porque necesitas una decisión suya.'],
+      limits:
+        `No despliegues ni pidas deploys. Como mucho ${loop.ticketsPerTurn} tickets en este turno. ` +
+        'No hagas aquí el trabajo: investiga lo que necesites para decidir, y el trabajo va en los tickets.',
+      notes: [
+        'Cierra con loop_decide:',
+        `- **work:** abre de 1 a ${loop.ticketsPerTurn} tickets que hagan avanzar el encargo ahora, con el estándar de ticket y a quien le toca (who_owns). Mejor tickets que se cierren en una ejecución. El siguiente turno llega cuando se cierren todos.`,
+        '- **wait:** si ahora no toca nada (falta algo de fuera, conviene esperar a otro trabajo, no compensa gastar cuota), con wait_minutes.',
+        '- **done:** si el encargo está cumplido. reason es el resumen para la persona.',
+      ].join('\n'),
+    };
+    return this.tx(() => {
+      const createdAt = now();
+      const turnId = Number(
+        this.db
+          .prepare('INSERT INTO loop_turns (opened_at, five_hour, seven_day) VALUES (?, ?, ?)')
+          .run(createdAt, pct(quota?.fiveHour ?? null), pct(quota?.sevenDay ?? null)).lastInsertRowid,
+      );
+      const id = Number(
+        this.db
+          .prepare(
+            `INSERT INTO tickets (title, body, spec, priority, from_agent, owner, status, depth, loop_turn, created_at, updated_at)
+             VALUES (?, '', ?, 'alta', ?, ?, 'backlog', 0, ?, ?, ?)`,
+          )
+          .run(`Turno del loop · ${at(nowMs)}`, JSON.stringify(spec), agent, agent, turnId, createdAt, createdAt).lastInsertRowid,
+      );
+      this.db.prepare('UPDATE loop_turns SET ticket_id = ? WHERE id = ?').run(id, turnId);
+      this.addMessage(id, 'system', 'system', 'Abierto por el loop: hay presupuesto y nada del loop en marcha.');
+      this.setLoop({ ...loop, wakeAt: null, skipWait: false });
+      return this.ticket(id);
+    });
+  }
+
+  /** How a turn closes: the planner's decision, applied by the bus. Returns what it did, in words. */
+  loopDecide(
+    input: { agent: string; ticketId: number; decision: string; reason: string; tickets?: Omit<NewTicket, 'from'>[]; waitMinutes?: number },
+    nowMs = Date.now(),
+  ): string {
+    return this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      if (!t.loopTurn) throw new BusError('loop_decide solo vale en un turno del loop');
+      this.assertOwner(t, input.agent);
+      if (t.status === 'done') throw new BusError(`el turno #${t.id} ya está cerrado`);
+      const reason = input.reason?.trim();
+      if (!reason) throw new BusError('falta «reason»: por qué decides esto, en una o dos frases');
+      const loop = this.loop();
+      if (!loop) throw new BusError('ya no hay encargo: cierra el turno con complete');
+      let summary: string;
+      let opened: number[] = [];
+      let wakeAt: string | null = null;
+      if (input.decision === 'work') {
+        if (loop.status !== 'active') throw new BusError(`el loop ya no está activo (${loop.reason ?? loop.status}): cierra con decision «wait»`);
+        const list = input.tickets ?? [];
+        if (!list.length) throw new BusError(`falta «tickets»: con work, de 1 a ${loop.ticketsPerTurn}`);
+        if (list.length > loop.ticketsPerTurn) throw new BusError(`como mucho ${loop.ticketsPerTurn} tickets por turno`);
+        for (const x of list) {
+          if (x.to === this.config.deployAgent) throw new BusError('el loop no despliega: el deploy lo lanza la persona desde el panel');
+          const created = this.createTicket({ ...x, doneWhen: x.doneWhen ?? [], from: input.agent, parentId: null });
+          this.update(created.id, { from_loop: t.loopTurn });
+          this.addMessage(created.id, 'system', 'system', `Abierto por el loop en el turno #${t.id}.`);
+          opened.push(created.id);
+        }
+        summary = `Abre ${opened.map((id) => `#${id}`).join(', ')}. ${reason}`;
+      } else if (input.decision === 'wait') {
+        const [min, max] = LOOP_WAIT_RANGE_MIN;
+        const minutes = Math.min(max, Math.max(min, Math.round(Number(input.waitMinutes ?? LOOP_WAIT_DEFAULT_MIN)) || LOOP_WAIT_DEFAULT_MIN));
+        wakeAt = new Date(nowMs + minutes * 60_000).toISOString();
+        this.setLoop({ ...loop, wakeAt });
+        summary = `Espera ${minutes} min, hasta ${formatLocal(Date.parse(wakeAt), this.config.timezone)}. ${reason}`;
+      } else if (input.decision === 'done') {
+        this.setLoop({ ...loop, status: 'done', reason, pausedBy: null, wakeAt: null });
+        summary = `Encargo cumplido. ${reason}`;
+      } else throw new BusError('decision: work, wait o done');
+      this.addMessage(t.id, input.agent, 'result', summary);
+      this.update(t.id, { status: 'done', outcome: 'done', awaiting: null, wake: 0 });
+      this.db
+        .prepare('UPDATE loop_turns SET decided_at = ?, decision = ?, reason = ?, wake_at = ?, tickets = ? WHERE id = ?')
+        .run(now(), input.decision, reason, wakeAt, JSON.stringify(opened), t.loopTurn);
+      return summary;
+    });
+  }
+
+  ticketOrNull(id: number): Ticket | null {
+    const r = this.db.prepare('SELECT * FROM tickets WHERE id = ?').get(id);
+    return r ? toTicket(r) : null;
+  }
+
+  /** The latest plan usage seen, or null if no run has reported it yet. */
+  quota(): Quota | null {
+    const v = this.db.prepare("SELECT value FROM settings WHERE key = 'quota'").get()?.value;
+    return v ? JSON.parse(String(v)) : null;
+  }
+
+  /**
+   * The plan window at or over `percent`, if any, so the dispatcher waits for it to reset.
+   * A window whose reset time has passed no longer counts: its figure is from before the reset.
+   */
+  quotaBlock(percent: number | null): { window: 'fiveHour' | 'sevenDay'; pct: number; resetsAt: string | null } | null {
+    const quota = this.quota();
+    if (!quota || percent === null) return null;
+    for (const window of ['sevenDay', 'fiveHour'] as const) {
+      const w = quota[window];
+      if (!w || (w.resetsAt && Date.parse(w.resetsAt) <= Date.now())) continue;
+      const pct = Math.round(w.utilization * 100);
+      if (pct >= percent || w.status === 'rejected') return { window, pct, resetsAt: w.resetsAt };
+    }
+    return null;
+  }
+
+  /** Stores the usage from a `rate_limit_event` of `claude -p --output-format stream-json`. */
+  setQuota(info: any) {
+    const windows = info?.unifiedWindows ?? {};
+    const win = (w: any): QuotaWindow | null =>
+      w && typeof w.utilization === 'number'
+        ? { utilization: w.utilization, resetsAt: w.resetsAt ? new Date(w.resetsAt * 1000).toISOString() : null, status: String(w.status ?? '') }
+        : null;
+    const quota: Quota = { fiveHour: win(windows.five_hour), sevenDay: win(windows.seven_day), at: now() };
+    if (!quota.fiveHour && !quota.sevenDay) return;
+    this.db
+      .prepare("INSERT INTO settings (key, value) VALUES ('quota', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(JSON.stringify(quota));
+  }
+
+  // ── Writes shared by agents and the human ────────────────────────────
+
+  private addMessage(ticketId: number, author: string, kind: MessageKind, body: string, options?: string[], meta?: unknown, images?: Attachment[]) {
+    const at = now();
+    this.db
+      .prepare('INSERT INTO messages (ticket_id, author, kind, body, options, meta, attachments, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(ticketId, author, kind, body, options?.length ? JSON.stringify(options) : null, meta ? JSON.stringify(meta) : null, images?.length ? JSON.stringify(images) : null, at);
+    this.db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ?').run(at, ticketId);
+  }
+
+  message(id: number): Message {
+    const r = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+    if (!r) throw new BusError(`no existe el mensaje ${id}`);
+    return toMessage(r);
+  }
+
+  private update(id: number, fields: Record<string, string | number | null>) {
+    const keys = Object.keys(fields);
+    this.db
+      .prepare(`UPDATE tickets SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
+      .run(...keys.map((k) => fields[k]), now(), id);
+  }
+
+  /** Something new reached a ticket an agent is working on: run it again. */
+  private wake(t: Ticket) {
+    if (t.status === 'doing') this.update(t.id, { wake: 1, awaiting: null });
+  }
+
+  private openChildren(ticketId: number): number {
+    return Number(
+      this.db.prepare("SELECT COUNT(*) AS n FROM tickets WHERE parent_id = ? AND status != 'done'").get(ticketId)!.n,
+    );
+  }
+
+  private assertAgent(id: string) {
+    if (!this.config.agents.some((a) => a.id === id)) throw new BusError(`no existe el agente «${id}»`);
+  }
+
+  private assertOwner(t: Ticket, agent: string) {
+    if (t.owner !== agent) throw new BusError(`el ticket #${t.id} es de «${t.owner}», no tuyo`);
+  }
+
+  createTicket(input: NewTicket): Ticket {
+    const { from, to } = input;
+    const title = (input.title ?? '').trim();
+    if (!title) throw new BusError('falta «qué»: el título del ticket');
+    const spec = normalizeSpec(input);
+    const priority = input.priority ?? 'normal';
+    if (!PRIORITIES.includes(priority)) throw new BusError(`prioridad inválida: ${priority} (alta, normal o baja)`);
+    this.assertAgent(to);
+    // A planner can queue work for itself (dev plans with the person, its dispatcher instance does it).
+    if (from === to && (input.parentId || !this.config.planners.includes(from)))
+      throw new BusError('no puedes abrirte un ticket a ti mismo');
+    if (!canMessage(this.config, from, to)) throw new BusError(`«${from}» no puede abrir tickets a «${to}»`);
+    return this.tx(() => {
+      let depth = 0;
+      const parentId = input.parentId ?? null;
+      if (input.todo) {
+        const found = findTodo(readTodo(this.config.todoFile), input.todo.key);
+        if (!found) throw new BusError('esa tarea ya no está en TODO.md: recarga el panel');
+        if (found.item.done) throw new BusError('esa tarea ya está hecha en TODO.md');
+        const open = this.ticketForTodo(input.todo.key);
+        if (open && open.status !== 'done') throw new BusError(`esa tarea ya está pedida en el ticket #${open.id}`);
+      }
+      const planner = from === HUMAN || this.config.planners.includes(from);
+      if (!parentId && !planner)
+        throw new BusError(
+          `solo la persona y ${this.config.planners.map((p) => `«${p}»`).join(', ') || 'nadie más'} abren tickets nuevos. ` +
+            'Tú solo puedes abrir subtickets: dependencias de un ticket tuyo que estés haciendo (parent_id).',
+        );
+      if (parentId) {
+        const parent = this.ticket(parentId);
+        this.assertOwner(parent, from);
+        if (parent.status === 'done') throw new BusError(`el ticket #${parent.id} ya está cerrado`);
+        if (!planner && parent.status !== 'doing')
+          throw new BusError(`solo puedes abrir dependencias de un ticket que estés haciendo, y el #${parent.id} está en ${parent.status}`);
+        depth = parent.depth + 1;
+        const { maxDepth, maxOpenChildren } = this.config.limits;
+        if (depth > maxDepth)
+          throw new BusError(`cadena demasiado larga (máximo ${maxDepth} niveles). Pregunta al humano con ask_human.`);
+        if (this.openChildren(parent.id) >= maxOpenChildren)
+          throw new BusError(`el ticket #${parent.id} ya tiene ${maxOpenChildren} subtickets abiertos`);
+      }
+      const at = now();
+      const id = Number(
+        this.db
+          .prepare(
+            `INSERT INTO tickets (title, body, spec, priority, todo, from_agent, owner, status, parent_id, depth, created_at, updated_at)
+             VALUES (?, '', ?, ?, ?, ?, ?, 'backlog', ?, ?, ?, ?)`,
+          )
+          .run(title, JSON.stringify(spec), priority, input.todo ? JSON.stringify(input.todo) : null, from, to, parentId, depth, at, at)
+          .lastInsertRowid,
+      );
+      if (input.images?.length) this.update(id, { attachments: JSON.stringify(this.saveImages(id, input.images)) });
+      if (input.repoImages?.length) this.update(id, { attachments: JSON.stringify(this.copyRepoImages(id, input.repoImages)) });
+      if (parentId) {
+        this.addMessage(parentId, 'system', 'system', `Abierto el subticket #${id} para «${to}»: ${title}`);
+        this.update(parentId, { awaiting: 'children' });
+      }
+      return this.ticket(id);
+    });
+  }
+
+  /** A note on a ticket. If someone other than its owner writes, the owner wakes up to read it. */
+  comment(input: { author: string; ticketId: number; body: string; images?: string[] }): Message[] {
+    return this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      if (input.author !== HUMAN && input.author !== t.owner && input.author !== t.from)
+        throw new BusError(`solo «${t.owner}» y «${t.from}» pueden escribir en el ticket #${t.id}`);
+      const answering = t.awaiting === 'requester' && input.author === t.from;
+      const images = input.images?.length ? this.copyRepoImages(t.id, input.images) : undefined;
+      this.addMessage(t.id, input.author, answering ? 'answer' : 'note', input.body, undefined, undefined, images);
+      if (input.author !== t.owner) this.wake(t);
+      return this.messages(t.id);
+    });
+  }
+
+  // ── Agent-only writes ────────────────────────────────────────────────
+
+  askHuman(input: { agent: string; ticketId: number; question: string; options?: string[]; images?: string[] }) {
+    this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      this.assertOwner(t, input.agent);
+      const images = input.images?.length ? this.copyRepoImages(t.id, input.images) : undefined;
+      this.addMessage(t.id, input.agent, 'question', input.question, input.options, undefined, images);
+      this.update(t.id, { status: 'waiting', awaiting: 'human', wake: 0 });
+    });
+  }
+
+  /** Ask whoever opened the ticket. Without an agent to wake (opened by a person), it's the human. */
+  askRequester(input: { agent: string; ticketId: number; question: string; images?: string[] }) {
+    const t = this.ticket(input.ticketId);
+    if (t.from === HUMAN || !t.parentId) return this.askHuman(input);
+    this.tx(() => {
+      this.assertOwner(t, input.agent);
+      const images = input.images?.length ? this.copyRepoImages(t.id, input.images) : undefined;
+      this.addMessage(t.id, input.agent, 'question', input.question, undefined, undefined, images);
+      this.update(t.id, { awaiting: 'requester', wake: 0 });
+      const parent = this.ticket(t.parentId!);
+      this.addMessage(
+        parent.id,
+        input.agent,
+        'question',
+        `Pregunta desde el subticket #${t.id}: ${input.question}\n\nResponde con reply (ticket_id: ${t.id}).`,
+        undefined,
+        undefined,
+        images,
+      );
+      this.wake(parent);
+    });
+  }
+
+  /**
+   * Pass a ticket that isn't yours to the agent it belongs to. It starts from scratch with
+   * the new owner; after `maxReassigns` passes it goes to the human instead.
+   */
+  reassign(input: { agent: string; ticketId: number; to: string; reason: string }): Ticket {
+    this.assertAgent(input.to);
+    return this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      this.assertOwner(t, input.agent);
+      if (t.status === 'done') throw new BusError(`el ticket #${t.id} ya está cerrado`);
+      if (input.to === t.owner) throw new BusError(`el ticket #${t.id} ya es de «${t.owner}»`);
+      if (t.reassigns >= this.config.limits.maxReassigns) {
+        this.addMessage(t.id, input.agent, 'question',
+          `Nadie lo reconoce como suyo: se ha reasignado ${t.reassigns} veces. «${input.agent}» propone «${input.to}»: ${input.reason}\n\n¿De quién es?`);
+        this.update(t.id, { status: 'waiting', awaiting: 'human', wake: 0 });
+        return this.ticket(t.id);
+      }
+      this.addMessage(t.id, 'system', 'system', `Reasignado de «${t.owner}» a «${input.to}»: ${input.reason}`);
+      this.update(t.id, {
+        owner: input.to,
+        status: 'backlog',
+        awaiting: null,
+        wake: 0,
+        session_id: null,
+        last_seen_message_id: 0,
+        reassigns: t.reassigns + 1,
+      });
+      return this.ticket(t.id);
+    });
+  }
+
+  complete(input: Completion & { agent: string; ticketId: number; outcome?: 'done' | 'failed'; images?: string[] }) {
+    this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      this.assertOwner(t, input.agent);
+      if (t.status === 'done') throw new BusError(`el ticket #${t.id} ya está cerrado`);
+      if (t.loopTurn) throw new BusError('este es un turno del loop: ciérralo con loop_decide (work, wait o done)');
+      const outcome = input.outcome ?? 'done';
+      if (!input.summary?.trim()) throw new BusError('falta el resumen de lo hecho');
+      // A deploy publishes what other tickets already documented; it says what's new instead.
+      const changes = (input.changes ?? []).map((c) => String(c).trim()).filter(Boolean);
+      if (t.deploy && outcome === 'done' && !changes.length)
+        throw new BusError(
+          'falta «changes»: la lista breve de novedades que llegan a producción con este deploy, una por elemento, ' +
+            'en palabras de la persona y sacadas de los tickets del contexto. Si no hay ninguna, pon un elemento que lo diga.',
+        );
+      const docsAgent = this.config.docsAgent;
+      const needsDocs = outcome === 'done' && !t.parentId && !t.deploy && !!docsAgent && t.owner !== docsAgent;
+      const docs = input.docs?.trim() ?? '';
+      if (needsDocs && !docs)
+        throw new BusError(
+          `falta «docs»: qué cambia para ${this.config.docsAudience} (lo que ven, instalan o configuran), en una o dos frases. ` +
+            `Si no cambia nada que vean, pon «ninguno». Con un texto, Foreman abre solo un ticket de prioridad baja a «${docsAgent}»; tu cierre no espera.`,
+        );
+      const result = completionText({ ...input, changes });
+      const images = input.images?.length ? this.copyRepoImages(t.id, input.images) : undefined;
+      this.addMessage(t.id, input.agent, 'result', result, undefined, undefined, images);
+      this.update(t.id, { status: 'done', outcome, awaiting: null, wake: 0 });
+      if (t.deploy)
+        this.update(t.id, { deploy: JSON.stringify({ ...t.deploy, changes: changes.length ? changes : null, finishedAt: outcome === 'done' ? now() : undefined }) });
+      if (t.parentId) this.reportToParent(t, input.agent, outcome, result, images);
+      if (t.todo && outcome === 'done') this.tickTodo(t);
+      if (needsDocs && !isNoDocs(docs)) this.openDocsTicket(t, input.agent, input, docs);
+      if (t.deploy && outcome === 'failed') this.openDeployFix(t, input.agent, input.summary.trim());
+    });
+  }
+
+  /**
+   * A deploy that failed on its checks or build failed because of the code: the bus opens a ticket
+   * to `deployFixAgent` with what failed, so it gets fixed without the person passing it on. Like the
+   * docs ticket, it isn't a subticket (the deploy is closed and nobody waits). One at a time: while
+   * one is open, a new failure is noted in it.
+   */
+  private openDeployFix(deploy: Ticket, from: string, summary: string) {
+    const agent = this.config.deployFixAgent;
+    if (!agent) return;
+    const failed = this.messages(deploy.id).filter((m) => m.step?.status === 'failed').at(-1)?.step;
+    if (!failed || !DEPLOY_FIX_STEPS.includes(failed.title)) return;
+    const detail = failed.detail ? `\n\n${failed.detail}` : '';
+    const open = this.db.prepare("SELECT * FROM tickets WHERE fixes_deploy IS NOT NULL AND status != 'done' ORDER BY id DESC LIMIT 1").get();
+    if (open) {
+      const fix = toTicket(open);
+      this.addMessage(fix.id, 'system', 'system', `El deploy #${deploy.id} también ha fallado en «${failed.title}».${detail}\n\nCierre del deploy:\n\n${summary}`);
+      this.addMessage(deploy.id, 'system', 'system', `Ya hay un ticket abierto para arreglarlo: #${fix.id} (de «${fix.owner}»). Se le ha añadido este fallo.`);
+      return;
+    }
+    const spec: TicketSpec = {
+      why: `El deploy #${deploy.id} («${deploy.title}») ha fallado en el paso «${failed.title}», antes de publicar nada. Hasta que se arregle, no se puede desplegar.`,
+      context: [
+        `- **Lo que falló en «${failed.title}»:**${failed.detail ? `\n\n${failed.detail.replace(/^/gm, '  ')}` : ' el agente de deploy no dejó detalle; está en su cierre.'}`,
+        `- **Cierre del deploy:**\n\n${summary.replace(/^/gm, '  ')}`,
+        `- **El deploy entero:** get_ticket con ticket_id ${deploy.id} (pasos, comandos y salida).`,
+      ].join('\n'),
+      doneWhen: [`Lo que falló en «${failed.title}» pasa en local, con el mismo comando que usa el deploy`],
+      limits: 'No despliegues: cuando esté arreglado, la persona relanza el deploy desde el panel.',
+      notes: 'Abierto automáticamente por Foreman al fallar el deploy. Si el arreglo es de otro agente, ábrele un subticket (who_owns dice de quién es cada fichero).',
+    };
+    const at = now();
+    const id = Number(
+      this.db
+        .prepare(
+          `INSERT INTO tickets (title, body, spec, priority, from_agent, owner, status, depth, fixes_deploy, created_at, updated_at)
+           VALUES (?, '', ?, 'alta', ?, ?, 'backlog', 0, ?, ?, ?)`,
+        )
+        .run(`Arreglar lo que ha hecho fallar el deploy #${deploy.id}`, JSON.stringify(spec), from, agent, deploy.id, at, at).lastInsertRowid,
+    );
+    this.addMessage(deploy.id, 'system', 'system', `Abierto el ticket #${id} para «${agent}»: arreglar lo que ha fallado en «${failed.title}».`);
+    this.addMessage(id, 'system', 'system', `Abierto por Foreman al fallar el deploy #${deploy.id} en «${failed.title}».`);
+    this.pauseLoop(`Se ha abierto el ticket #${id} para arreglar el deploy #${deploy.id}: el código está roto. Míralo antes de reanudar.`);
+  }
+
+  /**
+   * The ticket for docs after a close that changes something shops see. It isn't a subticket:
+   * the origin is already closed and nobody waits for it. It goes in as is, without the
+   * create_ticket rules (only planners open root tickets), because the bus opens it, not the agent.
+   */
+  private openDocsTicket(origin: Ticket, from: string, c: Completion, docs: string) {
+    const files = (c.files ?? []).map((f) => f.trim()).filter(Boolean);
+    const spec: TicketSpec = {
+      why: `El ticket #${origin.id} «${origin.title}» se ha cerrado y cambia algo para ${this.config.docsAudience}:\n\n${docs}`,
+      context: [
+        `- **Ticket de origen:** #${origin.id}, cerrado por «${from}». Ábrelo con get_ticket para ver su conversación.`,
+        `- **Resumen del cierre:**\n\n${c.summary.trim().replace(/^/gm, '  ')}`,
+        files.length ? `- **Ficheros:**\n${files.map((f) => `  - ${f}`).join('\n')}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      doneWhen: [`La documentación refleja el cambio del ticket #${origin.id}`],
+      limits: 'Abierto automáticamente por Foreman al cerrar el ticket de origen.',
+      notes: '',
+    };
+    const at = now();
+    const id = Number(
+      this.db
+        .prepare(
+          `INSERT INTO tickets (title, body, spec, priority, todo, from_agent, owner, status, parent_id, depth, created_at, updated_at)
+           VALUES (?, '', ?, 'baja', NULL, ?, ?, 'backlog', NULL, 0, ?, ?)`,
+        )
+        .run(`Documentar: ${origin.title}`, JSON.stringify(spec), from, this.config.docsAgent, at, at).lastInsertRowid,
+    );
+    this.addMessage(origin.id, 'system', 'system', `Abierto el ticket #${id} para «${this.config.docsAgent}»: documentar este cambio.`);
+    this.addMessage(id, 'system', 'system', `Abierto por Foreman al cerrar el ticket #${origin.id}.`);
+  }
+
+  /** An agent marks the step it's on, so the person can follow a long job (a deploy) part by part. */
+  step(input: { agent: string; ticketId: number; title: string; status: StepStatus; detail?: string }) {
+    const title = (input.title ?? '').trim();
+    if (!title) throw new BusError('falta el título del paso');
+    if (!STEP_STATUSES.includes(input.status)) throw new BusError(`estado de paso inválido: ${input.status} (${STEP_STATUSES.join(', ')})`);
+    this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      this.assertOwner(t, input.agent);
+      if (t.status === 'done') throw new BusError(`el ticket #${t.id} ya está cerrado`);
+      const detail = (input.detail ?? '').trim();
+      const label = { running: 'empieza', done: 'hecho', failed: 'falla', skipped: 'se salta' }[input.status];
+      this.addMessage(t.id, input.agent, 'step', `Paso «${title}»: ${label}${detail ? `\n\n${detail}` : ''}`, undefined, {
+        title,
+        status: input.status,
+        detail,
+      } satisfies Step);
+    });
+  }
+
+  // ── Deploys ──────────────────────────────────────────────────────────
+
+  /** The deploy that hasn't closed yet, if any: only one at a time. */
+  openDeploy(): Ticket | null {
+    const r = this.db.prepare("SELECT * FROM tickets WHERE deploy IS NOT NULL AND status != 'done' ORDER BY id DESC LIMIT 1").get();
+    return r ? toTicket(r) : null;
+  }
+
+  /** When the last deploy that went well closed. */
+  lastDeployAt(): string | null {
+    const r = this.db
+      .prepare("SELECT json_extract(deploy, '$.finishedAt') AS at FROM tickets WHERE json_extract(deploy, '$.finishedAt') IS NOT NULL ORDER BY at DESC LIMIT 1")
+      .get();
+    return r ? String(r.at) : null;
+  }
+
+  /** Tickets closed as done since the last good deploy: what a deploy now would publish. */
+  doneSince(since: string | null): Ticket[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM tickets WHERE status = 'done' AND outcome = 'done' AND deploy IS NULL AND parent_id IS NULL
+           AND (? IS NULL OR updated_at > ?) ORDER BY updated_at DESC LIMIT 100`,
+      )
+      .all(since, since)
+      .map(toTicket);
+  }
+
+  /** What the panel shows before you confirm a deploy. */
+  deployPreview() {
+    const since = this.lastDeployAt();
+    return {
+      agent: this.config.agents.some((a) => a.id === this.config.deployAgent) ? this.config.deployAgent : null,
+      open: this.openDeploy()?.id ?? null,
+      since,
+      targets: DEPLOY_TARGETS,
+      steps: DEPLOY_STEPS,
+      tickets: this.doneSince(since).map(({ id, title, owner, updatedAt }) => ({ id, title, owner, closedAt: updatedAt })),
+    };
+  }
+
+  /**
+   * A deploy, after the person confirmed it in the panel. Only the panel's server calls this:
+   * agents can't create deploys, and the dispatcher only lets the deploy agent publish inside one.
+   */
+  createDeploy(input: { target: DeployTarget; note?: string }): Ticket {
+    const agent = this.config.deployAgent;
+    this.assertAgent(agent);
+    if (!DEPLOY_TARGETS[input.target]) throw new BusError(`objetivo de deploy inválido: ${input.target}`);
+    return this.tx(() => {
+      const open = this.openDeploy();
+      if (open) throw new BusError(`ya hay un deploy en marcha: el #${open.id}`);
+      const since = this.lastDeployAt();
+      const done = this.doneSince(since);
+      const spec: TicketSpec = {
+        why: `La persona ha pedido y confirmado este deploy desde el panel. Objetivo: ${DEPLOY_TARGETS[input.target]}.`,
+        context: [
+          since ? `Último deploy correcto: ${since}.` : 'Es el primer deploy que se lanza desde el panel.',
+          done.length
+            ? `Tickets cerrados como hechos desde entonces (de aquí salen las novedades):\n${done.map((t) => `- #${t.id} (${t.owner}) ${t.title}`).join('\n')}`
+            : 'No hay tickets cerrados como hechos desde entonces.',
+        ].join('\n\n'),
+        doneWhen: [
+          'Se ha seguido DEPLOY.md para este objetivo y check:deploy ha pasado entero',
+          'Lo publicado responde como dice la verificación de DEPLOY.md',
+          'El cierre lleva la lista de novedades («changes»)',
+        ],
+        limits:
+          input.target === 'hosting'
+            ? 'Solo hosting: nada de reglas, Functions ni secretos.'
+            : 'Hosting y backend, como dice DEPLOY.md. Nada de secretos ni de regenerar scripts sin preguntar.',
+        notes: (input.note ?? '').trim(),
+      };
+      const at = now();
+      const deploy: DeployInfo = { target: input.target, since, changes: null };
+      const id = Number(
+        this.db
+          .prepare(
+            `INSERT INTO tickets (title, body, spec, priority, deploy, from_agent, owner, status, depth, created_at, updated_at)
+             VALUES (?, '', ?, 'alta', ?, ?, ?, 'backlog', 0, ?, ?)`,
+          )
+          .run(
+            input.target === 'hosting' ? 'Deploy de hosting' : 'Deploy de hosting y backend',
+            JSON.stringify(spec), JSON.stringify(deploy), HUMAN, agent, at, at,
+          ).lastInsertRowid,
+      );
+      this.addMessage(id, 'system', 'system', 'Deploy confirmado desde el panel.');
+      return this.ticket(id);
+    });
+  }
+
+  /** Every deploy, newest first, for the panel's log. */
+  deploys(limit = 100): Deploy[] {
+    return this.db
+      .prepare('SELECT * FROM tickets WHERE deploy IS NOT NULL ORDER BY id DESC LIMIT ?')
+      .all(limit)
+      .map(toTicket)
+      .map((t) => ({
+        ticketId: t.id,
+        target: t.deploy!.target,
+        status: t.status,
+        outcome: t.outcome,
+        changes: t.deploy!.changes,
+        createdAt: t.createdAt,
+        endedAt: t.status === 'done' ? (t.deploy!.finishedAt ?? t.updatedAt) : null,
+      }));
+  }
+
+  /** The latest ticket opened for a TODO.md item. */
+  ticketForTodo(key: string): Ticket | null {
+    const r = this.db
+      .prepare("SELECT * FROM tickets WHERE json_extract(todo, '$.key') = ? ORDER BY id DESC LIMIT 1")
+      .get(key);
+    return r ? toTicket(r) : null;
+  }
+
+  /** Every ticket linked to a TODO.md item, latest per item. */
+  todoLinks(): Record<string, { ticketId: number; status: Status; outcome: Outcome | null; owner: string }> {
+    const links: Record<string, { ticketId: number; status: Status; outcome: Outcome | null; owner: string }> = {};
+    for (const r of this.db.prepare('SELECT * FROM tickets WHERE todo IS NOT NULL ORDER BY id').all()) {
+      const t = toTicket(r);
+      links[t.todo!.key] = { ticketId: t.id, status: t.status, outcome: t.outcome, owner: t.owner };
+    }
+    return links;
+  }
+
+  private tickTodo(t: Ticket) {
+    const ok = markTodoDone(this.config.todoFile, t.todo!.key);
+    this.addMessage(
+      t.id,
+      'system',
+      'system',
+      ok
+        ? `Marcada como hecha en TODO.md (sección «${t.todo!.section}»).`
+        : 'No he encontrado la tarea sin marcar en TODO.md: su texto ha cambiado o ya estaba marcada. Revísala a mano.',
+    );
+  }
+
+  private reportToParent(t: Ticket, author: string, outcome: Outcome, summary: string, images?: Attachment[]) {
+    const parent = this.ticket(t.parentId!);
+    const label = outcome === 'done' ? 'terminado' : outcome === 'failed' ? 'fallido' : 'cancelado';
+    this.addMessage(parent.id, author, 'result', `Subticket #${t.id} «${t.title}» ${label}:\n\n${summary}`, undefined, undefined, images);
+    if (this.openChildren(parent.id) === 0) this.wake(parent);
+  }
+
+  // ── Human-only writes ────────────────────────────────────────────────
+
+  answer(input: { ticketId: number; body: string }) {
+    this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      if (t.status !== 'waiting') throw new BusError(`el ticket #${t.id} no está esperando respuesta`);
+      this.addMessage(t.id, HUMAN, 'answer', input.body);
+      this.update(t.id, t.sessionId
+        ? { status: 'doing', wake: 1, awaiting: null, runs_since_human: 0 }
+        : { status: 'backlog', wake: 0, awaiting: null, runs_since_human: 0 });
+    });
+  }
+
+  closeTicket(input: { ticketId: number; body?: string }) {
+    this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      if (t.status === 'done') throw new BusError(`el ticket #${t.id} ya está cerrado`);
+      this.addMessage(t.id, HUMAN, 'result', input.body?.trim() || 'Cerrado a mano.');
+      this.update(t.id, { status: 'done', outcome: 'cancelled', awaiting: null, wake: 0 });
+      if (t.parentId) this.reportToParent(t, HUMAN, 'cancelled', input.body?.trim() || 'Cerrado a mano.');
+    });
+  }
+
+  reopen(input: { ticketId: number; body: string }) {
+    this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      if (t.status !== 'done') throw new BusError(`el ticket #${t.id} no está cerrado`);
+      this.addMessage(t.id, HUMAN, 'note', input.body);
+      this.update(t.id, t.sessionId
+        ? { status: 'doing', outcome: null, wake: 1, runs_since_human: 0, archived_at: null }
+        : { status: 'backlog', outcome: null, runs_since_human: 0, archived_at: null });
+    });
+  }
+
+  // ── History ──────────────────────────────────────────────────────────
+  // Archiving only moves a closed ticket off the board. It doesn't touch updated_at, which
+  // says when the ticket last changed (and what a deploy would carry).
+
+  /** Archives every closed ticket still on the board. Returns how many. */
+  archiveDone(): number {
+    return Number(this.db.prepare("UPDATE tickets SET archived_at = ? WHERE status = 'done' AND archived_at IS NULL").run(now()).changes);
+  }
+
+  archive(ticketId: number) {
+    const t = this.ticket(ticketId);
+    if (t.status !== 'done') throw new BusError(`el ticket #${t.id} no está cerrado: solo se archivan los cerrados`);
+    this.db.prepare('UPDATE tickets SET archived_at = ? WHERE id = ?').run(now(), t.id);
+  }
+
+  unarchive(ticketId: number) {
+    this.db.prepare('UPDATE tickets SET archived_at = NULL WHERE id = ?').run(this.ticket(ticketId).id);
+  }
+
+  /** Archived tickets, last archived first, optionally matching a text. */
+  history(filter: { q?: string; owner?: string; limit?: number; offset?: number } = {}): { tickets: Ticket[]; total: number } {
+    const q = filter.q?.trim() ? `%${filter.q.trim()}%` : null;
+    const owner = filter.owner || null;
+    const where = `archived_at IS NOT NULL AND (? IS NULL OR owner = ? OR from_agent = ?)
+      AND (? IS NULL OR ('#' || id) LIKE ? OR title LIKE ? OR spec LIKE ? OR body LIKE ?)`;
+    const params = [owner, owner, owner, q, q, q, q, q];
+    const total = Number(this.db.prepare(`SELECT COUNT(*) AS n FROM tickets WHERE ${where}`).get(...params)!.n);
+    const tickets = this.db
+      .prepare(`SELECT * FROM tickets WHERE ${where} ORDER BY archived_at DESC, updated_at DESC LIMIT ? OFFSET ?`)
+      .all(...params, filter.limit ?? 100, filter.offset ?? 0)
+      .map(toTicket);
+    return { tickets, total };
+  }
+
+  // ── Dispatcher ───────────────────────────────────────────────────────
+
+  /** Tickets with something for their agent to do, oldest first. */
+  runnable(): Ticket[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM tickets WHERE status = 'backlog' OR (status = 'doing' AND wake = 1)
+         ORDER BY CASE priority WHEN 'alta' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, updated_at ASC`,
+      )
+      .all()
+      .map(toTicket)
+      .filter((t) => this.config.agents.some((a) => a.id === t.owner));
+  }
+
+  /** Hand a ticket back to the human with an explanation, e.g. when a limit is hit. */
+  escalate(ticketId: number, reason: string) {
+    this.tx(() => {
+      this.addMessage(ticketId, 'system', 'question', reason);
+      this.update(ticketId, { status: 'waiting', awaiting: 'human', wake: 0 });
+    });
+  }
+
+  /** Claims the ticket and returns what the agent hasn't seen yet. */
+  startRun(ticketId: number): { run: Run; ticket: Ticket; unseen: Message[] } {
+    return this.tx(() => {
+      const before = this.ticket(ticketId);
+      const unseen = this.messages(ticketId, before.lastSeenMessageId);
+      const lastSeen = unseen.length ? unseen[unseen.length - 1].id : before.lastSeenMessageId;
+      this.update(ticketId, {
+        status: 'doing',
+        wake: 0,
+        awaiting: null,
+        runs_since_human: before.runsSinceHuman + 1,
+        last_seen_message_id: lastSeen,
+      });
+      this.db
+        .prepare("INSERT INTO runs (ticket_id, agent, status, started_at) VALUES (?, ?, 'running', ?)")
+        .run(ticketId, before.owner, now());
+      return { run: this.runs(ticketId, 1)[0], ticket: this.ticket(ticketId), unseen };
+    });
+  }
+
+  finishRun(
+    runId: number,
+    out: {
+      status: Run['status'];
+      costUsd?: number | null;
+      sessionId?: string | null;
+      result?: string | null;
+      error?: string | null;
+      digest?: RunDigest | null;
+    },
+  ) {
+    this.tx(() => {
+      const run = toRun(this.db.prepare('SELECT * FROM runs WHERE id = ?').get(runId)!);
+      this.db
+        .prepare('UPDATE runs SET status = ?, ended_at = ?, cost_usd = ?, session_id = ?, result = ?, error = ?, digest = ? WHERE id = ?')
+        .run(
+          out.status, now(), out.costUsd ?? null, out.sessionId ?? null, out.result ?? null, out.error ?? null,
+          out.digest ? JSON.stringify(out.digest) : null, runId,
+        );
+      // A ticket reassigned during the run belongs to someone else now: don't hand them this session.
+      if (out.sessionId && this.ticket(run.ticketId).owner === run.agent) this.update(run.ticketId, { session_id: out.sessionId });
+
+      // The agent should leave the ticket closed, waiting on someone, or with new input to read.
+      // If it just stopped, the human decides what happens next.
+      const t = this.ticket(run.ticketId);
+      if (t.status !== 'doing' || t.wake || t.awaiting === 'requester') return;
+      if (this.openChildren(t.id) > 0) return this.update(t.id, { awaiting: 'children' });
+
+      // A run that was cut (too long or stuck) usually just needs another go: retry it,
+      // resuming the session so the agent carries on, and only bother the human if it keeps happening.
+      const cuts = out.status === 'timeout' ? this.timeoutsInARow(t.id) : 0;
+      const max = this.config.limits.maxTimeoutRetries;
+      if (cuts && cuts <= max) {
+        this.addMessage(
+          t.id,
+          'system',
+          'note',
+          `${out.error ?? 'La ejecución se cortó.'} Reintento automático ${cuts} de ${max}: sigue donde lo dejaste. ` +
+            'Si la tarea no cabe en una ejecución, haz una parte, cierra con complete y deja el resto en pending.',
+        );
+        return this.update(t.id, t.sessionId ? { wake: 1 } : { status: 'backlog' });
+      }
+      const why =
+        out.status === 'timeout'
+          ? `${out.error ?? 'La ejecución se cortó.'} Ya se ha cortado ${cuts} veces seguidas, así que no lo reintento más: puede que la tarea sea demasiado grande o que algo la bloquee. Puedes dividirla, darle más contexto o cerrarla.`
+          : out.status === 'error'
+            ? `La ejecución falló: ${out.error ?? 'error desconocido'}`
+            : 'El agente terminó sin cerrar el ticket ni pedir nada.';
+      const last = out.result ? `\n\nSu última respuesta:\n${out.result}` : '';
+      this.addMessage(t.id, 'system', 'question', `${why}${last}\n\nResponde para que siga, o cierra el ticket.`);
+      this.update(t.id, { status: 'waiting', awaiting: 'human' });
+    });
+  }
+
+  /** How many of the ticket's latest runs ended cut by the dispatcher, without a different run in between. */
+  private timeoutsInARow(ticketId: number): number {
+    let n = 0;
+    for (const r of this.runs(ticketId, 50)) {
+      if (r.status !== 'timeout') break;
+      n++;
+    }
+    return n;
+  }
+
+  /** Where a ticket's images live: next to the database, one folder per ticket. */
+  attachmentsDir(ticketId: number): string {
+    return join(dirname(this.config.db), 'attachments', String(ticketId));
+  }
+
+  private saveImages(ticketId: number, images: Upload[]): Attachment[] {
+    if (images.length > MAX_IMAGES) throw new BusError(`como mucho ${MAX_IMAGES} imágenes por ticket`);
+    for (const img of images) {
+      if (!IMAGE_TYPES[img.type]) throw new BusError(`«${img.name}» no es una imagen PNG, JPEG, GIF o WebP`);
+      if (img.data.length > MAX_IMAGE_BYTES) throw new BusError(`«${img.name}» pasa de ${MAX_IMAGE_BYTES / 1024 / 1024} MB`);
+    }
+    const dir = this.attachmentsDir(ticketId);
+    mkdirSync(dir, { recursive: true });
+    return images.map((img, i) => {
+      // Our own file name: the original one is only for display.
+      const path = join(dir, `${i + 1}.${IMAGE_TYPES[img.type]}`);
+      writeFileSync(path, img.data);
+      return { name: img.name.slice(0, 200) || `imagen-${i + 1}`, type: img.type, size: img.data.length, path };
+    });
+  }
+
+  /**
+   * Copies images from the repo for an agent's message, in order. Only regular files inside the
+   * root (after resolving links), never in .git or Foreman's data folder (.foreman, .agent-bus), typed by their bytes. All or nothing.
+   */
+  private copyRepoImages(ticketId: number, paths: string[]): Attachment[] {
+    const checked = this.checkRepoImages(paths);
+    const dir = this.attachmentsDir(ticketId);
+    this.assertTicketRoom(ticketId, checked.reduce((sum, c) => sum + c.size, 0));
+    return this.copyChecked(dir, checked);
+  }
+
+  /** The repo paths an agent sent, checked: see copyRepoImages. */
+  private checkRepoImages(paths: string[]): CheckedImage[] {
+    const max = this.config.limits.maxImagesPerMessage;
+    if (!Array.isArray(paths)) throw new BusError('«images» es una lista de rutas del repo');
+    if (paths.length > max) throw new BusError(`como mucho ${max} imágenes por mensaje (limits.maxImagesPerMessage)`);
+    const root = realpathSync(this.config.root);
+    return paths.map((p) => {
+      const given = String(p ?? '').trim();
+      const fail = (why: string) => new BusError(`${given || '(vacía)'}: ${why}`);
+      if (!given) throw fail('ruta vacía');
+      let real: string;
+      try {
+        real = realpathSync(isAbsolute(given) ? given : resolve(root, given));
+      } catch {
+        throw fail('no existe');
+      }
+      const rel = relative(root, real);
+      if (!rel || rel.startsWith('..') || isAbsolute(rel)) throw fail('fuera del repo');
+      if (rel.split(sep).some((part) => ['.git', '.foreman', '.agent-bus'].includes(part))) throw fail('no se adjunta nada de .git ni de los datos de Foreman (.foreman, .agent-bus)');
+      const st = statSync(real);
+      if (!st.isFile()) throw fail('no es un fichero');
+      if (st.size > MAX_IMAGE_BYTES) throw fail(`pesa ${(st.size / 1024 / 1024).toFixed(1).replace('.', ',')} MB (máximo ${MAX_IMAGE_BYTES / 1024 / 1024} MB)`);
+      const type = sniffImage(real);
+      if (!type) throw fail('no es una imagen PNG, JPEG, GIF ni WebP');
+      return { real, rel, type, size: st.size };
+    });
+  }
+
+  private assertTicketRoom(ticketId: number, adding: number) {
+    const dir = this.attachmentsDir(ticketId);
+    const used = existsSync(dir) ? readdirSync(dir).reduce((sum, f) => sum + statSync(join(dir, f)).size, 0) : 0;
+    if (used + adding > MAX_TICKET_IMAGE_BYTES)
+      throw new BusError(`el ticket #${ticketId} pasaría de ${MAX_TICKET_IMAGE_BYTES / 1024 / 1024} MB en imágenes`);
+  }
+
+  private copyChecked(dir: string, checked: CheckedImage[]): Attachment[] {
+    mkdirSync(dir, { recursive: true });
+    // Our own names: the batch tag keeps two messages' images apart.
+    const tag = randomBytes(4).toString('hex');
+    return checked.map((c, i) => {
+      const path = join(dir, `a-${tag}-${i + 1}.${IMAGE_TYPES[c.type]}`);
+      copyFileSync(c.real, path);
+      return { name: c.rel.split(sep).pop()!, type: c.type, size: c.size, path, source: c.rel };
+    });
+  }
+
+  /** Where a schedule keeps its images, apart from the tickets'. */
+  scheduleImagesDir(scheduleId: number): string {
+    return join(dirname(this.config.db), 'attachments', 'schedules', String(scheduleId));
+  }
+
+  /** A schedule's images, copied again for one of its tickets: each ticket keeps its own. */
+  private copyScheduleImages(ticketId: number, images: Attachment[]): Attachment[] {
+    const present = images.filter((a) => existsSync(a.path));
+    this.assertTicketRoom(ticketId, present.reduce((sum, a) => sum + a.size, 0));
+    const dir = this.attachmentsDir(ticketId);
+    mkdirSync(dir, { recursive: true });
+    const tag = randomBytes(4).toString('hex');
+    return present.map((a, i) => {
+      const path = join(dir, `s-${tag}-${i + 1}.${IMAGE_TYPES[a.type]}`);
+      copyFileSync(a.path, path);
+      return { ...a, path };
+    });
+  }
+
+  /** Removes the files of a folder that `keep` no longer points at. */
+  private removeUnused(dir: string, keep: Attachment[]) {
+    if (!existsSync(dir)) return;
+    const kept = new Set(keep.map((a) => a.path));
+    for (const f of readdirSync(dir)) if (!kept.has(join(dir, f))) rmSync(join(dir, f), { force: true });
+  }
+
+  forgetSession(ticketId: number) {
+    this.db.prepare('UPDATE tickets SET session_id = NULL WHERE id = ?').run(ticketId);
+  }
+
+  /** Runs left `running` by a dispatcher that died. Their tickets go back to the human. */
+  recoverOrphanRuns() {
+    for (const r of this.db.prepare("SELECT * FROM runs WHERE status = 'running'").all().map(toRun)) {
+      this.finishRun(r.id, { status: 'error', error: 'el dispatcher se detuvo durante la ejecución' });
+    }
+  }
+}

@@ -1,0 +1,528 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createWriteStream, mkdirSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DEPLOY_FIX_STEPS, DEPLOY_STEPS, DEPLOY_TARGETS, type Bus, type DeployTarget, type Message, type RunDigest, type Ticket } from './bus.ts';
+import type { AgentConfig, Config } from './config.ts';
+import { messageText, ticketText } from './format.ts';
+import { LOOP_CHECK_MS } from './loop.ts';
+
+/** The bus's contract for agents, the same for every project. */
+const CONTRACT = resolve(dirname(fileURLToPath(import.meta.url)), '../docs/contract.md');
+
+export type RunningRun = { runId: number; ticketId: number; agent: string; startedAt: string };
+
+function protocol(config: Config): string {
+  const planners = config.planners.length ? config.planners.map((p) => `«${p}»`).join(' y ') : 'quien planifica';
+  return `
+## Cómo trabajas: Foreman Crew
+
+Eres parte de Foreman Crew y trabajas sin supervisión dentro de un sistema de tickets. Cada vez que te despiertan es por un ticket concreto, y te comunicas con el resto del equipo solo a través de las herramientas mcp__${config.mcpName}__*. Ya estás conectado: no pases «as». El contrato completo, con cómo escribir un buen ticket, está en ${CONTRACT}.${config.guide ? ` Lo propio de este proyecto (quién es quién, de quién es cada ruta, sus reglas) está en ${config.guide}: léelo también.` : ''}${config.specs.length ? ` Las especificaciones del proyecto están en ${config.specs.join(', ')}: un .md por tema, que empieza por un título «# ». Si escribes o cambias una, déjala ahí, y cita su ruta en el «context» de los tickets que se apoyen en ella.` : ''}
+
+Reglas:
+1. Antes de terminar tu turno, deja SIEMPRE el ticket en uno de estos estados:
+   - complete: está hecho (o no se puede hacer: outcome "failed"). Resume qué cambiaste y qué comprobaste.${config.docsAgent ? ` Si el ticket no tiene padre, rellena «docs» con lo que cambia para ${config.docsAudience}, o «ninguno».` : ''}
+   - ask_human: necesitas una decisión, una aprobación o un dato que solo tiene el humano.
+   - ask_requester: necesitas aclarar algo con el agente que te lo pidió.
+   - create_ticket: necesitas trabajo de otro agente. Te despertarán en este ticket con su resultado.
+   Si terminas sin hacer nada de esto, el ticket vuelve al humano como bloqueado.
+2. Nunca esperes, duermas ni consultes en bucle a ver si algo cambió: termina tu turno y te despertarán.
+3. Solo abres tickets para dependencias del ticket en el que trabajas: create_ticket crea un subticket del tuyo. Nada de tareas nuevas por iniciativa propia; si ves algo que habría que hacer, menciónalo en tu cierre (pending) y lo decidirán la persona y ${planners}.
+   Lo que sea de otro rol, pídeselo con create_ticket al agente que corresponde. Para saber de quién es un fichero, usa who_owns; para lo demás, las descripciones de list_agents. El otro agente no ve tu conversación: pon todo el contexto en el ticket.
+   Si el ticket que te ha llegado no es de tu rol, no lo hagas: pásalo con reassign al agente correcto.
+4. Antes de cualquier cosa irreversible o hacia fuera (deploy, publicar, borrar datos, git push), pregunta con ask_human. Para que apruebe algo que se ve (una imagen, un diseño, un post), adjúntalo con «images» y da las opciones con «options».
+5. Otros agentes trabajan en el mismo repositorio. Toca solo lo que el ticket necesita.
+6. La memoria del proyecto puede estar escrita desde el punto de vista de otro agente. Tu rol es el que se describe aquí.
+`;
+}
+
+function deployProtocol(target: DeployTarget, fixAgent: string | null): string {
+  return `
+## Este ticket es un deploy confirmado
+
+La persona ha pedido y confirmado este deploy desde el panel. Objetivo: ${DEPLOY_TARGETS[target]}. Por eso, y solo en este ticket, puedes ejecutar los comandos de deploy de DEPLOY.md para ese objetivo. ${target === 'hosting' ? 'Nada de backend: ni reglas, ni Functions, ni secretos.' : 'Los secretos y la regeneración de scripts, solo preguntando antes con ask_human.'} No vuelvas a pedir confirmación para desplegar: ya la tienes.
+
+Sigue DEPLOY.md al pie de la letra, también su «No hacer». La persona te sigue en directo en el panel, así que separa bien lo que haces: marca cada paso con la herramienta step al empezarlo (running) y al acabarlo (done, failed o skipped, con una línea de detalle). Usa estos títulos, en este orden:
+${DEPLOY_STEPS.map((s, i) => `${i + 1}. ${s}`).join('\n')}
+(Preparación: Node, CLI de firebase, credenciales, puertos libres. Comprobaciones: npm run check:deploy, con el resumen «── check ──» en el detalle. Build: npm run build y revisar dist/. Preview: canal de preview, con su URL en el detalle. Producción: el firebase deploy del objetivo. Verificación: la lista de DEPLOY.md.)
+
+Si algo te para (credenciales caducadas, un emulador de la persona ocupando un puerto, una decisión), no improvises ni lo rodees: marca el paso como failed si toca y usa ask_human diciendo exactamente qué necesitas que haga. Si es algo que la persona hace por su cuenta y luego sigues, pon options ["Puedes seguir", "Cancelar el deploy"]; si es una decisión, pon las opciones que tenga. Cuando te respondan, sigue donde lo dejaste sin repetir los pasos ya hechos.
+
+Si check:deploy falla o un paso no se puede completar sin tocar código o configuración, no despliegues: marca ese paso como failed con el fallo en el detalle (el comando, y los tests o errores que fallan, tal cual) y cierra con complete, outcome "failed", copiando el fallo tal cual. No lo arregles tú${fixAgent ? `: si el paso es ${DEPLOY_FIX_STEPS.map((s) => `«${s}»`).join(' o ')}, Foreman abre un ticket a «${fixAgent}» para arreglarlo, con lo que pongas en ese detalle` : ''}.
+
+Al terminar bien, cierra con complete y rellena «changes»: una lista breve (de 3 a 8 puntos) de lo nuevo que llega a producción, en palabras de la persona, sacada de los tickets del contexto. No hace falta «docs».
+`;
+}
+
+function systemPrompt(config: Config, agent: AgentConfig, ticket: Ticket): string {
+  return `# Tu rol: ${agent.name} (agente «${agent.id}»)
+
+${agent.prompt}
+${protocol(config)}${ticket.deploy ? deployProtocol(ticket.deploy.target, config.deployFixAgent) : ''}
+Ahora trabajas en el ticket #${ticket.id}.`;
+}
+
+/** Commands a confirmed deploy may run without the permission check stopping it. */
+/** One of Foreman's own tools, under either of its server names (see Config.mcpName). */
+const FOREMAN_TOOL = /^mcp__(?:foreman|agent-bus)__(.+)$/;
+
+function deployTools(target: DeployTarget): string[] {
+  const hosting = ['Bash(firebase deploy --only hosting*)', 'Bash(firebase hosting:channel:deploy*)'];
+  return target === 'hosting'
+    ? hosting
+    : [...hosting, 'Bash(firebase deploy --only firestore:rules,storage*)', 'Bash(firebase deploy --only functions*)'];
+}
+
+/** The project-wide ban on deploying, lifted only inside a deploy the person confirmed. */
+const isDeployBan = (rule: string) => /^Bash\(firebase deploy/.test(rule);
+
+function userPrompt(bus: Bus, ticket: Ticket, unseen: Message[], resuming: boolean): string {
+  if (!resuming) return `Tienes un ticket nuevo.\n\n${ticketText(bus, ticket)}`;
+  const news = unseen.filter((m) => m.author !== ticket.owner);
+  if (!news.length) return `Retoma el ticket #${ticket.id}.\n\n${ticketText(bus, ticket)}`;
+  return `Novedades en el ticket #${ticket.id}:\n\n${news.map(messageText).join('\n\n')}`;
+}
+
+/**
+ * Wakes agents: picks runnable tickets, enforces the limits and runs Claude Code headless
+ * in the agent's directory, resuming the ticket's session so the agent keeps its context.
+ */
+export class Dispatcher {
+  private running = new Map<number, { info: RunningRun; child: ChildProcess; cancel: (why: string) => void }>();
+  private timer: NodeJS.Timeout | null = null;
+  /** Why nothing is starting, for the panel. */
+  blocked: string | null = null;
+  /** Once stopped, a run that ends doesn't start the next one. */
+  private stopped = false;
+  private loopCheckedAt = 0;
+
+  private bus: Bus;
+  private config: Config;
+  private mcpCommand: string[];
+  private onChange: () => void;
+
+  constructor(bus: Bus, config: Config, mcpCommand: string[], onChange: () => void) {
+    this.bus = bus;
+    this.config = config;
+    this.mcpCommand = mcpCommand;
+    this.onChange = onChange;
+  }
+
+  start(intervalMs = 2000) {
+    this.bus.recoverOrphanRuns();
+    this.timer = setInterval(() => this.tick(), intervalMs);
+    this.tick();
+  }
+
+  stop() {
+    this.stopped = true;
+    if (this.timer) clearInterval(this.timer);
+    for (const { child } of this.running.values()) child.kill('SIGTERM');
+  }
+
+  /** Stops whatever is running on a ticket, e.g. because the person closed it. */
+  cancel(ticketId: number, why = 'Cancelado por la persona.') {
+    for (const r of this.running.values()) if (r.info.ticketId === ticketId) r.cancel(why);
+  }
+
+  runningRuns(): RunningRun[] {
+    return [...this.running.values()].map((r) => r.info);
+  }
+
+  tick() {
+    if (this.stopped) return;
+    // The autopilot first, so a ticket due now can start in this same tick.
+    if (this.bus.fireDueSchedules()) this.onChange();
+    // The loop's checks are a few queries; every 30 s is plenty.
+    if (Date.now() - this.loopCheckedAt >= LOOP_CHECK_MS) {
+      this.loopCheckedAt = Date.now();
+      if (this.bus.loopTick()) this.onChange();
+    }
+    const { limits } = this.config;
+    const perHour = limits.maxRunsPerHour ?? undefined;
+    const usage = this.bus.usage(perHour);
+    const quota = this.bus.quotaBlock(limits.pauseAtQuotaPercent);
+    this.blocked = this.bus.isPaused()
+      ? 'En pausa'
+      : quota
+        ? `Uso del plan al ${quota.pct} % (${quota.window === 'fiveHour' ? 'ventana de 5 h' : 'semana'}): no empiezo nada${quota.resetsAt ? ` hasta ${when(quota.resetsAt)}` : ''}`
+      : usage.freesAt
+        ? `Límite de ${limits.maxRunsPerHour} ejecuciones por hora: sigue a las ${new Date(usage.freesAt).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}`
+        : null;
+    if (this.blocked) return;
+
+    const busy = new Set(this.runningRuns().map((r) => r.agent));
+    for (const ticket of this.bus.runnable()) {
+      if (this.running.size >= this.bus.concurrency()) break;
+      if (this.bus.usage(perHour).freesAt) break;
+      if (busy.has(ticket.owner)) continue;
+      if (ticket.runsSinceHuman >= limits.maxRunsPerTicket) {
+        this.bus.escalate(
+          ticket.id,
+          `Este ticket lleva ${ticket.runsSinceHuman} ejecuciones sin pasar por ti. ¿Sigue? Responde para darle otras ${limits.maxRunsPerTicket}, o ciérralo.`,
+        );
+        this.onChange();
+        continue;
+      }
+      busy.add(ticket.owner);
+      this.run(ticket);
+    }
+  }
+
+  private run(queued: Ticket) {
+    const agent = this.config.agents.find((a) => a.id === queued.owner)!;
+    const { run, ticket, unseen } = this.bus.startRun(queued.id);
+    const resuming = !!ticket.sessionId;
+    const { defaults, limits } = this.config;
+
+    const mcpConfig = {
+      mcpServers: {
+        [this.config.mcpName]: {
+          command: this.mcpCommand[0],
+          args: this.mcpCommand.slice(1),
+          env: { FOREMAN_AGENT: agent.id, FOREMAN_TICKET: String(ticket.id) },
+        },
+      },
+    };
+    // Only the deploy agent, only in a deploy the person confirmed in the panel.
+    const deploy = ticket.deploy && agent.id === this.config.deployAgent ? ticket.deploy : null;
+    const allowed = [`mcp__${this.config.mcpName}__*`, ...(defaults.allowedTools ?? []), ...(agent.allowedTools ?? []), ...(deploy ? deployTools(deploy.target) : [])];
+    const disallowed = [...(defaults.disallowedTools ?? []), ...(agent.disallowedTools ?? [])].filter((r) => !deploy || !isDeployBan(r));
+    const timeoutMinutes = deploy ? limits.deployTimeoutMinutes : limits.runTimeoutMinutes;
+    // A deploy spends long stretches inside one command (check:deploy, the upload) without saying anything.
+    const stallMinutes = deploy ? Math.max(limits.stallMinutes, 15) : limits.stallMinutes;
+    const model = agent.model ?? defaults.model;
+    const args = [
+      '-p',
+      // stream-json gives every step as it happens, for the panel; the last line is the result.
+      '--output-format', 'stream-json',
+      '--verbose',
+      '--name', `foreman #${ticket.id} ${agent.id}`,
+      '--append-system-prompt', systemPrompt(this.config, agent, deploy ? ticket : { ...ticket, deploy: null }),
+      '--mcp-config', JSON.stringify(mcpConfig),
+      // Only our server: the project's .mcp.json registers it too, without an identity.
+      '--strict-mcp-config',
+      '--permission-mode', agent.permissionMode ?? defaults.permissionMode ?? 'auto',
+      '--permission-prompts', 'none',
+      '--max-budget-usd', String(limits.maxBudgetPerRunUsd),
+      '--allowedTools', ...allowed,
+      ...(disallowed.length ? ['--disallowedTools', ...disallowed] : []),
+      ...(model ? ['--model', model] : []),
+      ...(resuming ? ['--resume', ticket.sessionId!] : []),
+    ];
+
+    const logPath = join(dirname(this.config.db), 'logs', `run-${run.id}.log`);
+    mkdirSync(dirname(logPath), { recursive: true });
+    const log = createWriteStream(logPath);
+    log.write(`# ticket #${ticket.id} · ${agent.id} · ${new Date().toISOString()}\n$ claude ${args.filter((a) => !a.includes('\n')).join(' ')}\n\n`);
+
+    const child = spawn(this.config.claudeBin, args, {
+      cwd: agent.cwd,
+      env: { ...process.env, ...runEnv(this.config), FOREMAN_AGENT: agent.id, FOREMAN_TICKET: String(ticket.id) },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    // A claude that exits before reading its prompt must not take the server down with it.
+    child.stdin!.on('error', () => {});
+    child.stdin!.end(userPrompt(this.bus, ticket, unseen, resuming));
+    this.running.set(run.id, {
+      info: { runId: run.id, ticketId: ticket.id, agent: agent.id, startedAt: run.startedAt },
+      child,
+      cancel: (why) => ((cancelled = true), kill(why)),
+    });
+    this.onChange();
+
+    let out: any = null;
+    const digest = newDigest();
+    // Known from the first event, so a run cut before its result can still be resumed.
+    let sessionId: string | null = null;
+    let lastOutput = Date.now();
+    let stderr = '';
+    let pending = '';
+    const onLine = (line: string) => {
+      if (!line.trim()) return;
+      let event: any;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (event.type === 'result') out = event;
+      if (typeof event.session_id === 'string') sessionId = event.session_id;
+      addToDigest(digest, event, this.config.root);
+      if (recordEvent(this.bus, run.id, event)) this.onChange();
+    };
+    child.stdout!.on('data', (d: Buffer) => {
+      lastOutput = Date.now();
+      log.write(d);
+      pending += d;
+      const lines = pending.split('\n');
+      pending = lines.pop()!;
+      lines.forEach(onLine);
+    });
+    child.stderr!.on('data', (d) => ((stderr += d), log.write(d)));
+
+    // Cut runs that take too long, or that stop producing anything (stuck on a command or a call).
+    let cut: string | null = null;
+    let cancelled = false;
+    const kill = (why: string) => {
+      if (cut) return;
+      cut = why;
+      child.kill('SIGTERM');
+      setTimeout(() => child.kill('SIGKILL'), 10_000).unref();
+    };
+    const timeout = setTimeout(
+      () => kill(`La ejecución superó el tiempo máximo (${timeoutMinutes} min).`),
+      timeoutMinutes * 60_000,
+    );
+    const watchdog = setInterval(() => {
+      if (Date.now() - lastOutput > stallMinutes * 60_000) kill(`La ejecución llevaba ${stallMinutes} min sin dar señales.`);
+    }, Math.min(15_000, stallMinutes * 30_000));
+
+    let finished = false;
+    const finish = (code: number | null, spawnError?: Error) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeout);
+      clearInterval(watchdog);
+      log.end();
+      this.running.delete(run.id);
+      onLine(pending);
+      const ok = !cut && code === 0 && out && !out.is_error;
+      const error = cut ?? spawnError?.message ?? (ok ? null : out?.result || stderr.trim().slice(-2000) || `código de salida ${code}`);
+      // A resumed session that fails may be gone; the next run starts fresh with the whole ticket.
+      // A cut one is fine: the transcript is saved as it goes, so the retry carries on from there.
+      const keepSession = ok || !!cut || !resuming;
+      if (!keepSession) this.bus.forgetSession(ticket.id);
+      this.bus.finishRun(run.id, {
+        status: cancelled ? 'cancelled' : cut ? 'timeout' : ok ? 'ok' : 'error',
+        costUsd: out?.total_cost_usd ?? null,
+        sessionId: keepSession ? (sessionId ?? ticket.sessionId) : null,
+        result: typeof out?.result === 'string' ? out.result.slice(0, 4000) : null,
+        error,
+        digest,
+      });
+      this.onChange();
+      this.tick();
+    };
+    child.on('error', (e) => finish(null, e));
+    child.on('close', (code) => finish(code));
+  }
+}
+
+/** A time, with the day if it isn't today. */
+function when(iso: string): string {
+  const d = new Date(iso);
+  const time = d.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+  return d.toDateString() === new Date().toDateString() ? `las ${time}` : `el ${d.toLocaleDateString('es-ES', { weekday: 'long' })} a las ${time}`;
+}
+
+/** Environment for every `claude` the bus starts. */
+export function runEnv(config: Config): Record<string, string> {
+  const pct = config.limits.compactAtPercent;
+  return pct ? { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: String(pct) } : {};
+}
+
+/**
+ * One question to Claude, outside any ticket: one turn, no tools, no saved session. Records the
+ * plan usage that comes back with it. Resolves with the answer, or null if it failed.
+ */
+export function askClaude(bus: Bus, config: Config, prompt: string, opts: { model?: string; timeoutMs?: number } = {}): Promise<string | null> {
+  return new Promise((resolve) => {
+    const child = spawn(
+      config.claudeBin,
+      [
+        '-p', '--output-format', 'stream-json', '--verbose', '--model', opts.model ?? 'haiku', '--max-turns', '1',
+        '--tools', '', '--strict-mcp-config', '--no-session-persistence',
+      ],
+      { cwd: config.root, env: { ...process.env, ...runEnv(config) }, stdio: ['pipe', 'pipe', 'ignore'] },
+    );
+    // A claude that exits before reading its prompt must not take the server down with it.
+    child.stdin!.on('error', () => {});
+    child.stdin!.end(prompt);
+    let pending = '';
+    let answer: string | null = null;
+    child.stdout!.on('data', (d: Buffer) => {
+      pending += d;
+      const lines = pending.split('\n');
+      pending = lines.pop()!;
+      for (const line of lines) {
+        try {
+          const event = JSON.parse(line);
+          if (event.type === 'rate_limit_event') bus.setQuota(event.rate_limit_info);
+          if (event.type === 'result' && !event.is_error && typeof event.result === 'string') answer = event.result;
+        } catch {}
+      }
+    });
+    const timer = setTimeout(() => child.kill('SIGTERM'), opts.timeoutMs ?? 60_000);
+    child.on('error', () => (clearTimeout(timer), resolve(null)));
+    child.on('close', () => (clearTimeout(timer), resolve(answer)));
+  });
+}
+
+/** Asks for the plan usage with the smallest call there is. */
+export async function probeQuota(bus: Bus, config: Config): Promise<boolean> {
+  return (await askClaude(bus, config, 'Responde solo: ok')) !== null;
+}
+
+/** Words for a run's digest, for the explanation prompt. The panel has its own, with links. */
+export function digestLine(d: RunDigest | null): string {
+  if (!d) return '';
+  const parts: string[] = [];
+  if (d.read.length) parts.push(`leyó ${d.read.length} ficheros`);
+  if (d.edited.length) parts.push(`editó ${d.edited.join(', ')}`);
+  if (d.commands) parts.push(`lanzó ${d.commands} comandos${d.tests ? ` (${d.tests} de tests)` : ''}`);
+  if (d.toolErrors) parts.push(`${d.toolErrors} herramientas fallaron`);
+  parts.push(...d.bus);
+  return parts.join('; ');
+}
+
+/** A plain-language summary of a ticket for the person, from everything the bus knows about it. */
+export async function explainTicket(bus: Bus, config: Config, ticketId: number): Promise<string | null> {
+  const t = bus.ticket(ticketId);
+  const runs = bus.runs(ticketId).reverse();
+  const runText = runs
+    .map((r) => `- Ejecución ${r.id} (${r.agent}, ${r.status}, ${r.startedAt}): ${digestLine(r.digest) || 'sin pasos'}${r.error ? `. Error: ${clip(r.error, 300)}` : ''}${r.result ? `\n  Última respuesta: ${clip(r.result, 600)}` : ''}`)
+    .join('\n');
+  const prompt = [
+    'Eres el asistente de la persona que dirige un equipo de agentes de IA que trabajan con tickets.',
+    'Explícale este ticket en español llano, como a alguien que no ha seguido el hilo. Sé concreto y breve (máximo 180 palabras).',
+    'Usa exactamente estos apartados en Markdown, con negrita: **Qué se pidió**, **Qué se ha hecho**, **Qué falta**, **Qué te toca a ti**.',
+    'En «Qué te toca a ti», di si tiene que responder, decidir o revisar algo, o «Nada por ahora». No inventes nada que no esté en los datos.',
+    '',
+    ticketText(bus, t),
+    runs.length ? `\n## Ejecuciones\n${runText}` : '',
+  ].join('\n');
+  return askClaude(bus, config, prompt, { timeoutMs: 120_000 });
+}
+
+/** An empty digest, filled as the run's events arrive. */
+function newDigest(): RunDigest {
+  return { read: [], edited: [], commands: 0, tests: 0, searches: 0, web: 0, toolErrors: 0, bus: [], compacted: 0 };
+}
+
+const TEST_COMMAND = /\b(test|tests|vitest|jest|pytest|phpunit|playwright)\b/;
+
+/** Counts what a stream-json event says the agent did. */
+function addToDigest(d: RunDigest, event: any, root: string) {
+  const rel = (p: unknown) => String(p ?? '').replace(root.endsWith('/') ? root : root + '/', '');
+  const add = (list: string[], p: unknown) => {
+    const path = rel(p);
+    if (path && !list.includes(path)) list.push(path);
+  };
+  if (event.type === 'system' && event.subtype === 'compact_boundary') d.compacted++;
+  const content = event.message?.content;
+  if (!Array.isArray(content)) return;
+  for (const part of content) {
+    if (event.type === 'user' && part.type === 'tool_result' && part.is_error) d.toolErrors++;
+    if (event.type !== 'assistant' || part.type !== 'tool_use') continue;
+    const i = part.input ?? {};
+    switch (part.name) {
+      case 'Read':
+        add(d.read, i.file_path);
+        break;
+      case 'Write':
+      case 'Edit':
+      case 'MultiEdit':
+        add(d.edited, i.file_path);
+        break;
+      case 'NotebookEdit':
+        add(d.edited, i.notebook_path);
+        break;
+      case 'Bash':
+        d.commands++;
+        if (TEST_COMMAND.test(String(i.command ?? ''))) d.tests++;
+        break;
+      case 'Grep':
+      case 'Glob':
+        d.searches++;
+        break;
+      case 'WebFetch':
+      case 'WebSearch':
+        d.web++;
+        break;
+    }
+    const bus = String(part.name).match(FOREMAN_TOOL)?.[1];
+    if (bus === 'create_ticket') d.bus.push(`abrió un ticket para ${i.to}: «${clip(String(i.title ?? ''), 80)}»`);
+    else if (bus === 'ask_human') d.bus.push('te hizo una pregunta');
+    else if (bus === 'ask_requester') d.bus.push('preguntó a quien pidió el ticket');
+    else if (bus === 'reassign') d.bus.push(`lo pasó a ${i.to}`);
+    else if (bus === 'reply') d.bus.push('respondió en un ticket');
+    else if (bus === 'complete')
+      d.bus.push(i.outcome === 'failed' ? 'lo cerró como fallido' : i.outcome === 'cancelled' ? 'lo cerró como cancelado' : 'lo cerró como hecho');
+  }
+}
+
+const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+
+/** One line saying what a tool call does, for the panel. */
+export function describeTool(name: string, input: any): string {
+  const i = input ?? {};
+  switch (name) {
+    case 'Read':
+      return `Lee ${i.file_path}`;
+    case 'Write':
+      return `Escribe ${i.file_path}`;
+    case 'Edit':
+    case 'MultiEdit':
+      return `Edita ${i.file_path}`;
+    case 'NotebookEdit':
+      return `Edita ${i.notebook_path}`;
+    case 'Bash':
+      return `$ ${clip(String(i.command ?? ''), 160)}`;
+    case 'Grep':
+      return `Busca «${clip(String(i.pattern ?? ''), 60)}»${i.path ? ` en ${i.path}` : ''}`;
+    case 'Glob':
+      return `Lista ${i.pattern}${i.path ? ` en ${i.path}` : ''}`;
+    case 'WebFetch':
+      return `Abre ${i.url}`;
+    case 'WebSearch':
+      return `Busca en la web «${clip(String(i.query ?? ''), 80)}»`;
+    case 'Agent':
+    case 'Task':
+      return `Subagente: ${i.description ?? clip(String(i.prompt ?? ''), 80)}`;
+    case 'TodoWrite':
+      return 'Actualiza su lista de tareas';
+    case 'ToolSearch':
+      return 'Carga herramientas';
+  }
+  const bus = name.match(FOREMAN_TOOL);
+  if (bus) {
+    const what = i.title ?? i.question ?? i.summary ?? i.body ?? i.reason ?? (i.paths ? i.paths.join(', ') : '');
+    return `Foreman · ${bus[1]}${i.to ? ` → ${i.to}` : ''}${what ? `: ${clip(String(what), 120)}` : ''}`;
+  }
+  return `${name} ${clip(JSON.stringify(i), 120)}`;
+}
+
+/** Stores the steps worth seeing from a stream-json event. Returns whether it stored any. */
+function recordEvent(bus: Bus, runId: number, event: any): boolean {
+  let stored = false;
+  if (event.type === 'system' && event.subtype === 'init') {
+    bus.addRunEvent(runId, 'info', `Sesión iniciada${event.model ? ` · ${event.model}` : ''}`);
+    return true;
+  }
+  if (event.type === 'system' && event.subtype === 'compact_boundary') {
+    const before = event.compact_metadata?.pre_tokens;
+    bus.addRunEvent(runId, 'info', `Contexto compactado${before ? ` (tenía ${Math.round(before / 1000)}k tokens)` : ''}`);
+    return true;
+  }
+  if (event.type === 'rate_limit_event') {
+    bus.setQuota(event.rate_limit_info);
+    return true;
+  }
+  const content = event.message?.content;
+  if (!Array.isArray(content)) return false;
+  for (const part of content) {
+    if (event.type === 'assistant' && part.type === 'text' && part.text?.trim()) {
+      bus.addRunEvent(runId, 'text', clip(part.text.trim().split('\n')[0], 300), part.text);
+      stored = true;
+    } else if (event.type === 'assistant' && part.type === 'tool_use') {
+      bus.addRunEvent(runId, 'tool', describeTool(part.name, part.input), JSON.stringify(part.input, null, 2));
+      stored = true;
+    } else if (event.type === 'user' && part.type === 'tool_result' && part.is_error) {
+      const text = typeof part.content === 'string' ? part.content : (part.content ?? []).map((c: any) => c.text ?? '').join('\n');
+      bus.addRunEvent(runId, 'tool_error', clip(text.split('\n')[0] || 'La herramienta falló', 300), text);
+      stored = true;
+    }
+  }
+  return stored;
+}

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Runs Foreman with Node 22.18+ (it needs node:sqlite and TypeScript type stripping).
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+node_ok() {
+  "$1" -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 18) ? 0 : 1)' 2>/dev/null
+}
+
+# AGENT_BUS_NODE: its name before Foreman.
+node_bin="${FOREMAN_NODE:-${AGENT_BUS_NODE:-}}"
+if [[ -z "$node_bin" ]]; then
+  if command -v node >/dev/null && node_ok node; then
+    node_bin=node
+  else
+    for candidate in $(ls -d "${NVM_DIR:-$HOME/.nvm}"/versions/node/v* 2>/dev/null | sort -rV); do
+      if node_ok "$candidate/bin/node"; then node_bin="$candidate/bin/node"; break; fi
+    done
+  fi
+fi
+if [[ -z "$node_bin" ]]; then
+  echo "foreman necesita Node 22.18 o superior (o FOREMAN_NODE=/ruta/a/node)" >&2
+  exit 1
+fi
+
+if [[ "${1:-}" == "test" ]]; then
+  exec "$node_bin" --disable-warning=ExperimentalWarning --test "$here"/test/*.test.ts
+fi
+exec "$node_bin" --disable-warning=ExperimentalWarning "$here/src/cli.ts" "$@"

@@ -1,0 +1,137 @@
+#!/usr/bin/env node
+// Stands in for `claude -p` in tests: talks to the Foreman MCP server it was given,
+// like a real agent would, following a script picked by agent id.
+import { spawn } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+
+const args = process.argv.slice(2);
+const AGENT = process.env.FOREMAN_AGENT;
+const TICKET = process.env.FOREMAN_TICKET;
+const flag = (name) => args[args.indexOf(name) + 1];
+const prompt = await new Promise((resolve) => {
+  let s = '';
+  process.stdin.on('data', (d) => (s += d)).on('end', () => resolve(s));
+});
+if (process.env.FAKE_CLAUDE_LOG) {
+  // The values of a variadic flag: everything up to the next flag.
+  const list = (name) => {
+    const i = args.indexOf(name);
+    if (i < 0) return [];
+    const end = args.findIndex((a, k) => k > i && a.startsWith('--'));
+    return args.slice(i + 1, end < 0 ? undefined : end);
+  };
+  appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({
+    agent: AGENT,
+    compactAt: process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE ?? null,
+    resume: args.includes('--resume') ? flag('--resume') : null,
+    allowed: list('--allowedTools'),
+    disallowed: list('--disallowedTools'),
+    system: args.includes('--append-system-prompt') ? flag('--append-system-prompt') : '',
+    prompt,
+  }) + '\n');
+}
+
+// «Nuevo proyecto»: no bus tools; asks, then proposes (badly once, if told to).
+if (args.includes('foreman nuevo proyecto')) {
+  const team = (planner) => ({
+    name: 'Mi app',
+    summary: 'Una app de prueba.',
+    planners: [planner],
+    agents: [
+      { id: 'dev', name: 'Desarrollo', description: 'Hace el código', owns: ['src/**'], prompt: 'Eres dev.' },
+      { id: 'qa', name: 'Calidad', description: 'Revisa', prompt: 'Eres qa.' },
+    ],
+    guide: '# Guía\n\nQuién es quién.',
+  });
+  const block = (p) => '\n\n```foreman-propuesta\n' + JSON.stringify(p) + '\n```\n';
+  const result = prompt.includes('El panel no puede usar')
+    ? `Corregida.${block(team('dev'))}`
+    : prompt.includes('mal')
+      ? `Te propongo esto.${block(team('nadie'))}`
+      : `Hola. Cwd ${process.cwd()}. ¿Qué quieres construir?`;
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-setup' }));
+  console.log(JSON.stringify({ type: 'result', is_error: false, result, session_id: 'sess-setup' }));
+  process.exit(0);
+}
+
+// A one-off question (askClaude): no bus, one answer.
+if (!args.includes('--mcp-config')) {
+  const windows = { five_hour: { utilization: 0.3, resetsAt: 1793238000, status: 'allowed' } };
+  console.log(JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: windows } }));
+  const answer = prompt.includes('Explícale este ticket') ? `**Qué se pidió**\nResumen de: ${prompt.match(/## Qué\n(.*)/)?.[1]}` : 'ok';
+  console.log(JSON.stringify({ type: 'result', is_error: false, result: answer }));
+  process.exit(0);
+}
+
+// Starts its session and then hangs, like a run stuck on a command.
+if (AGENT?.startsWith('hang')) {
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', model: 'fake', session_id: `sess-hang-${TICKET}` }));
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+}
+
+// Its only server: «foreman», or «agent-bus» in a project with an agent-bus.json.
+const [[serverName, server]] = Object.entries(JSON.parse(flag('--mcp-config')).mcpServers);
+const mcp = spawn(server.command, server.args, { env: { ...process.env, ...server.env }, stdio: ['pipe', 'pipe', 'inherit'] });
+let buffer = '';
+const pending = new Map();
+mcp.stdout.on('data', (d) => {
+  buffer += d;
+  let i;
+  while ((i = buffer.indexOf('\n')) >= 0) {
+    const msg = JSON.parse(buffer.slice(0, i));
+    buffer = buffer.slice(i + 1);
+    pending.get(msg.id)?.(msg);
+  }
+});
+let nextId = 1;
+const rpc = (method, params) =>
+  new Promise((resolve) => {
+    const id = nextId++;
+    pending.set(id, resolve);
+    mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  });
+const call = async (name, args) => (await rpc('tools/call', { name, arguments: args })).result;
+
+await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake', version: '0' } });
+
+const agent = AGENT;
+let result = 'ok';
+if (!TICKET) {
+  // The panel's chat: no ticket, answers in text, may open tickets as a planner.
+  const opened = prompt.includes('abre') ? (await call('create_ticket', { to: 'b', title: 'Desde el chat', why: 'Lo pide la persona' })).content[0].text : '';
+  result = `Recibido: ${prompt}${opened ? `\n${opened}` : ''}`;
+} else if (agent === 'a' && prompt.includes('Tienes un ticket nuevo')) {
+  result = (await call('create_ticket', { to: 'b', title: 'Sub', why: 'Lo necesita a', done_when: ['Está hecho'] })).content[0].text;
+} else if (agent === 'a') {
+  result = (await call('complete', { summary: 'a terminado con ayuda de b' })).content[0].text;
+} else if (agent === 'b') {
+  result = (await call('complete', { summary: 'hecho por b', files: ['src/b.ts'], verified: 'tests verdes' })).content[0].text;
+} else if (agent === 'asker') {
+  result = (await call('ask_human', { question: '¿Sí o no?', options: ['Sí', 'No'] })).content[0].text;
+} else if (agent === 'deploy') {
+  const tools = (await rpc('tools/list', {})).result.tools.map((t) => t.name);
+  if (tools.includes('step')) {
+    await call('step', { title: 'Comprobaciones', status: 'running' });
+    await call('step', { title: 'Comprobaciones', status: 'done', detail: 'check ✓' });
+    result = (await call('complete', { summary: 'Desplegado', changes: ['Facetas de color', 'Arreglo del buscador'] })).content[0].text;
+  } else {
+    result = (await call('complete', { summary: 'Preparado', docs: 'ninguno' })).content[0].text;
+  }
+} else if (agent === 'idle') {
+  result = 'No he hecho nada';
+}
+mcp.kill();
+
+const ticket = TICKET;
+// stream-json, as `claude -p --output-format stream-json --verbose` prints it.
+console.log(JSON.stringify({ type: 'system', subtype: 'init', model: 'fake' }));
+console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Voy a ello' }, { type: 'tool_use', name: 'Read', input: { file_path: 'PLAN.md' } }] } }));
+console.log(JSON.stringify({ type: 'assistant', message: { content: [
+  { type: 'tool_use', name: 'Edit', input: { file_path: `${process.cwd()}/src/${agent}.ts` } },
+  { type: 'tool_use', name: 'Bash', input: { command: 'npm test' } },
+  { type: 'tool_use', name: `mcp__${serverName}__complete`, input: { summary: 'x' } },
+] } }));
+const windows = { five_hour: { utilization: 0.42, resetsAt: 1793238000, status: 'allowed' }, seven_day: { utilization: 0.08, resetsAt: 1793775600, status: 'allowed' } };
+console.log(JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: windows } }));
+console.log(JSON.stringify({ type: 'result', is_error: false, result, session_id: `sess-${agent}-${ticket ?? 'chat'}`, total_cost_usd: 0.01 }));

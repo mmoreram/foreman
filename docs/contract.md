@@ -1,0 +1,193 @@
+# Contrato de Foreman Crew
+
+Cómo se piden trabajo los agentes sin que la persona tenga que pasar los mensajes. Es la referencia común de los agentes de **todos los proyectos** que usan Foreman. Lo propio de cada proyecto (quién es quién, de quién es cada ruta, sus reglas) va en su guía, la que apunta `guide` en su `foreman.json`; Foreman se la indica a cada agente.
+
+El uso de Foreman (arrancar, límites, panel, varios proyectos) está en su [README](../README.md).
+
+## Quién participa
+
+Los agentes del proyecto están en su `foreman.json`; `list_agents` los devuelve con lo que hace cada uno y las rutas que son suyas. `human` es la persona: decide, aprueba y lanza lo irreversible.
+
+## Quién abre tickets
+
+| Quién | Qué tickets puede abrir |
+|---|---|
+| **La persona** | Cualquiera. |
+| **Los planificadores** (`planners`) | Tickets nuevos, cuando la persona se lo pide (en el Chat del panel o en una sesión interactiva). También subtickets de lo que estén haciendo, y programaciones del autopilot. |
+| **El resto de agentes** | Solo **dependencias** del ticket que están haciendo: subtickets de un ticket suyo en `doing`. Nada por iniciativa propia. |
+
+Si un agente ve algo que habría que hacer y no es una dependencia de su ticket, lo apunta en el `pending` de su cierre. La persona y los planificadores deciden si se convierte en ticket. Foreman hace cumplir estas reglas: rechaza los tickets que no las siguen.
+
+### Tareas de TODO.md
+
+Si el proyecto tiene una lista de tareas (`todoFile`, por defecto `TODO.md`), la persona puede pedir una desde el panel (vista TODO). Eso abre un ticket enlazado a la tarea, que lo dice en su sección «TODO.md».
+
+- **No marques la casilla a mano:** al cerrar con `complete` (outcome `done`), Foreman la marca.
+- Si cambias el texto de una tarea que ya está pedida, Foreman no podrá marcarla y lo avisará en el ticket.
+
+## A quién le toca
+
+Cada agente declara en `foreman.json` (`owns`) las rutas del repo que son suyas. Si una ruta encaja con varias, gana el patrón más específico.
+
+1. **Si el trabajo toca ficheros**, pregunta con `who_owns`. La respuesta es determinista.
+2. **Si no** (una decisión, un texto, una revisión), elige por las descripciones de `list_agents`.
+3. **Si te llega un ticket que no es tuyo**, no lo hagas: pásalo con `reassign` al agente correcto. Si un ticket se reasigna más de `maxReassigns` veces, va a la persona para que decida.
+
+`create_ticket` avisa cuando el ticket menciona rutas de otro agente distinto del destinatario.
+
+## Cómo se conecta un agente
+
+Las herramientas de Foreman Crew son un servidor MCP llamado `foreman`: aparecen como `mcp__foreman__<nombre>`. En los proyectos que todavía usan `agent-bus.json` (de antes de que Foreman tuviera nombre), el servidor se llama `agent-bus` y las herramientas, `mcp__agent-bus__<nombre>`; funcionan igual.
+
+- **Si te ha despertado el dispatcher**, ya estás conectado: tu identidad y tu ticket vienen en el entorno. No pases `as` ni `ticket_id` salvo para actuar sobre otro ticket.
+- **En el Chat del panel** hablas con la persona fuera de los tickets: tu respuesta es el texto final de tu turno.
+- **En una sesión interactiva**, el servidor está en el `.mcp.json` del proyecto (`<carpeta de Foreman>/bin/foreman mcp --config <foreman.json>`). Como no hay identidad en el entorno, pasa siempre `as` con tu id. Ahí **sí** lees tickets y escribes en ellos; **no** trabajas tickets asignados a tu rol, porque de eso se encarga la instancia que lanza el dispatcher y los dos pisaríais el mismo ticket.
+
+## Ciclo de un ticket
+
+| Estado | Columna del panel | Significa |
+|---|---|---|
+| `backlog` | Backlog | Creado. El dispatcher despertará a su dueño. |
+| `doing` | Doing | Su dueño lo está trabajando, o espera a un subticket (`awaiting: children`) o a quien lo pidió (`awaiting: requester`). |
+| `waiting` | Esperando a ti | Espera a la persona. |
+| `done` | Done | Cerrado: `outcome` es `done`, `failed` o `cancelled`. |
+
+- Un ticket que abre un agente mientras trabaja otro es su **subticket**. Cuando el subticket se cierra, su resultado se escribe en el padre, y el dueño del padre se despierta cuando ya no quedan subtickets abiertos.
+- **Despertar** quiere decir que el dispatcher vuelve a ejecutar al dueño en la misma sesión (`--resume`) y le pasa solo los mensajes nuevos.
+
+## Herramientas
+
+| Herramienta | Parámetros | Efecto |
+|---|---|---|
+| `list_agents` | — | Ids, nombres, responsabilidades y rutas de cada agente. |
+| `who_owns` | `paths` | De qué agente es cada ruta, y por qué patrón. |
+| `get_ticket` | `ticket_id?` | Petición, conversación y subtickets. Por defecto, el tuyo. |
+| `list_tickets` | `status?`, `owner?` | Los 50 más recientes. |
+| `create_ticket` | `to`, `title`, `why`, `done_when?`, `context?`, `limits?`, `notes?`, `priority?`, `images?`, `parent_id?` | Abre un ticket con el estándar de abajo. Desde el dispatcher siempre es un subticket del tuyo. En una sesión interactiva, `parent_id` dice de qué ticket es dependencia. Sin padre, solo si eres planificador (ver *Quién abre tickets*). |
+| `reply` | `body`, `images?`, `ticket_id?` | Nota en un ticket. Si lo escribe alguien distinto del dueño, el dueño se despierta. Se usa también para responder a `ask_requester`. |
+| `ask_human` | `question`, `options?`, `images?`, `ticket_id?` | Pasa el ticket a `waiting` con tu pregunta. Las `options` aparecen como botones en el panel; si la persona escribe además un texto, te llega la opción y el texto debajo. Para pedir que apruebe algo que se ve, adjúntalo con `images`. |
+| `ask_requester` | `question`, `images?`, `ticket_id?` | Pregunta al agente que te abrió el ticket y lo despierta. Si te lo abrió la persona, equivale a `ask_human`. |
+| `reassign` | `to`, `reason`, `ticket_id?` | Pasa tu ticket al agente al que pertenece. Empieza de cero con él. |
+| `complete` | `summary`, `files?`, `verified?`, `pending?`, `docs?`, `changes?`, `images?`, `outcome?` (`done`, `failed`), `ticket_id?` | Cierra tu ticket con el estándar de cierre. Llega a quien lo pidió, con sus imágenes. `docs` solo existe si el proyecto tiene agente de documentación, y es obligatorio al cerrar como `done` un ticket sin padre (ver *Estándar de cierre*), salvo en un deploy. `changes` solo existe en los deploys y es obligatorio al cerrarlos como `done`: la lista de novedades. |
+| `step` | `title`, `status` (`running`, `done`, `failed`, `skipped`), `detail?` | Solo en un deploy. Marca el paso en el que estás para que la persona lo siga en directo en el panel. |
+| `schedule_ticket` | `to`, `title`, `why`, `context?`, `done_when?`, `limits?`, `notes?`, `priority?`, `images?`, `preview?`, `at?` o `repeat?`, `starts_on?`, `ends_on?`, `skip_if_open?`, `catch_up?` | Solo planificadores. Programa un ticket (ver *Autopilot*). Devuelve las próximas 3 ocurrencias. |
+| `list_schedules` | `include_finished?` | Solo planificadores. Las programaciones, con su regla, la próxima ocurrencia, su último ticket, y sus `images` (ruta original y copia) y `preview` si los tienen. |
+| `update_schedule` | `id`, cualquier campo de `schedule_ticket`, `paused?` | Solo planificadores. Cambia lo que pases; `paused` pausa o reanuda. No se reanuda lo que pausó la persona. `images` sustituye a las anteriores (`[]` las quita) y `preview: ""` quita la vista previa. |
+| `delete_schedule` | `id`, `reason` | Solo planificadores. Deja de abrir tickets; su historial y sus tickets se quedan. |
+| `loop_decide` | `decision` (`work`, `wait`, `done`), `reason`, `tickets?`, `wait_minutes?` | Solo en un turno del loop, y es la única forma de cerrarlo (ver *Loop*). |
+
+Solo el dueño de un ticket puede preguntar con él o cerrarlo. Solo su dueño y quien lo pidió pueden escribir en él.
+
+## Reglas
+
+1. **Termina cada turno con el ticket en un estado claro:** `complete`, `ask_human`, `ask_requester` o un `create_ticket` del que esperas el resultado. Si terminas sin hacer nada de esto, el ticket vuelve a la persona como bloqueado.
+2. **No esperes ni consultes en bucle.** Termina tu turno: te despertarán.
+3. **Cada uno lo suyo.** Lo que sea de otro rol se pide con `create_ticket`, nunca se hace (ver *A quién le toca*). Solo se piden dependencias del trabajo en curso (ver *Quién abre tickets*).
+4. **Lo irreversible o hacia fuera pasa por la persona** con `ask_human`: deploy, publicar, `git push`, borrar datos, tocar sistemas reales. Si lo que tiene que aprobar se ve (una imagen, un diseño, un post), va en `images` y las respuestas en `options`. Sin supervisión están bloqueados los comandos de `defaults.disallowedTools` (como `git push` o el deploy). La única excepción: un deploy que la persona lanza y confirma desde la pestaña Deploy del panel, para el agente de deploy y solo los comandos del objetivo elegido.
+5. **El repositorio es compartido.** Toca solo lo que el ticket necesita y no reformatees ficheros ajenos.
+6. **Las reglas del proyecto también cuentan:** las de su guía (`guide`), si la tiene.
+
+## Estándar de un ticket
+
+El agente que lo recibe no ve tu conversación: solo ve el ticket. Por eso todos los tickets tienen las mismas partes, y Foreman rechaza los que no traen las obligatorias. Todas admiten Markdown.
+
+| Parte | Campo | Obligatoria | Qué va |
+|---|---|---|---|
+| **Qué** | `title` | Sí | La tarea en una línea, empezando por un verbo: «Mostrar las facetas de color como muestras». |
+| **Para quién** | `to` | Sí | El id del agente (ver *A quién le toca*). Quién lo pide lo pone Foreman. |
+| **Por qué** | `why` | Sí | El problema o el objetivo, y para qué servirá. |
+| **Contexto** | `context` | No | Lo que ya existe y puede usar: rutas, funciones, datos, decisiones tomadas. |
+| **Hecho cuando** | `done_when` | No | Criterios comprobables, uno por elemento: «`state.ts` expone `colorFacets`», «tests del widget en verde». Ponlos cuando haya algo concreto que comprobar. Sin ellos, el ticket está hecho cuando esté hecho lo que pide. |
+| **Límites** | `limits` | No | Lo que no debe tocar ni hacer. |
+| **Comentarios** | `notes` | No | Cualquier otra cosa útil. |
+| **Prioridad** | `priority` | No | `alta`, `normal` (por defecto) o `baja`. El dispatcher atiende antes las altas. |
+| **Imágenes** | `images` | No | Desde el panel, las que adjunta la persona; desde un agente, rutas del repo (ver *Imágenes*). El ticket las lista en orden con su ruta absoluta: ábrelas con `Read` antes de empezar. |
+
+Un ejemplo:
+
+```
+to: frontend
+title: Pintar las facetas de color como muestras
+why: Los compradores eligen color mirando, no leyendo. Hoy se ve una lista de nombres.
+context: `state.ts` ya expone `colorFacets` con `hex` y `label` (ticket #12).
+done_when:
+  - Las facetas de color se ven como círculos con su color
+  - El nombre aparece al pasar por encima y lo lee un lector de pantalla
+limits: No tocar `state.ts` ni `search-handler.ts`.
+```
+
+
+## Loop
+
+La persona puede dejar a un proyecto un **encargo**: un objetivo («Termina la fase 2 de PLAN.md»), cuándo está cumplido y sus límites. Foreman lo persigue solo, con un presupuesto. Diseño completo en `specs/loop.md` de Foreman.
+
+- **Cuándo se trabaja lo decide el código, no tú:** abre un turno solo si queda presupuesto en la ventana de 5 h (por defecto, hasta el 60 %), si el uso de la semana va al ritmo de los días que han pasado, si no queda abierto ningún ticket del turno anterior y si han pasado al menos 15 minutos.
+- **El turno** es un ticket de prioridad alta para el agente del loop (`loopAgent`; por defecto, el primer planificador), titulado «Turno del loop · …». Trae el encargo, la cuota, los turnos anteriores, los tickets que ha abierto el loop y lo que hay abierto en el tablero.
+- **Qué haces en un turno:** investiga lo que necesites para decidir (el repo, TODO.md, las especificaciones), pero no hagas el trabajo ahí. Ciérralo con `loop_decide`:
+  - `work`: abre de 1 a los tickets por turno del encargo (3 por defecto), con el estándar de ticket y a quien le toca. Mejor tickets que se cierren en una ejecución. El siguiente turno llega cuando se cierren todos.
+  - `wait`: ahora no toca nada; vuelve a mirar en `wait_minutes` (de 15 a 1440; por defecto, 60).
+  - `done`: el encargo está cumplido. `reason` es el resumen para la persona, y el loop se apaga.
+- **Si necesitas a la persona**, usa `ask_human` en el turno: el loop espera a que conteste.
+- `complete` no cierra un turno, y el loop nunca despliega ni abre tickets al agente de deploy.
+- **Frenos:** Foreman pausa el loop si 3 tickets suyos seguidos fallan, si 3 turnos de trabajo seguidos no cierran bien ningún ticket o si se abre un ticket para arreglar un deploy.
+- **Los tickets de trabajo** son tickets normales, de parte del agente del loop: se hacen y se cierran como cualquier otro.
+
+## Especificaciones
+
+Lo que un agente define para que otro lo construya (un diseño, un formato, una API, un flujo) va en un fichero de especificación, no solo en el ticket: el ticket se cierra y la especificación queda.
+
+- **Dónde:** en las carpetas de `specs` de la configuración del proyecto (por defecto, `docs/` si existe). Valen subcarpetas.
+- **Formato:** un `.md` por tema, con un nombre corto en minúsculas (`feed-format.md`) y un título `# ` en la primera línea. El título es lo que sale en la lista del panel; sin él, sale el nombre del fichero.
+- **En los tickets:** cita la especificación por su ruta desde la raíz del proyecto en `context` («Sigue `docs/feed-format.md`»). Si el ticket la cambia, dilo en el cierre.
+- **Enlaces:** entre especificaciones, con rutas relativas (`[formato](feed-format.md)`); en el panel se abren en el mismo visor.
+- **La persona** las lee en la pestaña Specs: la lista a la izquierda y el documento a la derecha.
+
+## Estándar de cierre
+
+Al cerrar con `complete`, quien te pidió el ticket continúa a partir de lo que escribas:
+
+| Parte | Campo | Qué va |
+|---|---|---|
+| **Resumen** | `summary` | Qué se ha hecho, en pocas frases. Obligatorio. |
+| **Ficheros** | `files` | Los ficheros creados o cambiados. |
+| **Comprobado** | `verified` | Tests, typecheck o pruebas a mano, y su resultado. |
+| **Pendiente** | `pending` | Lo que queda, o lo que tiene que hacer otro. |
+| **Para la documentación** | `docs` | Qué cambia para quien usa el producto (`docsAudience`), o `"ninguno"`. Solo en los proyectos con agente de documentación (`docsAgent`), y obligatorio al cerrar como `done` un ticket sin padre. |
+| **Imágenes** | `images` | Lo que has hecho, si se ve: rutas del repo, en orden. Llegan a quien lo pidió. |
+
+Si no se pudo hacer, cierra con `outcome: "failed"` y explica por qué en el resumen.
+
+### El campo `docs`
+
+Solo en los proyectos con agente de documentación (`docsAgent` en su `foreman.json`; por defecto, el agente que se llame `docs`). Así la documentación no se queda vieja sin que nadie tenga que acordarse de avisar:
+
+- **Cuándo es obligatorio:** al cerrar con `outcome: "done"` un ticket **sin padre**, salvo los del propio agente de documentación y los deploys. Los subtickets no lo piden: lo dice el ticket raíz. Si falta, Foreman rechaza el cierre y explica qué poner.
+- **Qué va:** en una o dos frases, qué cambia para quien usa el producto (`docsAudience`): lo que ven, instalan o configuran. Si no cambia nada que vean (un refactor, un test, una herramienta interna), escribe `"ninguno"`.
+- **Qué pasa después:** con un texto que no sea `"ninguno"`, Foreman abre solo un ticket al agente de documentación, de prioridad `baja`, con el texto, el resumen, los ficheros y el número del ticket de origen. No es un subticket: el de origen se cierra igual.
+
+## Imágenes
+
+Un agente adjunta imágenes con `images` en `create_ticket`, `reply`, `ask_human`, `ask_requester` y `complete`: una lista de rutas del repo, relativas a la raíz, **en el orden en que deben verse**. Los planificadores también se las ponen a una programación con `schedule_ticket` y `update_schedule` (ver *Autopilot*).
+
+- **Se copian al enviarlas.** Foreman guarda una copia en `.foreman/attachments/<ticket>/`, así que la persona ve y aprueba exactamente esa versión aunque luego cambie el fichero. Quien las recibe ve en el ticket la ruta de cada copia y la original, y las abre con `Read`.
+- **Límites:** PNG, JPEG, GIF o WebP, reconocidos por su contenido, nunca SVG. Hasta 5 MB cada una, `limits.maxImagesPerMessage` por mensaje (10 por defecto, como mucho 20) y 200 MB por ticket.
+- **Solo del repo:** la ruta, después de resolver los enlaces, tiene que quedar dentro de la raíz y fuera de `.git` y `.foreman`. Si una falla, no se envía nada y el error dice cuál y por qué.
+- **En el panel:** salen numeradas bajo el mensaje y se abren a pantalla completa. Si el ticket espera a la persona, la pregunta con sus imágenes va arriba del detalle, y la primera se ve en la tarjeta del tablero.
+
+## Autopilot
+
+Los planificadores programan tickets con `schedule_ticket`: Foreman los abre solo, de su parte, a su hora. Solo cuando la persona lo pide; antes, `list_schedules` para no duplicar.
+
+- **Cuándo:** `at` para una vez (`"YYYY-MM-DDTHH:mm"`) o `repeat` para una regla: `{ freq: daily | weekly | monthly, every?, weekdays?, month_days?, times }`. Por ejemplo, tres veces por semana: `{"freq": "weekly", "weekdays": ["mon", "wed", "fri"], "times": ["09:00"]}`. `month_days` admite `-1`, el último día. `starts_on` y `ends_on` acotan la regla.
+- **Zona horaria:** la de `timezone` en la configuración del proyecto (por defecto, la del sistema). Las horas son de reloj: las 9:00 siguen siendo las 9:00 después del cambio de hora.
+- **El ticket:** lleva la fecha de la ocurrencia en el título («Planifica la semana · lun 3 nov») y un apartado **Programado** con la regla y la fecha. Trabaja para esa fecha.
+- **Vista previa:** dos campos opcionales para que la persona vea qué hay detrás de cada programación sin abrirla. Sin ellos, todo funciona como siempre.
+  - `images`: rutas del repo, en orden, con las mismas reglas y límites que `images` en `create_ticket` (ver *Imágenes*): como mucho `limits.maxImagesPerMessage`. Foreman las copia **al programar** en `.foreman/attachments/schedules/<id>/`, así que lo que se ve es lo que se programó aunque luego cambie el fichero. Con `update_schedule`, unas `images` nuevas se copian otra vez y sustituyen a las anteriores; `[]` las quita.
+  - `preview`: Markdown corto, como mucho **2.000 caracteres**, que dice qué abrirá cada ocurrencia. `""` lo quita.
+  - Cada ticket que abre la programación lleva sus imágenes adjuntas (una copia propia, en su orden) y el `preview` dentro de su apartado **Programado**.
+  - En el panel, la miniatura de la primera imagen sale en la lista y en el calendario, y el detalle de la programación enseña todas las imágenes y el `preview`.
+- **Duplicados:** con `skip_if_open` (por defecto), si el ticket anterior de la misma programación sigue abierto, la ocurrencia se salta y se anota en ese ticket. Para tareas independientes entre sí, `skip_if_open: false`.
+- **Bus parado o proyecto en pausa:** no se abre nada. Al volver, con `catch_up: "once"` (por defecto) se abre **un** ticket si la última ocurrencia perdida es de hace menos de `limits.scheduleCatchUpHours` (12 h); si no, se saltan todas. Con `catch_up: "skip"`, solo si llega con menos de 10 minutos de retraso.
+- **Cuota:** abrir un ticket no gasta cuota; si el plan está al límite, el ticket espera en Backlog como cualquier otro.
+- **Límites:** `limits.maxSchedules` (20) programaciones por proyecto y `limits.maxScheduledPerDay` (24) tickets programados al día; lo que pase del límite se salta y avisa en el panel.
+- **La persona** las ve en la pestaña Autopilot, como lista o como calendario por semana o por mes. El calendario calcula las ocurrencias con la misma regla que el autopilot; las pasadas salen con su resultado del historial, y las de una programación en pausa, atenuadas. Desde el detalle de cada programación puede pausarla, reanudarla, lanzarla ya o borrarla. Un agente no puede reanudar una programación que pausó la persona.

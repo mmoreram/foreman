@@ -1,0 +1,20 @@
+{
+  "name": "foreman",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Foreman: equipos de agentes de Claude Code que se piden trabajo con tickets. Foreman Board es el panel; Foreman Crew, los agentes.",
+  "scripts": {
+    "start": "bin/foreman serve",
+    "test": "bin/foreman test",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "esbuild": "0.19.12",
+    "preact": "10.22.0"
+  },
+  "devDependencies": {
+    "typescript": "5.4.5",
+    "@types/node": "18.19.31"
+  }
+}

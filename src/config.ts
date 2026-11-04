@@ -1,0 +1,246 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
+
+export type AgentConfig = {
+  id: string;
+  name: string;
+  description: string;
+  /** Working directory, relative to the config file. */
+  cwd: string;
+  /** Role instructions appended to Claude Code's system prompt. */
+  prompt: string;
+  /** Colour that identifies the agent in the panel (CSS colour). Defaults to one from PALETTE. */
+  color?: string;
+  /** Repo paths this agent owns, as globs relative to the root (`**`, `*`). The most specific match wins. */
+  owns?: string[];
+  /** Agent ids this agent may open tickets for. `["*"]` means all. */
+  canMessage: string[];
+  model?: string;
+  permissionMode?: 'acceptEdits' | 'auto' | 'bypassPermissions' | 'manual' | 'dontAsk' | 'plan';
+  allowedTools?: string[];
+  disallowedTools?: string[];
+};
+
+export type Limits = {
+  /** Agent runs at the same time. Agents share the repo, so 1 is the safe default. */
+  maxConcurrentRuns: number;
+  /** How deep a chain of tickets can go (human → A → B is depth 1). */
+  maxDepth: number;
+  /** Open subtickets one ticket can have. */
+  maxOpenChildren: number;
+  /** Runs on one ticket before it goes back to the human. */
+  maxRunsPerTicket: number;
+  /** Times a ticket can be passed on with `reassign` before it goes to the human. */
+  maxReassigns: number;
+  /** Runs started in the last 60 minutes (rolling); above it the dispatcher waits. Null: no limit. */
+  maxRunsPerHour: number | null;
+  /**
+   * Brake for a single run, passed as --max-budget-usd. With a Claude subscription nothing is
+   * billed: it's Claude Code's API-price estimate, used here only to stop a runaway run.
+   */
+  maxBudgetPerRunUsd: number;
+  runTimeoutMinutes: number;
+  /** Minutes without any output from the run before it counts as stuck and is cut. */
+  stallMinutes: number;
+  /**
+   * Runs cut in a row (timeout or stuck) that are retried on their own, resuming the session.
+   * Past it, the ticket goes to the human.
+   */
+  maxTimeoutRetries: number;
+  /**
+   * Context use (%) at which a run compacts its conversation, via CLAUDE_AUTOCOMPACT_PCT_OVERRIDE.
+   * Long tickets resume the same session, so this keeps them from filling the window. Null: Claude Code's default.
+   */
+  compactAtPercent: number | null;
+  /**
+   * Plan usage (%) of the 5-hour or the weekly window at which no new runs start, until that
+   * window resets. Runs already going finish. Null: never.
+   */
+  pauseAtQuotaPercent: number | null;
+  /** Like runTimeoutMinutes, for deploy runs: checks, build and upload take longer than a normal ticket. */
+  deployTimeoutMinutes: number;
+  /** Autopilot schedules, active or paused, per project. */
+  maxSchedules: number;
+  /** Tickets the autopilot opens per day (project's local day), all schedules together. */
+  maxScheduledPerDay: number;
+  /** How late a missed occurrence can still open its ticket (catch_up "once"). */
+  scheduleCatchUpHours: number;
+  /** Images an agent can attach to one message, from 1 to MAX_AGENT_IMAGES. */
+  maxImagesPerMessage: number;
+};
+
+export type Config = {
+  /** The project's name in the panel. Defaults to the root folder's name. */
+  name: string;
+  /**
+   * The name of Foreman's MCP server for this project's agents, so its tools are mcp__<name>__*.
+   * «agent-bus» for a project configured with agent-bus.json (before Foreman had its name), so
+   * its guides and its agents' habits keep working; «foreman» otherwise.
+   */
+  mcpName: string;
+  /** Absolute directory of the config file; agent cwds resolve against it. */
+  root: string;
+  db: string;
+  port: number;
+  claudeBin: string;
+  /** Colour for the person in the panel. */
+  humanColor: string;
+  /**
+   * Agents that may open new top-level tickets, besides the person. Everyone else only opens
+   * subtickets: dependencies of a ticket of theirs that is in progress.
+   */
+  planners: string[];
+  /** The project's task list (absolute path). The panel shows it and closed tickets tick their item. */
+  todoFile: string;
+  /** The agent that runs the deploys you start from the panel's Deploy tab. */
+  deployAgent: string;
+  /**
+   * Who gets the ticket when a deploy fails on its checks or build (a code problem): it fixes it or
+   * hands it to whoever owns the code. By default, the first planner; null turns it off.
+   */
+  deployFixAgent: string | null;
+  /**
+   * The planner the loop wakes for its turns (see specs/loop.md). By default, the first planner;
+   * null takes the loop out of the project.
+   */
+  loopAgent: string | null;
+  /**
+   * The agent that documents what a closed root ticket changes for the product's users. With
+   * one, closing a root ticket as done asks for «docs» and opens it a ticket. Null: no such rule.
+   */
+  docsAgent: string | null;
+  /** Who reads that documentation, in the words the agents see («las tiendas que usan Tinysearch»). */
+  docsAudience: string;
+  /** The project's own guide for its agents (who is who, who owns what, its rules): absolute path, or null. */
+  guide: string | null;
+  /**
+   * Folders with the project's specs (absolute): the .md files agents write so others can build
+   * from them. The panel lists them in its Specs tab. By default, «docs» if the root has it.
+   */
+  specs: string[];
+  /** IANA zone for the autopilot's dates and times. */
+  timezone: string;
+  /** False: schedules never fire and the schedule tools refuse. */
+  autopilot: boolean;
+  defaults: Pick<AgentConfig, 'permissionMode' | 'allowedTools' | 'disallowedTools' | 'model'>;
+  limits: Limits;
+  agents: AgentConfig[];
+};
+
+const DEFAULT_LIMITS: Limits = {
+  maxConcurrentRuns: 1,
+  maxDepth: 3,
+  maxOpenChildren: 4,
+  maxRunsPerTicket: 5,
+  maxReassigns: 2,
+  maxRunsPerHour: null,
+  maxBudgetPerRunUsd: 3,
+  runTimeoutMinutes: 30,
+  stallMinutes: 10,
+  maxTimeoutRetries: 2,
+  compactAtPercent: 50,
+  pauseAtQuotaPercent: 90,
+  deployTimeoutMinutes: 60,
+  maxSchedules: 20,
+  maxScheduledPerDay: 24,
+  scheduleCatchUpHours: 12,
+  maxImagesPerMessage: 10,
+};
+
+/** The most images an agent can attach to one message: an Instagram carousel. */
+export const MAX_AGENT_IMAGES = 20;
+
+export const HUMAN = 'human';
+
+/** Distinct hues that read on light and dark backgrounds, for agents without a `color`. */
+const PALETTE = ['#3b6fd8', '#c2409a', '#7a55d6', '#e8590c', '#1f9e89', '#4f9a2f', '#c94f4f', '#2a9bc4'];
+
+/** The config file of a project, at its root. */
+export const CONFIG_FILE = 'foreman.json';
+/**
+ * The name it had before Foreman: projects that still use it keep everything as it was (their
+ * data in .agent-bus/, their tools as mcp__agent-bus__*).
+ */
+export const LEGACY_CONFIG_FILE = 'agent-bus.json';
+
+/** The config file in a folder: foreman.json, or agent-bus.json in an older project. Null if neither. */
+export function configIn(folder: string): string | null {
+  for (const name of [CONFIG_FILE, LEGACY_CONFIG_FILE]) if (existsSync(resolve(folder, name))) return resolve(folder, name);
+  return null;
+}
+
+export function loadConfig(path: string): Config {
+  const file = resolve(path);
+  return configFrom(JSON.parse(readFileSync(file, 'utf8')), file);
+}
+
+/** A config as if `raw` were the foreman.json at `file`: checks it and fills the defaults. */
+export function configFrom(raw: any, file: string): Config {
+  const root = resolve(dirname(file), raw.root ?? '.');
+  const legacy = basename(file) === LEGACY_CONFIG_FILE;
+  const agents: AgentConfig[] = (raw.agents ?? []).map((a: AgentConfig, i: number) => ({
+    ...a,
+    color: a.color ?? PALETTE[i % PALETTE.length],
+    cwd: resolve(root, a.cwd ?? '.'),
+    canMessage: a.canMessage ?? ['*'],
+  }));
+  const ids = new Set<string>();
+  for (const a of agents) {
+    if (!/^[a-z][a-z0-9-]*$/.test(a.id)) throw new Error(`agent id inválido: ${a.id}`);
+    if (a.id === HUMAN || ids.has(a.id)) throw new Error(`agent id duplicado o reservado: ${a.id}`);
+    ids.add(a.id);
+  }
+  for (const p of raw.planners ?? [])
+    if (!ids.has(p)) throw new Error(`planners: no existe el agente «${p}»`);
+  const docsAgent = raw.docsAgent === undefined ? (ids.has('docs') ? 'docs' : null) : raw.docsAgent;
+  if (docsAgent !== null && !ids.has(docsAgent)) throw new Error(`docsAgent: no existe el agente «${docsAgent}»`);
+  const deployFixAgent = raw.deployFixAgent === undefined ? (raw.planners?.[0] ?? null) : raw.deployFixAgent;
+  if (deployFixAgent !== null && !ids.has(deployFixAgent)) throw new Error(`deployFixAgent: no existe el agente «${deployFixAgent}»`);
+  const loopAgent = raw.loopAgent === undefined ? (raw.planners?.[0] ?? null) : raw.loopAgent;
+  if (loopAgent !== null && !(raw.planners ?? []).includes(loopAgent))
+    throw new Error(`loopAgent: «${loopAgent}» tiene que ser uno de los planners (abre tickets nuevos)`);
+  const timezone = raw.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  try {
+    new Intl.DateTimeFormat('es-ES', { timeZone: timezone });
+  } catch {
+    throw new Error(`timezone: zona horaria desconocida «${timezone}» (usa un nombre IANA, como Europe/Madrid)`);
+  }
+  const specs = raw.specs === undefined ? (existsSync(resolve(root, 'docs')) ? ['docs'] : []) : [raw.specs].flat();
+  if (!specs.every((d: unknown) => typeof d === 'string' && d.trim())) throw new Error('specs: pon una carpeta o una lista de carpetas');
+  const limits: Limits = { ...DEFAULT_LIMITS, ...raw.limits };
+  limits.maxImagesPerMessage = Math.min(MAX_AGENT_IMAGES, Math.max(1, Math.floor(limits.maxImagesPerMessage)));
+  return {
+    name: raw.name ?? basename(root),
+    mcpName: legacy ? 'agent-bus' : 'foreman',
+    root,
+    db: resolve(root, raw.db ?? `${legacy ? '.agent-bus' : '.foreman'}/bus.db`),
+    port: raw.port ?? 4477,
+    claudeBin: raw.claudeBin ?? 'claude',
+    humanColor: raw.humanColor ?? '#c99a06',
+    planners: raw.planners ?? [],
+    todoFile: resolve(root, raw.todoFile ?? 'TODO.md'),
+    deployAgent: raw.deployAgent ?? 'deploy',
+    deployFixAgent,
+    loopAgent,
+    docsAgent,
+    docsAudience: raw.docsAudience ?? 'quien usa el producto',
+    guide: raw.guide ? resolve(root, raw.guide) : null,
+    specs: [...new Set(specs.map((d: string) => resolve(root, d)))],
+    timezone,
+    autopilot: raw.autopilot ?? true,
+    defaults: raw.defaults ?? {},
+    limits,
+    agents,
+  };
+}
+
+/** A setting from the environment: FOREMAN_<name>, or AGENT_BUS_<name> as it was called before. */
+export function fromEnv(name: string): string | undefined {
+  return process.env[`FOREMAN_${name}`] ?? process.env[`AGENT_BUS_${name}`];
+}
+
+export function canMessage(config: Config, from: string, to: string): boolean {
+  if (from === HUMAN) return true;
+  const agent = config.agents.find((a) => a.id === from);
+  return !!agent && (agent.canMessage.includes('*') || agent.canMessage.includes(to));
+}
