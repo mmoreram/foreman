@@ -9,6 +9,7 @@ import { ticketLine } from './format.ts';
 import { serveMcp } from './mcp.ts';
 import { addProject, loadProjects, readRegistry, registryPath, removeProject } from './projects.ts';
 import { serve } from './server.ts';
+import { claudeLogin, LOGIN_HELP } from './dispatcher.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG = resolve(HERE, '..');
@@ -139,6 +140,10 @@ function setup() {
   if (claude.error || claude.status !== 0)
     fail('No encuentro «claude» en el PATH. Instala Claude Code (https://claude.com/claude-code), entra con tu cuenta (claude, y luego /login) y vuelve a ejecutar setup.');
   ok(`Claude Code ${claude.stdout.trim()}`);
+  // Foreman runs the terminal's claude: being logged in to the desktop app or an editor isn't enough.
+  const login = claudeLogin('claude');
+  if (login?.loggedIn === false) fail(LOGIN_HELP);
+  if (login) ok(login.authMethod === 'claude.ai' ? 'Sesión iniciada con tu cuenta de Claude' : `Sesión iniciada (${login.authMethod ?? 'otro método'}): si es una API key, las ejecuciones se cobran aparte en vez de gastar tu suscripción`);
   // The npm that comes with this Node, so dependencies match the Node that runs the bus.
   const npmBin = join(dirname(process.execPath), 'npm');
   const npm = existsSync(npmBin) ? npmBin : 'npm';

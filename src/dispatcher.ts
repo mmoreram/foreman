@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createWriteStream, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -63,6 +63,28 @@ Ahora trabajas en el ticket #${ticket.id}.`;
 }
 
 /** Commands a confirmed deploy may run without the permission check stopping it. */
+/** Claude Code's own words when it has no account to run with. */
+const NOT_LOGGED_IN = /not logged in|please run \/login/i;
+export const LOGIN_HELP =
+  'Claude Code no tiene la sesión iniciada en esta máquina. En una terminal, ejecuta «claude auth login» (o abre «claude» y escribe /login) con tu cuenta de Claude, y vuelve a intentarlo.';
+
+/** A failed run's reason, in words the person can act on when Claude Code isn't logged in. */
+export const runError = (text: string) => (NOT_LOGGED_IN.test(text) ? `${LOGIN_HELP} (${text.trim().slice(0, 200)})` : text);
+
+/**
+ * Whether Claude Code has an account to run with, from «claude auth status». Null when it can't
+ * tell (an older Claude Code without that command): then nothing is assumed.
+ */
+export function claudeLogin(claudeBin: string): { loggedIn: boolean; authMethod: string | null } | null {
+  const r = spawnSync(claudeBin, ['auth', 'status'], { encoding: 'utf8', timeout: 20_000 });
+  try {
+    const s = JSON.parse(r.stdout);
+    return typeof s.loggedIn === 'boolean' ? { loggedIn: s.loggedIn, authMethod: typeof s.authMethod === 'string' ? s.authMethod : null } : null;
+  } catch {
+    return null;
+  }
+}
+
 /** One of Foreman's own tools, under either of its server names (see Config.mcpName). */
 const FOREMAN_TOOL = /^mcp__(?:foreman|agent-bus)__(.+)$/;
 
@@ -288,7 +310,7 @@ export class Dispatcher {
       this.running.delete(run.id);
       onLine(pending);
       const ok = !cut && code === 0 && out && !out.is_error;
-      const error = cut ?? spawnError?.message ?? (ok ? null : out?.result || stderr.trim().slice(-2000) || `código de salida ${code}`);
+      const error = cut ?? spawnError?.message ?? (ok ? null : runError(out?.result || stderr.trim().slice(-2000) || `código de salida ${code}`));
       // A resumed session that fails may be gone; the next run starts fresh with the whole ticket.
       // A cut one is fine: the transcript is saved as it goes, so the retry carries on from there.
       const keepSession = ok || !!cut || !resuming;

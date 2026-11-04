@@ -5,6 +5,11 @@ import { spawn } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
+// «claude auth status»: logged in, unless the test says otherwise.
+if (args[0] === 'auth') {
+  console.log(JSON.stringify({ loggedIn: !process.env.FAKE_CLAUDE_LOGGED_OUT, authMethod: 'claude.ai' }));
+  process.exit(0);
+}
 const AGENT = process.env.FOREMAN_AGENT;
 const TICKET = process.env.FOREMAN_TICKET;
 const flag = (name) => args[args.indexOf(name) + 1];

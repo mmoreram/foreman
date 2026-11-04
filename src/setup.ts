@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BusError } from './bus.ts';
 import { CONFIG_FILE, configFrom, configIn, LEGACY_CONFIG_FILE } from './config.ts';
-import { describeTool } from './dispatcher.ts';
+import { claudeLogin, describeTool, LOGIN_HELP, runError } from './dispatcher.ts';
 import { addProject, registered } from './projects.ts';
 
 /** What Foreman sees in a folder before anything is written there. */
@@ -228,6 +228,8 @@ export class Setup {
     if (this.load()) throw new BusError('ya hay un proyecto a medias: termínalo o empieza de nuevo');
     const folder = this.inspect(input);
     if (folder.config) throw new BusError(`esa carpeta ya tiene ${basename(folder.config)}: añádela tal cual`);
+    // Better now than as the assistant's first answer.
+    if (claudeLogin(this.claudeBin)?.loggedIn === false) throw new BusError(LOGIN_HELP);
     this.save({ folder, messages: [], seen: 0, session: null, proposal: null, proposalError: null, startedAt: new Date().toISOString() });
     this.onChange();
     this.run(`La carpeta es ${folder.folder}. Empieza.`);
@@ -424,7 +426,7 @@ export class Setup {
       } else {
         const killed = !spawnError && code === null;
         if (!killed && s.session) s.session = null; // a resumed session that fails may be gone
-        const error = cut ?? (spawnError ? `no he podido lanzar ${this.claudeBin}: ${spawnError.message}` : killed ? 'Respuesta cancelada.' : out?.result || stderr.trim().slice(-1000) || `código de salida ${code}`);
+        const error = cut ?? (spawnError ? `no he podido lanzar ${this.claudeBin}: ${spawnError.message}` : killed ? 'Respuesta cancelada.' : runError(out?.result || stderr.trim().slice(-1000) || `código de salida ${code}`));
         this.push(s, { author: 'assistant', body: error, steps, error: true });
       }
       if (again) this.run(again, true);

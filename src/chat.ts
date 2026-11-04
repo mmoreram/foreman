@@ -3,7 +3,7 @@ import { createWriteStream, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { BusError, type Bus, type ChatMessage } from './bus.ts';
 import { HUMAN, type AgentConfig, type Config } from './config.ts';
-import { describeTool, runEnv } from './dispatcher.ts';
+import { describeTool, runEnv, runError } from './dispatcher.ts';
 
 export type ChatStatus = { agent: string; startedAt: string; steps: string[] } | null;
 
@@ -214,7 +214,7 @@ export class Chat {
       if (ok || killed || !session) {
         if (sessionId) this.bus.setChatSession(agent.id, sessionId);
       } else this.bus.setChatSession(agent.id, null);
-      const error = cut ?? spawnError?.message ?? (killed ? 'Respuesta cancelada.' : out?.result || stderr.trim().slice(-1000) || `código de salida ${code}`);
+      const error = cut ?? spawnError?.message ?? (killed ? 'Respuesta cancelada.' : runError(out?.result || stderr.trim().slice(-1000) || `código de salida ${code}`));
       if (!this.stopped)
         this.bus.addChat(
           ok && out.result.trim()

@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.ts';
+import { runError } from '../src/dispatcher.ts';
 import { readRegistry } from '../src/projects.ts';
 import { checkProposal, extractProposal, folderPath, inspectFolder, Setup } from '../src/setup.ts';
 
@@ -134,4 +135,17 @@ test('nuevo proyecto: una carpeta con foreman.json se añade tal cual, y se pued
   assert.equal(s.view(), null);
   s.start(empty);
   await until(() => !!s.view()?.messages.length && !s.view()!.running);
+});
+
+test('nuevo proyecto: sin sesión en Claude Code lo dice antes de empezar, y en palabras que se entienden', () => {
+  const { dir, s } = setup();
+  process.env.FAKE_CLAUDE_LOGGED_OUT = '1';
+  try {
+    assert.throws(() => s.start(join(dir, 'app')), /no tiene la sesión iniciada.*claude auth login/);
+    assert.equal(s.view(), null, 'no se empieza nada');
+  } finally {
+    delete process.env.FAKE_CLAUDE_LOGGED_OUT;
+  }
+  assert.match(runError('Not logged in · Please run /login'), /^Claude Code no tiene la sesión iniciada.*\(Not logged in · Please run \/login\)$/);
+  assert.equal(runError('otro fallo'), 'otro fallo');
 });

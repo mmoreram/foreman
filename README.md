@@ -16,7 +16,7 @@ El código vive aquí; cada proyecto guarda en su repo solo su configuración (`
 Necesitas:
 
 - **Node 22.18 o superior.** Si el del sistema es más viejo, instala uno con [nvm](https://github.com/nvm-sh/nvm) (`nvm install 22`): el lanzador lo encuentra solo, o lo toma de `FOREMAN_NODE`.
-- **Claude Code**, instalado y con tu cuenta: `claude` en el `PATH`, y haber entrado una vez (`claude` y luego `/login`). Los agentes usan tu suscripción, sin API key.
+- **Claude Code**, instalado y con tu cuenta: `claude` en el `PATH`, y haber entrado con él en la terminal (`claude auth login`, o abre `claude` y escribe `/login`). Compruébalo con `claude auth status`: tiene que decir `"loggedIn": true`. Tener la sesión abierta en la app de escritorio no basta, porque Foreman usa el `claude` de la terminal. Los agentes usan tu suscripción, sin API key.
 
 ```bash
 git clone <url-del-repo> foreman
