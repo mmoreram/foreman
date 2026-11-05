@@ -30,6 +30,7 @@ if (process.env.FAKE_CLAUDE_LOG) {
     mcp: args.includes('--mcp-config') ? JSON.parse(flag('--mcp-config')).mcpServers : null,
     compactAt: process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE ?? null,
     resume: args.includes('--resume') ? flag('--resume') : null,
+    model: args.includes('--model') ? flag('--model') : null,
     allowed: list('--allowedTools'),
     disallowed: list('--disallowedTools'),
     system: args.includes('--append-system-prompt') ? flag('--append-system-prompt') : '',
@@ -44,8 +45,8 @@ if (args.includes('foreman nuevo proyecto')) {
     summary: 'Una app de prueba.',
     planners: [planner],
     agents: [
-      { id: 'dev', name: 'Desarrollo', description: 'Hace el código', owns: ['src/**'], prompt: 'Eres dev.' },
-      { id: 'qa', name: 'Calidad', description: 'Revisa', prompt: 'Eres qa.' },
+      { id: 'dev', name: 'Desarrollo', description: 'Hace el código', owns: ['src/**'], prompt: 'Eres dev.', model: 'sonnet' },
+      { id: 'qa', name: 'Calidad', description: 'Revisa', prompt: 'Eres qa.', model: 'haiku' },
     ],
     guide: '# Guía\n\nQuién es quién.',
   });

@@ -8,6 +8,7 @@ import {
 } from './schedule.ts';
 import { checkAnswers, formatAnswers, normalizeForm, type Form, type FormAnswers } from './forms.ts';
 import { findTodo, markTodoDone, readTodo, type TodoRef } from './todo.ts';
+import { BUTTON_LIMITS, normalizeButton, type ButtonRun, type PanelButton } from './buttons.ts';
 import {
   budgetBlock, LOOP_DEFAULTS, LOOP_FAILURES_IN_A_ROW, LOOP_MIN_GAP_MS, LOOP_QUOTA_FRESH_MS, LOOP_STALLED_TURNS, LOOP_WAIT_DEFAULT_MIN, LOOP_WAIT_RANGE_MIN, weeklyPace,
   type Loop, type LoopGate, type LoopInput, type LoopTurn,
@@ -25,6 +26,10 @@ export type Awaiting = 'children' | 'requester' | 'human' | 'tickets' | 'task' |
  */
 export type DecisionMode = 'ask' | 'safe' | 'auto';
 export const DECISION_MODES: DecisionMode[] = ['ask', 'safe', 'auto'];
+/** The models the panel offers for an agent (Claude Code's aliases, always the latest of each). */
+export const MODELS = ['opus', 'sonnet', 'haiku'] as const;
+export type ModelChoice = (typeof MODELS)[number];
+export const DEFAULT_MODEL: ModelChoice = 'opus';
 export type MessageKind = 'note' | 'question' | 'answer' | 'result' | 'system' | 'step';
 export type Priority = 'alta' | 'normal' | 'baja';
 export const PRIORITIES: Priority[] = ['alta', 'normal', 'baja'];
@@ -1375,6 +1380,30 @@ export class Bus {
       .run(JSON.stringify(modes));
   }
 
+  /** The model chosen in the panel for each agent; those not in it use their config's. */
+  agentModels(): Record<string, ModelChoice> {
+    try {
+      return JSON.parse(this.setting('agentModels') ?? '{}');
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * What the agent runs with: the panel's choice, else its config's, else Opus (what Claude Code
+   * ran them with before there was a choice, so nothing changes until someone picks).
+   */
+  agentModel(agent: string): string {
+    const a = this.config.agents.find((x) => x.id === agent);
+    return this.agentModels()[agent] ?? a?.model ?? this.config.defaults.model ?? DEFAULT_MODEL;
+  }
+
+  setAgentModel(agent: string, model: string) {
+    this.assertAgent(agent);
+    if (!(MODELS as readonly string[]).includes(model)) throw new BusError(`modelo: ${MODELS.join(', ')}`);
+    this.setSetting('agentModels', JSON.stringify({ ...this.agentModels(), [agent]: model }));
+  }
+
   /** The chat with an agent, oldest first: the last `limit` messages. */
   chat(agent: string, limit = 300): ChatMessage[] {
     return this.db
@@ -1488,6 +1517,62 @@ export class Bus {
 
   private setSetting(key: string, value: string) {
     this.db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+  }
+
+  // ── Panel buttons ────────────────────────────────────────────────────
+
+  /** The top bar's buttons (see buttons.ts), in the order they were added. */
+  buttons(): PanelButton[] {
+    try {
+      return JSON.parse(this.setting('buttons') ?? '[]');
+    } catch {
+      return [];
+    }
+  }
+
+  button(id: string): PanelButton {
+    const b = this.buttons().find((x) => x.id === id);
+    if (!b) throw new BusError(`no hay ningún botón «${id}»`);
+    return b;
+  }
+
+  private saveButtons(list: PanelButton[]) {
+    this.setSetting('buttons', JSON.stringify(list));
+  }
+
+  /** Adds or changes one. A new command (or folder) waits for the person to approve it. */
+  setButton(raw: Record<string, unknown>, by: string): PanelButton {
+    const list = this.buttons();
+    const i = list.findIndex((x) => x.id === String(raw.id ?? '').trim());
+    if (i < 0 && list.length >= BUTTON_LIMITS.buttons) throw new BusError(`como mucho ${BUTTON_LIMITS.buttons} botones: quita alguno con remove_button`);
+    const b = normalizeButton(raw, this.config.root, by, i < 0 ? null : list[i]);
+    if (i < 0) list.push(b);
+    else list[i] = b;
+    this.saveButtons(list);
+    return b;
+  }
+
+  approveButton(id: string): PanelButton {
+    const list = this.buttons();
+    const b = list.find((x) => x.id === id);
+    if (!b) throw new BusError(`no hay ningún botón «${id}»`);
+    Object.assign(b, { status: 'approved', approvedAt: now() });
+    this.saveButtons(list);
+    return b;
+  }
+
+  removeButton(id: string) {
+    const list = this.buttons();
+    if (!list.some((x) => x.id === id)) throw new BusError(`no hay ningún botón «${id}»`);
+    this.saveButtons(list.filter((x) => x.id !== id));
+  }
+
+  saveButtonRun(id: string, run: ButtonRun) {
+    const list = this.buttons();
+    const b = list.find((x) => x.id === id);
+    if (!b) return;
+    b.lastRun = run;
+    this.saveButtons(list);
   }
 
   // ── Autopilot ────────────────────────────────────────────────────────

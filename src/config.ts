@@ -15,6 +15,7 @@ export type AgentConfig = {
   owns?: string[];
   /** Agent ids this agent may open tickets for. `["*"]` means all. */
   canMessage: string[];
+  /** Claude Code's --model: «opus», «sonnet», «haiku» or a full model id. The panel's choice wins (Bus.agentModel); with neither, Opus. */
   model?: string;
   permissionMode?: 'acceptEdits' | 'auto' | 'bypassPermissions' | 'manual' | 'dontAsk' | 'plan';
   allowedTools?: string[];

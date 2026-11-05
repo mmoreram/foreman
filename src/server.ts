@@ -11,6 +11,7 @@ import { listSpecs, readSpec } from './specs.ts';
 import { claudeMcpServers, mcpServerAt, setMcpServer, settingsView, testMcpServer } from './settings.ts';
 import { Setup } from './setup.ts';
 import { readTodo } from './todo.ts';
+import { runButton } from './buttons.ts';
 
 const MAX_BODY = 256 * 1024;
 /** How old the plan usage can get before the server asks for it again (only while the panel is open). */
@@ -132,6 +133,21 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
     }
   };
 
+  // Top bar buttons. A run left half-way by a Foreman that stopped (maybe the button restarted
+  // it) is over: nothing is waiting for it any more.
+  for (const b of bus.buttons())
+    if (b.lastRun && !b.lastRun.finishedAt) bus.saveButtonRun(b.id, { ...b.lastRun, finishedAt: new Date().toISOString(), output: `${b.lastRun.output}\nForeman se paró mientras se ejecutaba: no se sabe cómo acabó.`.trim() });
+  const pressButton = (id: string) => {
+    const b = bus.button(id);
+    if (b.status !== 'approved') throw new BusError('este botón aún no está aprobado');
+    if (b.lastRun && !b.lastRun.finishedAt) throw new BusError('ya se está ejecutando');
+    const started = runButton(b, config.root, (run) => {
+      bus.saveButtonRun(id, run);
+      changed();
+    });
+    if (!started.finishedAt) bus.saveButtonRun(id, started);
+  };
+
   // Polling survives editors that replace the file instead of writing it in place.
   watchFile(config.todoFile, { interval: 1000 }, changed);
   // Agents, planners and limits are read live from this object, so a new agent in the config
@@ -151,7 +167,7 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
   const state = () => ({
     project: { id: project.id, name: project.name },
     projects: others(),
-    agents: config.agents.map((a) => ({ id: a.id, name: a.name, description: a.description, owns: a.owns ?? [], color: a.color, decisions: bus.decisionMode(a.id), mcp: Object.keys(agentMcpServers(config, a)) })),
+    agents: config.agents.map((a) => ({ id: a.id, name: a.name, description: a.description, owns: a.owns ?? [], color: a.color, decisions: bus.decisionMode(a.id), model: bus.agentModel(a.id), mcp: Object.keys(agentMcpServers(config, a)) })),
     human: { id: HUMAN, name: 'Tú', color: config.humanColor },
     planners: config.planners,
     tickets: bus.tickets({ archived: false }),
@@ -174,6 +190,7 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
     autopilot: { enabled: config.autopilot, timezone: config.timezone, active: bus.schedules().filter((x) => x.status === 'active').length },
     loop: config.loopAgent ? { agent: config.loopAgent, status: bus.loop()?.status ?? null } : null,
     specs: { folders: config.specs.map((d) => relative(config.root, d).split(sep).join('/') || '.') },
+    buttons: bus.buttons(),
     blocked: opts.dispatch ? dispatcher.blocked : 'Dispatcher desactivado (--no-dispatch)',
   });
 
@@ -198,6 +215,59 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
     explaining: explaining.has(id),
     tasks: bus.tasks({ ticketId: id }),
   });
+
+  /** For the screen with every project (/): what is happening in this one, in a few lines. */
+  const overview = () => {
+    const tickets = bus.tickets({ archived: false });
+    const running = dispatcher.runningRuns();
+    const runningIds = new Set(running.map((r) => r.ticketId));
+    // The board's columns, as the panel draws them (columnOf in panel/src/shared.tsx).
+    const column = (t: (typeof tickets)[number]) =>
+      t.status === 'backlog' && t.waitFor.length
+        ? 'blocked'
+        : t.status === 'doing' && t.wake && !runningIds.has(t.id)
+          ? 'backlog'
+          : t.status === 'doing' && !runningIds.has(t.id) && !t.wake && t.awaiting && t.awaiting !== 'human'
+            ? 'blocked'
+            : t.status;
+    const counts = { backlog: 0, doing: 0, blocked: 0, waiting: 0, done: 0 };
+    for (const t of tickets) counts[column(t)]++;
+    const title = (id: number) => tickets.find((t) => t.id === id)?.title ?? bus.ticketOrNull(id)?.title ?? '';
+    const questions = bus.waitingQuestions();
+    const since = Date.now() - 24 * 3600_000;
+    const chatting = chat.status();
+    const next = bus.schedules().filter((x) => x.status === 'active' && x.nextRunAt).sort((a, b) => a.nextRunAt!.localeCompare(b.nextRunAt!))[0];
+    return {
+      id: project.id,
+      name: project.name,
+      agents: config.agents.map((a) => ({ id: a.id, name: a.name, color: a.color })),
+      paused: bus.isPaused(),
+      blocked: opts.dispatch ? dispatcher.blocked : null,
+      running: running.map((r) => ({ ...r, title: title(r.ticketId) })),
+      chat: chatting && chat.agent() ? { agent: chat.agent()!.id, startedAt: chatting.startedAt } : null,
+      counts,
+      waiting: tickets
+        .filter((t) => t.status === 'waiting')
+        .map((t) => ({ id: t.id, title: t.title, owner: t.owner, question: questions[t.id]?.text ?? null, at: questions[t.id]?.at ?? t.updatedAt })),
+      tasks: bus
+        .tasks({ closedLimit: 0 })
+        .filter((x) => x.status === 'open')
+        .map((x) => ({ id: x.id, title: x.title, agent: x.agent, blocking: x.blocking, at: x.createdAt })),
+      today: bus.daySummary(),
+      runs: bus
+        .runs(undefined, 500)
+        .filter((r) => Date.parse(r.startedAt) >= since || !r.endedAt || Date.parse(r.endedAt) >= since)
+        .map((r) => ({ agent: r.agent, ticketId: r.ticketId, status: r.status, startedAt: r.startedAt, endedAt: r.endedAt })),
+      recent: tickets
+        .filter((t) => t.status === 'done')
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, 3)
+        .map((t) => ({ id: t.id, title: t.title, owner: t.owner, outcome: t.outcome, at: t.updatedAt })),
+      reports: bus.reportCounts().unseen,
+      loop: config.loopAgent ? (bus.loop()?.status ?? null) : null,
+      nextSchedule: next ? { id: next.id, title: next.template.title, at: next.nextRunAt } : null,
+    };
+  };
 
   const taskList = () => bus.tasks().map((task) => ({ ...task, messages: bus.taskMessages(task.id) }));
 
@@ -403,6 +473,11 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
         if (!server) throw new BusError(`no encuentro el servidor «${name}»`);
         return send(200, await testMcpServer(server, config.root));
       }
+      if (path === '/api/model') {
+        bus.setAgentModel(text(body.agent), text(body.model));
+        changed();
+        return send(200, { agent: text(body.agent), model: bus.agentModel(text(body.agent)) });
+      }
       if (path === '/api/decisions') {
         const mode = text(body.mode) as DecisionMode;
         if (!DECISION_MODES.includes(mode)) throw new BusError('modo de decisión desconocido');
@@ -436,6 +511,14 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
         changed();
         tick();
         return send(200, loop);
+      }
+      const bt = path.match(/^\/api\/buttons\/([a-z][a-z0-9-]*)\/(run|approve|remove)$/);
+      if (bt) {
+        if (bt[2] === 'run') pressButton(bt[1]);
+        else if (bt[2] === 'approve') bus.approveButton(bt[1]);
+        else bus.removeButton(bt[1]);
+        changed();
+        return send(200, bus.buttons());
       }
       if (path === '/api/pause') {
         bus.setPaused(!!body.paused);
@@ -493,6 +576,8 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
     id: project.id,
     name: project.name,
     handle,
+    overview: () => overview(),
+    quota: () => bus.quota(),
     summary: (): ProjectSummary => ({
       id: project.id,
       name: project.name,
@@ -512,7 +597,7 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
 
 /**
  * Panel server for zero or more projects, in one process. Listens on 127.0.0.1 only. Each
- * project lives under /p/<id>/; plain / and /api are the first one, and /new/ is «Nuevo
+ * project lives under /p/<id>/; plain / is the screen with every project (/api/overview), plain /api is still the first one, and /new/ is «Nuevo
  * proyecto», which can add projects while it runs. Writes need the panel's header (see
  * fromPanel), and the Host check stops DNS rebinding.
  */
@@ -586,6 +671,8 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
     return send(404, { error: 'no encontrado' });
   };
 
+  // The tab's icon: the logo of the top bar (panel/favicon.svg), and pictures of it for what can't read SVG.
+  const ICONS: Record<string, string> = { '/favicon.svg': 'image/svg+xml', '/favicon.ico': 'image/x-icon', '/apple-touch-icon.png': 'image/png' };
   const server = createServer(async (req, res) => {
     const send: Send = (status, body, type = 'application/json; charset=utf-8') => {
       res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
@@ -603,7 +690,12 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
         if (path === '/') return send(200, readFileSync(join(opts.panelDir, 'index.html')), 'text/html; charset=utf-8');
         if (path === '/app.js') return send(200, readFileSync(join(opts.panelDir, 'dist/app.js')), 'text/javascript; charset=utf-8');
         if (path === '/style.css') return send(200, readFileSync(join(opts.panelDir, 'style.css')), 'text/css; charset=utf-8');
+        const icon = ICONS[path];
+        if (icon) return send(200, readFileSync(join(opts.panelDir, path.slice(1))), icon);
       }
+      // The screen with every project.
+      if (!scoped && req.method === 'GET' && path === '/api/overview')
+        return send(200, { projects: open.map((p) => p.overview()), quota: open.map((p) => p.quota()).filter(Boolean).sort((a, b) => b!.at.localeCompare(a!.at))[0] ?? null });
       if (scoped?.[2]) return await handleSetup(req, res, path, send);
       const project = scoped ? open.find((p) => p.id === scoped[1]) : open[0];
       if (!project) return send(404, { error: 'no existe ese proyecto' });

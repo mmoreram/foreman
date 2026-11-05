@@ -1,4 +1,5 @@
 import { FORM_SCHEMA } from './forms.ts';
+import { BUTTON_LIMITS, type PanelButton } from './buttons.ts';
 import { createInterface } from 'node:readline';
 import { Bus, BusError, DEPLOY_STEPS, MAX_SCHEDULE_PREVIEW, STEP_STATUSES, type Schedule, type Status, type StepStatus } from './bus.ts';
 import { formatLocal, nextOccurrence } from './schedule.ts';
@@ -630,6 +631,67 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
         call: (a) => {
           bus.deleteSchedule(Number(a.id), me(a), String(a.reason ?? ''));
           return `Programación #${a.id} borrada.`;
+        },
+      },
+    );
+  }
+  // Buttons on the panel's top bar: only planners, and only with a panel that draws them.
+  if (env.waits !== false && (!env.agent || bus.config.planners.includes(env.agent))) {
+    const L = BUTTON_LIMITS;
+    const describe = (b: PanelButton) => {
+      const last = b.lastRun
+        ? b.lastRun.finishedAt
+          ? `\n  Última vez: ${b.lastRun.startedAt} · ${b.lastRun.ok ? 'bien' : b.lastRun.timedOut ? 'se pasó de tiempo' : `falló (código ${b.lastRun.exitCode ?? '—'})`}` +
+            (b.lastRun.output.trim() ? `\n  Salida (el final):\n${b.lastRun.output.trim().split('\n').slice(-15).map((l) => `    ${l}`).join('\n')}` : '')
+          : `\n  Ahora mismo en marcha desde ${b.lastRun.startedAt}`
+        : '\n  Nunca se ha pulsado.';
+      return `«${b.id}» [${b.status === 'approved' ? 'aprobado' : 'esperando a que la persona lo apruebe'}] «${b.label}»: ${b.help}\n  $ ${b.command}` +
+        `${b.cwd !== '.' ? `\n  en ${b.cwd}` : ''}${b.confirm ? ' · pide confirmación' : ''} · ${b.timeoutSeconds} s como mucho${last}`;
+    };
+    list.push(
+      {
+        name: 'set_button',
+        description:
+          'Pone (o cambia) un botón en la barra de arriba del panel que, al pulsarlo la persona, ejecuta un comando en su máquina, en la raíz del proyecto: recargar el servidor local, regenerar algo, limpiar una caché. ' +
+          'Solo cuando la persona lo pida, y mira antes list_buttons para no duplicar. El botón no funciona hasta que la persona lo aprueba en el panel, viendo el comando exacto; si cambias el comando o la carpeta, lo tiene que volver a aprobar. ' +
+          'El comando corre con sh -c, sin terminal y sin nadie que conteste: nada interactivo, nada de sudo, nada que despliegue, publique o borre datos. ' +
+          `Tiene que terminar (como mucho timeout_seconds): para arrancar algo que se queda en marcha, como un servidor, sepáralo con \`setsid nohup comando > /tmp/algo.log 2>&1 < /dev/null &\`; un «reload» típico para lo que haya y lo vuelve a lanzar así. ` +
+          'Si es largo, mejor un script del repo y que el botón lo llame. Comprueba el comando tú antes de proponerlo, y dile a la persona que lo tiene que aprobar.',
+        inputSchema: schema(
+          {
+            ...as,
+            id: str('Identificador: minúsculas, cifras y «-» (p. ej. «recargar-servidor»). Con el id de uno que ya existe, lo cambia.'),
+            label: str(`Lo que pone el botón, corto (como mucho ${L.label} caracteres), p. ej. «Recargar servidor».`),
+            help: str('Qué hace, en una frase: la persona lo lee antes de aprobarlo y al pasar por encima.'),
+            command: str('El comando, tal cual se escribiría en una terminal (sh -c).'),
+            cwd: str('Carpeta en la que se ejecuta, relativa a la raíz del proyecto (opcional; por defecto la raíz).'),
+            confirm: { type: 'boolean', description: 'true para que pregunte «¿Seguro?» antes de ejecutarlo (para lo que corta algo en marcha). Por defecto false.' },
+            timeout_seconds: int(`Cuánto puede tardar como mucho, en segundos (1-${L.timeoutSeconds}; por defecto ${L.defaultTimeoutSeconds}). Pasado ese tiempo, Foreman lo para.`),
+          },
+          ['id'],
+        ),
+        call: (a) => {
+          const b = bus.setButton(a, me(a));
+          return `${describe(b)}\n\n${b.status === 'approved' ? 'Sigue aprobado: el comando no ha cambiado.' : 'Ya sale en la barra del panel, pendiente: dile a la persona que lo revise y lo apruebe ahí.'}`;
+        },
+      },
+      {
+        name: 'list_buttons',
+        description: 'Los botones de la barra de arriba del panel: comando, si están aprobados, y qué pasó la última vez que se pulsaron (con el final de su salida, para ver por qué falló).',
+        inputSchema: schema({ ...as }),
+        call: (a) => {
+          me(a);
+          return bus.buttons().map(describe).join('\n\n') || 'No hay botones.';
+        },
+      },
+      {
+        name: 'remove_button',
+        description: 'Quita un botón de la barra de arriba del panel.',
+        inputSchema: schema({ ...as, id: str('El id del botón.') }, ['id']),
+        call: (a) => {
+          me(a);
+          bus.removeButton(String(a.id ?? ''));
+          return `Botón «${a.id}» quitado.`;
         },
       },
     );

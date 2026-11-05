@@ -16,10 +16,12 @@ Hasta el 2026-11-01 vivía en `/var/www/tinysearch/tools/agent-bus`; se movió a
   - `schedule.ts`: fechas y zonas horarias del autopilot.
   - `loop.ts`: tipos y cuentas del presupuesto del loop (el resto del loop está en `bus.ts`).
   - `projects.ts`: registro de proyectos.
+  - `buttons.ts`: los botones de la barra de arriba que pone un planificador (`set_button`) y que se ejecutan al pulsarlos, una vez aprobados.
   - `setup.ts`: «Nuevo proyecto», el asistente que mira una carpeta, propone el equipo y crea el `foreman.json`.
   - `specs.ts`: las especificaciones (`.md` de las carpetas de `specs`) que enseña la pestaña Specs.
   - `server.ts`: HTTP y SSE, un handler por proyecto bajo `/p/<id>/`.
 - `panel/`: Preact. esbuild lo compila al arrancar `serve` en `panel/dist/`.
+  - `overview.tsx`: la pantalla de la raíz (`/`), con todos los proyectos; lee `/api/overview` cada 3 s.
 - `docs/contract.md`: el contrato común para los agentes. Cada proyecto añade lo suyo en su guía (`guide` en su `foreman.json`).
 - `specs/`: diseños registrados (autopilot e imágenes, pedido por Instabuilder; el loop; instalar y crear proyectos desde el panel).
 - `test/`: `node --test` con un `claude` simulado (`test/fake-claude.mjs`).

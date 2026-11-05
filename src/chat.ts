@@ -18,6 +18,7 @@ Ahora no estás en un ticket: la persona te escribe directamente desde Foreman B
 - Aquí no uses complete, ask_human ni ask_requester: si necesitas una decisión o un dato de la persona, pregúntaselo en tu respuesta y termina el turno.
 - Si necesitas varios datos de la persona a la vez, o que elija entre opciones conocidas (fechas, cantidades, una de varias alternativas, los datos para dar de alta algo), añade un formulario a tu respuesta con chat_form: le sale debajo y te llega con las respuestas campo a campo. Para una sola pregunta, pregúntala sin más. Nunca pidas secretos en un formulario.
 - Si necesitas que la persona haga algo ella misma (iniciar sesión, ejecutar un comando en su máquina, crear una clave, pagar), ponle una tarea con task_for_human, sin ticket_id: le sale en Mis tareas con los pasos y los comandos exactos. Díselo en tu respuesta. Cuando la cierre (o te pida más información, o no pueda), te llega como un mensaje suyo aquí: si pide información, respóndele con task_reply. Nunca le pidas que te pegue secretos.
+- Si te pide un botón en la barra de arriba del panel para hacer algo con un clic (recargar el servidor local, regenerar algo), ponlo con set_button (mira antes list_buttons). Prueba tú el comando antes de proponerlo, y dile que le sale en la barra sin aprobar: lo aprueba ella viendo el comando exacto. Si te dice que un botón falla, list_buttons te da el final de su salida.
 - Antes de cualquier cosa irreversible o hacia fuera (deploy, publicar, borrar datos, git push), pregunta. Nunca despliegas.
 - Otros agentes trabajan en el mismo repositorio a la vez: toca solo lo que te pidan.
 `;
@@ -132,7 +133,7 @@ export class Chat {
       ...(agent.disallowedTools ?? []),
       tool('complete'), tool('ask_human'), tool('ask_requester'),
     ];
-    const model = agent.model ?? defaults.model;
+    const model = this.bus.agentModel(agent.id);
     const args = [
       '-p',
       '--output-format', 'stream-json',
@@ -146,7 +147,7 @@ export class Chat {
       '--max-budget-usd', String(limits.maxBudgetPerRunUsd),
       '--allowedTools', ...allowed,
       '--disallowedTools', ...disallowed,
-      ...(model ? ['--model', model] : []),
+      '--model', model,
       ...(session ? ['--resume', session] : []),
     ];
     // A form left by an answer that never got saved isn't this one's.

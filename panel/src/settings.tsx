@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api, Chip, type State } from './shared.tsx';
+import { ButtonsSettings } from './buttons.tsx';
 
 type ServerLine = { name: string; kind: 'stdio' | 'http' | 'sse'; target: string; env: string[] };
 type Known = ServerLine & { from: string };
@@ -58,6 +59,7 @@ export function SettingsView(props: { state: State; version: number; panel?: pre
           relee solo.
         </p>
       </section>
+      <ButtonsSettings state={props.state} />
       <McpSettings data={data} onChange={setData} />
     </main>
   );

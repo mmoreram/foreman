@@ -52,10 +52,12 @@ import { AutopilotView } from './autopilot.tsx';
 import { SpecsView } from './specs.tsx';
 import { LoopView } from './loop.tsx';
 import { NewProject } from './newproject.tsx';
+import { OverviewScreen } from './overview.tsx';
 import { SettingsView } from './settings.tsx';
 import { TaskLinks, TasksView } from './tasks.tsx';
 import { ReportsView } from './reports.tsx';
 import { Gallery } from './gallery.tsx';
+import { BarButtons } from './buttons.tsx';
 import { AlertList, ConversationsView, DaySummaryBar, DigestLine, ExplainBox, TicketTree, WhyLine, whyStopped } from './insights.tsx';
 
 /** Re-renders every few seconds so relative times and run durations stay current. */
@@ -296,6 +298,9 @@ function ProjectMenu(props: { state: State; view: View }) {
               )}
             </a>
           ))}
+          <a role="menuitem" href="/" class="project-new">
+            Todos los proyectos
+          </a>
           <a role="menuitem" href="/new/" class="project-new">
             ＋ Nuevo proyecto…
           </a>
@@ -437,7 +442,9 @@ function App() {
     <>
       <header>
         <h1>
-          <Logo />
+          <a href="/" class="logo-link" title="Todos los proyectos" aria-label="Todos los proyectos">
+            <Logo />
+          </a>
           <ProjectMenu state={state} view={route.view} />
         </h1>
         <nav class="tabs">
@@ -469,6 +476,7 @@ function App() {
         </div>
         <div class="header-actions">
           <QuotaMeters quota={state.quota} refreshing={state.quotaRefreshing} usage={state.usage} maxPerHour={state.limits.maxRunsPerHour} />
+          <BarButtons state={state} />
           <button onClick={() => api('/api/pause', { paused: !state.paused })} class={state.paused ? 'paused' : ''} title={state.paused ? 'Los agentes están parados: reanudar' : 'Parar de lanzar agentes (lo que está en marcha termina)'}>
             {state.paused ? '▶ Reanudar' : '❚❚ Pausar'}
           </button>
@@ -1045,6 +1053,33 @@ function DecisionPicker(props: { agent: Agent }) {
   );
 }
 
+const MODELS: { id: string; label: string; help: string }[] = [
+  { id: 'opus', label: 'Opus', help: 'El que mejor razona: para planificar, revisar y lo difícil. Gasta la cuota del plan más deprisa.' },
+  { id: 'sonnet', label: 'Sonnet', help: 'Equilibrado: el de casi todo el trabajo de código.' },
+  { id: 'haiku', label: 'Haiku', help: 'Rápido y el que menos cuota gasta: para tareas sencillas y repetitivas.' },
+];
+
+/** Which Claude model the agent runs with. Applies from its next run (and the Chat's next turn). */
+function ModelPicker(props: { agent: Agent }) {
+  const current = props.agent.model ?? 'opus';
+  const [error, setError] = useState('');
+  const pick = (next: string) => next !== current && api('/api/model', { agent: props.agent.id, model: next }).then(() => setError(''), (e) => setError((e as Error).message));
+  const known = MODELS.find((m) => m.id === current);
+  return (
+    <div class="decisions">
+      <div class="segmented" role="radiogroup" aria-label={`Modelo de ${props.agent.name}`}>
+        {MODELS.map((m) => (
+          <button role="radio" aria-checked={m.id === current} class={m.id === current ? 'on' : ''} title={m.help} onClick={() => pick(m.id)} key={m.id}>
+            {m.label}
+          </button>
+        ))}
+      </div>
+      <p class="meta">{known ? `Modelo: ${known.help}` : `Modelo: ${current}, el que dice su foreman.json. Elige uno para cambiarlo.`}</p>
+      {error && <p class="error">{error}</p>}
+    </div>
+  );
+}
+
 function AgentsView(props: { state: State; selected: number | null; open: (id: number) => void }) {
   const { state } = props;
   const running = new Set(state.running.map((r) => r.ticketId));
@@ -1075,6 +1110,7 @@ function AgentsView(props: { state: State; selected: number | null; open: (id: n
                   MCP: {a.mcp.join(', ')}
                 </p>
               )}
+              <ModelPicker agent={a} />
               <DecisionPicker agent={a} />
               {stats && (
                 <p class="agent-stats meta">
@@ -1659,4 +1695,4 @@ function NewTicket(props: { agents: Agent[]; draft: Draft; close: () => void; cr
   );
 }
 
-render(BASE === '/new' ? <NewProject /> : <App />, document.getElementById('app')!);
+render(BASE === '/new' ? <NewProject /> : BASE === '' ? <OverviewScreen /> : <App />, document.getElementById('app')!);

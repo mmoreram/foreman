@@ -3,7 +3,7 @@ import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rm
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BusError } from './bus.ts';
+import { BusError, MODELS } from './bus.ts';
 import { CONFIG_FILE, configFrom, configIn, LEGACY_CONFIG_FILE } from './config.ts';
 import { claudeLogin, describeTool, LOGIN_HELP, runError } from './dispatcher.ts';
 import { addProject, registered } from './projects.ts';
@@ -22,7 +22,7 @@ export type FolderInfo = {
   signals: string[];
 };
 
-export type ProposalAgent = { id: string; name: string; description: string; prompt: string; owns?: string[]; canMessage?: string[] };
+export type ProposalAgent = { id: string; name: string; description: string; prompt: string; model?: string; owns?: string[]; canMessage?: string[] };
 
 /** The team the assistant proposes, in the shape it writes it. */
 export type Proposal = { name: string; summary: string; planners: string[]; agents: ProposalAgent[]; guide: string };
@@ -78,6 +78,7 @@ Los agentes se piden trabajo con tickets. Un dispatcher lanza \`claude -p\` por 
 - **Planificadores** (\`planners\`): pueden abrir tickets nuevos. El primero es con quien la persona habla en el chat del panel, y quien decide en el loop. Los demás solo abren subtickets de su trabajo.
 - **owns**: las rutas del repo que son de cada agente (globs relativos a la raíz, \`**\` y \`*\`). Sirve para saber a quién pedir un cambio.
 - **prompt**: el rol del agente, en segunda persona («Eres…»): qué hace, qué es suyo, qué no toca y a quién pide lo que no es suyo.
+- **model**: con qué modelo de Claude trabaja cada agente: \`opus\`, \`sonnet\` o \`haiku\`. Opus razona mejor y gasta la cuota del plan más deprisa: para el planificador del chat y para los roles que revisan o deciden la arquitectura. Sonnet, para casi todo el trabajo de código. Haiku, para lo sencillo y repetitivo (documentación rutinaria, ordenar datos, triaje). Es obligatorio en cada agente; la persona lo puede cambiar luego en la pestaña Agentes.
 - Un agente con id \`deploy\` es el que despliega desde la pestaña Deploy. Propónlo solo si el proyecto se despliega y la persona lo quiere.
 - Nadie hace \`git push\` ni publica: Foreman lo bloquea.
 
@@ -94,7 +95,7 @@ Los agentes se piden trabajo con tickets. Un dispatcher lanza \`claude -p\` por 
   "summary": "Una o dos frases: qué es y qué busca.",
   "planners": ["dev"],
   "agents": [
-    { "id": "dev", "name": "Desarrollo", "description": "Lo que ven los demás de este agente.", "owns": ["src/**"], "prompt": "Eres…" }
+    { "id": "dev", "name": "Desarrollo", "description": "Lo que ven los demás de este agente.", "model": "sonnet", "owns": ["src/**"], "prompt": "Eres…" }
   ],
   "guide": "# Guía del proyecto para los agentes\\n\\nQuién es quién, de quién es cada ruta y las reglas del proyecto."
 }
@@ -146,6 +147,7 @@ export function proposalConfig(p: Proposal, timezone = Intl.DateTimeFormat().res
       id: a.id,
       name: a.name,
       description: a.description,
+      ...(a.model ? { model: a.model } : {}),
       cwd: '.',
       ...(a.owns?.length ? { owns: a.owns } : {}),
       ...(a.canMessage?.length ? { canMessage: a.canMessage } : {}),
@@ -171,7 +173,9 @@ export function checkProposal(raw: unknown, folder: string): Proposal {
       if (!Array.isArray(v) || !v.every((x) => typeof x === 'string')) throw new Error(`«${what}» de ${a.id} tiene que ser una lista de textos`);
       return v as string[];
     };
-    return { id: str(a.id), name: str(a.name), description: str(a.description), prompt: str(a.prompt), owns: list(a.owns, 'owns'), canMessage: list(a.canMessage, 'canMessage') };
+    const model = str(a.model);
+    if (!(MODELS as readonly string[]).includes(model)) throw new Error(`«model» de ${a.id}: tiene que ser ${MODELS.join(', ')}`);
+    return { id: str(a.id), name: str(a.name), description: str(a.description), prompt: str(a.prompt), model, owns: list(a.owns, 'owns'), canMessage: list(a.canMessage, 'canMessage') };
   });
   const proposal: Proposal = { name: str(r.name), summary: str(r.summary), planners: r.planners.map(str), agents, guide: str(r.guide) };
   configFrom(proposalConfig(proposal), join(folder, CONFIG_FILE));

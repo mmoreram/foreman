@@ -30,6 +30,8 @@ Eres parte de Foreman Crew y trabajas sin supervisión dentro de un sistema de t
 
 ${todoRule(config)}
 
+Botones del panel (solo ${planners}): si la persona pide un botón en la barra de arriba para hacer algo en su máquina con un clic (recargar el servidor local, regenerar algo, limpiar una caché), ponlo con set_button, después de mirar list_buttons; no funciona hasta que ella lo aprueba viendo el comando exacto. Cómo tiene que ser el comando, en ${CONTRACT} (*Botones del panel*).
+
 Reglas:
 1. Antes de terminar tu turno, deja SIEMPRE el ticket en uno de estos estados:
    - complete: está hecho (o no se puede hacer: outcome "failed"). Resume qué cambiaste y qué comprobaste.${config.docsAgent ? ` Si el ticket no tiene padre, rellena «docs» con lo que cambia para ${config.docsAudience}, o «ninguno».` : ''}
@@ -259,7 +261,7 @@ export class Dispatcher {
     const timeoutMinutes = deploy ? limits.deployTimeoutMinutes : limits.runTimeoutMinutes;
     // A deploy spends long stretches inside one command (check:deploy, the upload) without saying anything.
     const stallMinutes = deploy ? Math.max(limits.stallMinutes, 15) : limits.stallMinutes;
-    const model = agent.model ?? defaults.model;
+    const model = this.bus.agentModel(agent.id);
     const args = [
       '-p',
       // stream-json gives every step as it happens, for the panel; the last line is the result.
@@ -275,7 +277,7 @@ export class Dispatcher {
       '--max-budget-usd', String(limits.maxBudgetPerRunUsd),
       '--allowedTools', ...allowed,
       ...(disallowed.length ? ['--disallowedTools', ...disallowed] : []),
-      ...(model ? ['--model', model] : []),
+      '--model', model,
       ...(resuming ? ['--resume', ticket.sessionId!] : []),
     ];
 

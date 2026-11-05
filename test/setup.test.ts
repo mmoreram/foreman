@@ -36,7 +36,7 @@ const proposal = (over: Record<string, unknown> = {}) => ({
   name: 'Mi app',
   summary: 'Prueba',
   planners: ['dev'],
-  agents: [{ id: 'dev', name: 'Desarrollo', description: 'Código', prompt: 'Eres dev.' }],
+  agents: [{ id: 'dev', name: 'Desarrollo', description: 'Código', prompt: 'Eres dev.', model: 'sonnet' }],
   guide: '# Guía',
   ...over,
 });
@@ -70,8 +70,8 @@ test('nuevo proyecto: la propuesta sale del bloque y se valida como un foreman.j
 
   assert.equal(checkProposal(proposal(), '/tmp/x').agents[0].id, 'dev');
   assert.throws(() => checkProposal(proposal({ planners: ['nadie'] }), '/tmp/x'), /planners: no existe el agente «nadie»/);
-  assert.throws(() => checkProposal(proposal({ agents: [{ id: 'Dev Mal', name: 'x', description: 'x', prompt: 'x' }], planners: ['Dev Mal'] }), '/tmp/x'), /agent id inválido/);
-  assert.throws(() => checkProposal(proposal({ agents: [{ id: 'dev', name: 'x', description: '', prompt: 'x' }] }), '/tmp/x'), /le falta «description»/);
+  assert.throws(() => checkProposal(proposal({ agents: [{ id: 'Dev Mal', name: 'x', description: 'x', prompt: 'x', model: 'sonnet' }], planners: ['Dev Mal'] }), '/tmp/x'), /agent id inválido/);
+  assert.throws(() => checkProposal(proposal({ agents: [{ id: 'dev', name: 'x', description: '', prompt: 'x', model: 'sonnet' }] }), '/tmp/x'), /le falta «description»/);
   assert.throws(() => checkProposal(proposal({ planners: [] }), '/tmp/x'), /planners/);
   assert.throws(() => checkProposal(null, '/tmp/x'), /objeto/);
 });

@@ -164,6 +164,8 @@ export type Agent = {
   owns: string[];
   color: string;
   decisions?: DecisionMode;
+  /** The model it runs with (Bus.agentModel). */
+  model?: string;
   /** MCP servers it has besides Foreman's (mcpServers in foreman.json). */
   mcp?: string[];
 };
@@ -246,6 +248,8 @@ export type State = {
   maxConcurrency: number;
   paused: boolean;
   blocked: string | null;
+  /** The top bar's buttons a planner set up (src/buttons.ts). */
+  buttons?: PanelButton[];
   quota: Quota | null;
   quotaRefreshing: boolean;
   today: DaySummary;
@@ -532,3 +536,19 @@ export function SidePanel(props: { title: string; close: () => void; children: p
     </aside>
   );
 }
+
+export type ButtonRun = { startedAt: string; finishedAt: string | null; exitCode: number | null; ok: boolean | null; timedOut: boolean; output: string };
+export type PanelButton = {
+  id: string;
+  label: string;
+  help: string;
+  command: string;
+  cwd: string;
+  confirm: boolean;
+  timeoutSeconds: number;
+  status: 'proposed' | 'approved';
+  by: string;
+  at: string;
+  approvedAt: string | null;
+  lastRun: ButtonRun | null;
+};

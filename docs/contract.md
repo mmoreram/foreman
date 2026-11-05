@@ -97,6 +97,8 @@ Las herramientas de Foreman Crew son un servidor MCP llamado `foreman`: aparecen
 | `list_schedules` | `include_finished?` | Solo planificadores. Las programaciones, con su regla, la próxima ocurrencia, su último ticket, y sus `images` (ruta original y copia) y `preview` si los tienen. |
 | `update_schedule` | `id`, cualquier campo de `schedule_ticket`, `paused?` | Solo planificadores. Cambia lo que pases; `paused` pausa o reanuda. No se reanuda lo que pausó la persona. `images` sustituye a las anteriores (`[]` las quita) y `preview: ""` quita la vista previa. |
 | `delete_schedule` | `id`, `reason` | Solo planificadores. Deja de abrir tickets; su historial y sus tickets se quedan. |
+| `set_button` | `id`, `label?`, `help?`, `command?`, `cwd?`, `confirm?`, `timeout_seconds?` | Solo planificadores. Pone o cambia un botón en la barra de arriba del panel (ver *Botones del panel*). |
+| `list_buttons` / `remove_button` | — / `id` | Solo planificadores. Los botones, con si están aprobados y cómo acabó la última vez (con el final de su salida); quitar uno. |
 | `loop_decide` | `decision` (`work`, `wait`, `done`), `reason`, `tickets?`, `wait_minutes?` | Solo en un turno del loop, y es la única forma de cerrarlo (ver *Loop*). |
 
 Solo el dueño de un ticket puede preguntar con él o cerrarlo. Solo su dueño y quien lo pidió pueden escribir en él.
@@ -252,6 +254,25 @@ Un agente adjunta imágenes con `images` en `create_ticket`, `reply`, `ask_human
 - **Límites:** PNG, JPEG, GIF o WebP, reconocidos por su contenido, nunca SVG. Hasta 5 MB cada una, `limits.maxImagesPerMessage` por mensaje (10 por defecto, como mucho 20) y 200 MB por ticket.
 - **Solo del repo:** la ruta, después de resolver los enlaces, tiene que quedar dentro de la raíz y fuera de `.git` y `.foreman`. Si una falla, no se envía nada y el error dice cuál y por qué.
 - **En el panel:** salen numeradas bajo el mensaje y se abren a pantalla completa. Si el ticket espera a la persona, la pregunta con sus imágenes va arriba del detalle, y la primera se ve en la tarjeta del tablero.
+
+## Botones del panel
+
+Un planificador puede poner botones en la barra de arriba del panel para que la persona haga algo en su máquina con un clic: recargar el servidor local, regenerar el índice, limpiar una caché. Solo cuando la persona lo pide; antes, `list_buttons` para no duplicar.
+
+- **Qué es:** un `id` (minúsculas, cifras y `-`), un `label` corto (como mucho 24 caracteres: «Recargar servidor»), un `help` de una frase con lo que hace, y el `command` que ejecuta. Con el `id` de uno que ya existe, `set_button` lo cambia, y solo cambia lo que pases.
+- **Aprobación:** el botón sale en la barra con borde discontinuo y «revisar». La persona lo abre, ve el comando exacto y lo aprueba o lo rechaza; hasta entonces no se puede pulsar. Si cambias el `command` o el `cwd`, vuelve a quedar sin aprobar. Cambiar el `label`, el `help`, `confirm` o `timeout_seconds` no.
+- **Dónde y cómo corre:** al pulsarlo, Foreman (el proceso del panel, no un agente) lo ejecuta con `sh -c`, con el usuario de la persona, en la raíz del proyecto o en `cwd` (una carpeta dentro de él). No hay terminal ni nadie que conteste: nada interactivo, nada de `sudo`.
+- **Tiene que terminar:** como mucho `timeout_seconds` (por defecto 120, hasta 1800); pasado ese tiempo, Foreman lo para. Para arrancar algo que se queda en marcha, como un servidor, sepáralo: `setsid nohup comando > /tmp/algo.log 2>&1 < /dev/null &`. Un «reload» típico para lo que haya y lo vuelve a lanzar así, y termina. Ejemplo:
+
+  ```sh
+  kill $(cat .dev.pid) 2>/dev/null; setsid nohup npm run dev > /tmp/dev.log 2>&1 < /dev/null & echo $! > .dev.pid; echo "Servidor relanzado (log en /tmp/dev.log)"
+  ```
+
+- **Lo largo, en un script:** si el comando no cabe en una línea clara, ponlo en un script del repo (`scripts/reload.sh`) y que el botón lo llame. Pruébalo tú antes de proponerlo.
+- **`confirm: true`** para lo que corta algo en marcha: pregunta «¿Seguro?» antes de ejecutarlo.
+- **Nunca** para desplegar, publicar, borrar datos ni nada hacia fuera: eso va por tickets, con su aprobación.
+- **Resultado:** la persona ve si fue bien y la salida al terminar; si falla, el botón se queda marcado con un «!». `list_buttons` te da cómo acabó la última vez y el final de su salida, para arreglarlo.
+- **Límite:** 6 botones por proyecto. La persona los ve todos, con su comando, en Configuración, y puede quitarlos.
 
 ## Autopilot
 

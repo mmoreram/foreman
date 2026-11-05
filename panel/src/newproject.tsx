@@ -5,7 +5,7 @@ import { Markdown } from './markdown.tsx';
 import { api, clock, duration, Logo, THEME_LABEL, useTheme, useVersion, type ProjectSummary } from './shared.tsx';
 
 type FolderInfo = { folder: string; exists: boolean; empty: boolean; config: string | null; registered: string | null; signals: string[] };
-type ProposalAgent = { id: string; name: string; description: string; prompt: string; owns?: string[]; canMessage?: string[] };
+type ProposalAgent = { id: string; name: string; description: string; prompt: string; model?: string; owns?: string[]; canMessage?: string[] };
 type Proposal = { name: string; summary: string; planners: string[]; agents: ProposalAgent[]; guide: string };
 type SetupMessage = { id: number; author: 'human' | 'assistant'; body: string; at: string; steps: string[]; error?: boolean };
 type Setup = {
@@ -325,6 +325,11 @@ function ProposalCard(props: { setup: Setup; busy: boolean; onCreate: () => void
               <li key={a.id}>
                 <div class="newp-agent-head">
                   <strong>{a.name}</strong> <code>{a.id}</code>
+                  {a.model && (
+                    <span class="badge" title="Con qué modelo de Claude trabaja (se puede cambiar en la pestaña Agentes)">
+                      {a.model[0].toUpperCase() + a.model.slice(1)}
+                    </span>
+                  )}
                   {proposal.planners.includes(a.id) && (
                     <span class="badge" title="Puede abrir tickets nuevos">
                       {proposal.planners[0] === a.id ? 'planifica · el del chat' : 'planifica'}
