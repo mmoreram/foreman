@@ -1220,3 +1220,4 @@ button.advisor-doc-close:hover { color: var(--text); }
 .proposal-discarded { opacity: 0.6; }
 .proposal-where { margin: 0; }
 .bubble.via-advisor { border-style: dashed; border-right-style: solid; }
+.command-actor { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 999px; font-size: 11px; color: #fff; background: var(--c, var(--muted)); }

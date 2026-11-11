@@ -2,6 +2,7 @@
   "name": "foreman",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Foreman: equipos de agentes de Claude Code que se piden trabajo con tickets. Foreman Board es el panel; Foreman Crew, los agentes.",
   "scripts": {

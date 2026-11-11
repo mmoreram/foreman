@@ -1,7 +1,7 @@
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { ago, api, duration, url, type Machine, type MachineCommand, type MachineMode, type MachineView, type State } from './shared.tsx';
+import { ago, api, duration, PEOPLE, url, type Machine, type MachineCommand, type MachineMode, type MachineView, type State } from './shared.tsx';
 
 /** Operators' machines: the console (live, and to type in), the list, and the card in Configuración. */
 
@@ -273,18 +273,23 @@ function RecentCommands(props: { machine: string; version: unknown }) {
   useEffect(() => {
     api<MachineCommand[]>(`/api/machines/${props.machine}/commands?limit=20`).then(setList, () => {});
   }, [props.machine, props.version]);
-  const runs = list.filter((c) => c.kind === 'run' || c.kind === 'upload' || c.kind === 'download');
+  const runs = list.filter((c) => c.kind === 'run' || c.kind === 'upload' || c.kind === 'download' || c.kind === 'query');
   if (!runs.length) return null;
   const STATUS: Record<MachineCommand['status'], string> = {
     queued: 'en cola', pending: 'esperando tu aprobación', approved: 'aprobado', rejected: 'no aprobado', running: 'en marcha', done: 'hecho', failed: 'falló',
   };
   return (
     <details class="console-log">
-      <summary>Últimos comandos del operador</summary>
+      <summary>Últimos comandos (del operador y de los consejeros)</summary>
       <ul>
         {runs.map((c) => (
           <li key={c.id}>
-            <code>{c.kind === 'run' ? c.input.command : `${c.kind === 'upload' ? '↑' : '↓'} ${c.input.local} ${c.kind === 'upload' ? '→' : '←'} ${c.input.remote}`}</code>
+            {c.actor && (
+              <span class="command-actor" style={{ '--c': PEOPLE.get(c.actor)?.color } as any} title="Una consulta de un consejero, aparte de la consola">
+                {PEOPLE.get(c.actor)?.name ?? c.actor}
+              </span>
+            )}
+            <code>{c.kind === 'run' || c.kind === 'query' ? c.input.command : `${c.kind === 'upload' ? '↑' : '↓'} ${c.input.local} ${c.kind === 'upload' ? '→' : '←'} ${c.input.remote}`}</code>
             <span class="meta">
               {' '}
               {c.status === 'done' && c.exitCode !== null ? `código ${c.exitCode}` : STATUS[c.status]}
@@ -389,7 +394,7 @@ export function MachinesDrawer(props: { state: State; selected: string; select: 
   );
 }
 
-type Draft = { id?: string; name: string; host: string; user: string; role: string; model: string; mode: MachineMode; color: string; tmux: boolean; autostart: boolean; readOnly: string };
+type Draft = { id?: string; name: string; host: string; user: string; role: string; model: string; mode: MachineMode; color: string; tmux: boolean; autostart: boolean; advisorsLook: boolean; readOnly: string };
 const COLORS = ['#3d6b8a', '#6b4f8a', '#8a6b3d', '#3d8a6b', '#8a3d55', '#556b2f'];
 const ROLE_HINT = `Por ejemplo:
 Es la VPS de producción de la web (Ubuntu 24.04). Corre nginx, la app en Node con pm2 (proceso «web») y PostgreSQL.
@@ -406,7 +411,7 @@ export function MachinesSettings(props: { state: State }) {
     setError('');
     if (!id) {
       const color = COLORS.find((c) => !machines.some((m) => m.color === c)) ?? COLORS[0];
-      return setEditing({ name: '', host: '', user: '', role: '', model: 'sonnet', mode: 'ask', color, tmux: true, autostart: true, readOnly: '' });
+      return setEditing({ name: '', host: '', user: '', role: '', model: 'sonnet', mode: 'ask', color, tmux: true, autostart: true, advisorsLook: false, readOnly: '' });
     }
     try {
       const m = (await api<Machine[]>('/api/machines')).find((x) => x.id === id);
@@ -529,6 +534,16 @@ export function MachinesSettings(props: { state: State }) {
           <label class="check">
             <input type="checkbox" checked={editing.autostart} onChange={(e) => set({ autostart: e.currentTarget.checked })} />
             <span>Conectar al arrancar Foreman</span>
+          </label>
+          <label class="check">
+            <input type="checkbox" checked={editing.advisorsLook} onChange={(e) => set({ advisorsLook: e.currentTarget.checked })} />
+            <span>
+              Los consejeros pueden mirar{' '}
+              <span class="meta">
+                (ejecutar comandos que solo miran, nunca otros, aparte de la consola del operador y sin molestarle; quedan en sus últimos comandos. Sin esto, solo ven su estado y
+                lo que ha hecho el operador)
+              </span>
+            </span>
           </label>
           <details>
             <summary class="meta">Comandos de consulta propios</summary>

@@ -33,7 +33,7 @@ Hasta el 2026-11-01 vivía en `/var/www/tinysearch/tools/agent-bus`; se movió a
 
 ## Proyectos que lo usan
 
-Los dos son de antes del nombre: siguen con `agent-bus.json`, `.agent-bus/`, `bin/agent-bus` en su `.mcp.json` y herramientas `mcp__agent-bus__*`. Foreman los trata igual que siempre (ver *Proyectos de antes del nombre* en el README). No hay que migrarlos ni tocar sus ficheros.
+Los dos son de antes del nombre: siguen con `agent-bus.json`, `.agent-bus/`, `bin/agent-bus` en su `.mcp.json` y herramientas `mcp__agent-bus__*`. Foreman los trata igual que siempre (ver *Proyectos de antes del nombre* en `docs/guia.md`). No hay que migrarlos ni tocar sus ficheros.
 
 - **Tinysearch:** `/var/www/tinysearch/agent-bus.json`, con su guía en `docs/agent-bus.md` y sus datos en `/var/www/tinysearch/.agent-bus/`. Su `.mcp.json` apunta aquí.
 - **Instabuilder:** `/var/www/instabuilder/agent-bus.json`, registrado en `~/.config/agent-bus/projects.json`. Su director pidió el autopilot y las imágenes.

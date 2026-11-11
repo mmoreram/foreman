@@ -1,6 +1,6 @@
 # Especificación: operadores, agentes con una máquina por SSH
 
-Estado: **implementado el 2026-11-11**, fases 1 a 4. Cómo se usa, en el README (*Máquinas y operadores*); lo que ven los agentes, en [docs/contract.md](../docs/contract.md) (*Operadores*).
+Estado: **implementado el 2026-11-11**, fases 1 a 4. Cómo se usa, en la [guía](../docs/guia.md) (*Máquinas y operadores*); lo que ven los agentes, en [docs/contract.md](../docs/contract.md) (*Operadores*).
 
 **Diferencias con lo propuesto:**
 - **El `ssh-agent` propio (§7) no se ha hecho.** Con todos los agentes corriendo con el mismo usuario del sistema, no añade una frontera de verdad: su socket y la clave serían igual de alcanzables que el fichero de secretos. Sí están la clave propia de cada máquina (§2.4) y el bloqueo de `ssh` y de la carpeta de secretos a los demás agentes. La frontera de verdad sería correr los agentes con otro usuario.
@@ -13,6 +13,10 @@ Estado: **implementado el 2026-11-11**, fases 1 a 4. Cómo se usa, en el README 
 - **Credenciales.** La VPS puede entrar con usuario y contraseña. Se pide desde la consola, y el agente tiene que poder usarla siempre: para entrar, para reconectar y para `sudo`. Se resuelve guardándola Foreman, que la escribe por él sin que el agente la vea (§2.4).
 - **Modo por defecto.** Un operador nuevo empieza en «Pide permiso».
 - **tmux.** Si la VPS no lo tiene, se instala desde la ficha (§6).
+
+## Los consejeros y las máquinas (2026-11-11)
+
+Los consejeros ven las máquinas sin ejecutar nada (`machines_list`, `machine_look`, `machine_log`). Si en la ficha de la máquina está marcado «Los consejeros pueden mirar» (`advisors_look`, apagado por defecto), lanzan con `machine_query` comandos que solo miran, por la conexión maestra y aparte de la consola del operador: sin terminal y sin escribir donde él trabaja. Cada consulta queda en `machine_commands` con `actor` = el consejero. Para cambiar algo, lo proponen al Chat (`propose_to_chat`), que se lo encarga al operador.
 
 ## 1. Qué es
 

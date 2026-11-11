@@ -309,7 +309,10 @@ test('chat: cada conversación es una sesión suya; responde en texto, junta lo 
     chat.stop();
   }
   const calls = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-  assert.deepEqual(calls.map((c) => [c.prompt, c.resume]), [['Hola', null], ['¿Cómo va?\n\nY otra cosa', 'sess-a-chat'], ['abre un ticket a b', 'sess-a-chat'], ['Otra cosa', null]]);
+  const turns = calls.map((c) => [c.prompt, c.resume]);
+  assert.deepEqual(turns.slice(0, 2), [['Hola', null], ['¿Cómo va?\n\nY otra cosa', 'sess-a-chat']]);
+  // The last two answer at the same time: either may start first.
+  assert.deepEqual(turns.slice(2).sort(), [['Otra cosa', null], ['abre un ticket a b', 'sess-a-chat']].sort());
   assert.match(calls[0].system, /el chat del panel/);
   assert.ok(calls[0].disallowed.includes('mcp__foreman__complete'));
   const list = bus.chatConversations('a');

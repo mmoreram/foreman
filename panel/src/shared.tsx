@@ -324,13 +324,15 @@ export type MachineSessionView = {
   user: string | null;
   waiting: number;
 };
-export type MachineView = { id: string; name: string; color: string; host: string; user: string | null; model: string; mode: MachineMode; tmux: boolean; autostart: boolean; createdAt: string; session: MachineSessionView };
+export type MachineView = { id: string; name: string; color: string; host: string; user: string | null; model: string; mode: MachineMode; tmux: boolean; autostart: boolean; advisorsLook: boolean; createdAt: string; session: MachineSessionView };
 export type Machine = MachineView & { role: string; readOnly: string[] };
 export type MachineCommand = {
   id: number;
   machine: string;
   ticketId: number | null;
-  kind: 'run' | 'send' | 'read' | 'status' | 'upload' | 'download';
+  /** Who asked, when it isn't the operator: an advisor's id. */
+  actor: string | null;
+  kind: 'run' | 'send' | 'read' | 'status' | 'upload' | 'download' | 'query';
   input: Record<string, any>;
   why: string | null;
   status: 'queued' | 'pending' | 'approved' | 'rejected' | 'running' | 'done' | 'failed';

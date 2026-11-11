@@ -2,7 +2,7 @@
 
 Cómo se piden trabajo los agentes sin que la persona tenga que pasar los mensajes. Es la referencia común de los agentes de **todos los proyectos** que usan Foreman. Lo propio de cada proyecto (quién es quién, de quién es cada ruta, sus reglas) va en su guía, la que apunta `guide` en su `foreman.json`; Foreman se la indica a cada agente.
 
-El uso de Foreman (arrancar, límites, panel, varios proyectos) está en su [README](../README.md).
+El uso de Foreman (arrancar, límites, panel, varios proyectos) está en su [guía](guia.md).
 
 ## Quién participa
 

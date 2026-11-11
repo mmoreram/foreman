@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { AdvisorStore } from '../src/advisors.ts';
 import { Bus } from '../src/bus.ts';
 import { loadConfig } from '../src/config.ts';
 import { Dispatcher, runTools } from '../src/dispatcher.ts';
@@ -186,6 +187,26 @@ test('máquinas: la sesión con ssh, los comandos del operador por la cola, y la
     await assert.rejects(tool('terminal_send')({ ctrl: 'z' }), /sin aprobación/);
     await tool('terminal_send')({ ctrl: 'c' });
     store.save({ ...store.get('vps'), mode: 'free' });
+
+    // An advisor: sees how it is and what was done; queries only where the person allows it, apart from the console.
+    const adv = new AdvisorStore(bus).save({ name: 'Negocio', role: 'x' });
+    const advTool = (name: string) => tools(bus, { advisor: adv.id }).find((x) => x.name === name)!;
+    const call = (name: string, a: Record<string, unknown>) => {
+      const t = advTool(name);
+      return t.run ? t.run(a) : Promise.resolve(t.call(a));
+    };
+    assert.match(await call('machines_list', {}), /vps — VPS \(root@vps\.test\)[\s\S]*Solo puedes verla/);
+    assert.match(await call('machine_look', { machine: 'vps' }), /Conexión: conectada[\s\S]*Lo que se ve en la consola/);
+    assert.match(await call('machine_log', { machine: 'VPS' }), /operador, ticket #\d+: pwd/);
+    await assert.rejects(call('machine_query', { machine: 'vps', command: 'ls' }), /no deja a los consejeros/);
+    store.save({ ...store.get('vps'), advisorsLook: true });
+    const screenBefore = s.screen().length;
+    assert.match(await call('machine_query', { machine: 'vps', command: 'ls subido' }), /Código de salida: 0\nnota\.txt/);
+    assert.doesNotMatch(s.screen().slice(screenBefore), /ls subido/, 'no pasa por la consola del operador');
+    await assert.rejects(call('machine_query', { machine: 'vps', command: 'rm -rf web' }), /solo comandos que miran/);
+    await assert.rejects(call('machine_query', { machine: 'vps', command: 'ls > fuera' }), /solo comandos que miran/);
+    assert.match(await call('machine_log', { machine: 'vps', limit: 1 }), /consejero negocio: ls subido\nCódigo de salida: 0/);
+    assert.ok(!tools(bus, { agent: 'dev', ticketId: t.id }).some((x) => x.name === 'machine_query'), 'los agentes de la crew no');
   } finally {
     hub.stop();
   }

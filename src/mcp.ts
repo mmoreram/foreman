@@ -7,7 +7,7 @@ import { formatLocal, nextOccurrence } from './schedule.ts';
 import { fromEnv, type Config } from './config.ts';
 import { ticketLine, ticketText } from './format.ts';
 import { misroutes, ownerOf } from './routing.ts';
-import { address, COMMAND_CONTROLS, isReadOnly, MACHINE_LIMITS, MachineStore, MODE_LABEL, type CommandStatus } from './machines.ts';
+import { address, COMMAND_CONTROLS, isReadOnly, MACHINE_LIMITS, MachineStore, MODE_LABEL, type CommandStatus, type MachineCommand } from './machines.ts';
 
 type Args = Record<string, any>;
 type Tool = {
@@ -713,7 +713,10 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
     );
   }
   // An advisor reads how the work goes, and changes none of it: it can only propose to the Chat.
-  if (env.advisor) return [...list, proposeTool(bus, env.advisor, env.advisorConversation ?? null)].filter((t) => ADVISOR_TOOLS.includes(t.name));
+  if (env.advisor) {
+    const machines = new MachineStore(bus).list().length ? advisorMachineTools(bus, env.advisor) : [];
+    return [...list, proposeTool(bus, env.advisor, env.advisorConversation ?? null), ...machines].filter((t) => ADVISOR_TOOLS.includes(t.name));
+  }
   const operator = env.agent ? bus.config.agents.find((a) => a.id === env.agent)?.machine : undefined;
   if (operator) list.push(...terminalTools(bus, operator, env.ticketId ?? null));
   return list;
@@ -870,6 +873,106 @@ function proposeTool(bus: Bus, advisor: string, conversationId: number | null): 
         : `Propuesta ${p.id}: le sale a la persona como una tarjeta en esta conversación, con «Enviar al Chat» y «Descartar». Cuéntale en una frase qué propones y termina tu turno; cuando decida, Foreman te lo dice en el siguiente mensaje.`;
     },
   };
+}
+
+/**
+ * An advisor and the machines: it sees how they are and what their operators did, always; and,
+ * where the person allows it, runs read-only queries apart from the operator's console. To change
+ * anything, it proposes it to the Chat, which asks the operator.
+ */
+function advisorMachineTools(bus: Bus, advisor: string): Tool[] {
+  const store = new MachineStore(bus);
+  const machine = (a: Args) => {
+    const id = String(a.machine ?? '').trim();
+    const m = store.list().find((x) => x.id === id || x.name.toLowerCase() === id.toLowerCase());
+    if (!m) throw new BusError(`no hay ninguna máquina «${id}»: mira machines_list`);
+    return m;
+  };
+  const wait = async (id: number, ms: number): Promise<MachineCommand> => {
+    const until = Date.now() + ms;
+    for (;;) {
+      const c = store.command(id);
+      if (FINAL.includes(c.status)) return c;
+      if (Date.now() > until) throw new BusError(`Foreman no ha contestado a tiempo (${c.status}). ¿Está en marcha serve?`);
+      await sleep(250);
+    }
+  };
+  const ask = async (machineId: string, kind: 'status' | 'read' | 'query', input: Record<string, any>, ms: number) => {
+    const c = await wait(store.queue({ machine: machineId, ticketId: null, kind, input, actor: advisor }), ms);
+    if (c.status === 'failed') throw new BusError(c.error ?? 'falló');
+    return c.output ?? '';
+  };
+  const noCall = () => {
+    throw new BusError('esta herramienta espera a la máquina: llámala de forma normal');
+  };
+  const cut = (s: string, n: number) => (s.length > n ? `[…]\n${s.slice(-n)}` : s);
+  const machineArg = { machine: str('El id o el nombre de la máquina (machines_list).') };
+  return [
+    {
+      name: 'machines_list',
+      description: 'Las máquinas del proyecto (servidores por SSH, cada una con su operador): qué son, qué corre en ellas y si puedes consultarlas tú.',
+      inputSchema: schema({}),
+      call: () =>
+        store
+          .list()
+          .map(
+            (m) =>
+              `${m.id} — ${m.name} (${address(m)}), operador «${m.id}», modo ${MODE_LABEL[m.mode]}. ` +
+              `${m.advisorsLook ? 'Puedes consultarla con machine_query.' : 'Solo puedes verla (machine_look, machine_log): la persona no deja que los consejeros ejecuten nada en ella.'}\n` +
+              `  Qué es: ${m.role.replace(/\n/g, '\n  ')}`,
+          )
+          .join('\n\n'),
+    },
+    {
+      name: 'machine_look',
+      description: 'Cómo está una máquina: si está conectada, si su operador está ejecutando algo y lo que se ve ahora en su consola. No ejecuta nada.',
+      inputSchema: schema(machineArg, ['machine']),
+      call: noCall,
+      run: async (a) => {
+        const m = machine(a);
+        const status = await ask(m.id, 'status', {}, 30_000);
+        const screen = await ask(m.id, 'read', { lines: 40 }, 30_000).catch((e) => `(no se pudo leer la consola: ${(e as Error).message})`);
+        return `${status}\n\nLo que se ve en la consola:\n${screen}`;
+      },
+    },
+    {
+      name: 'machine_log',
+      description: 'Lo último que se ha hecho en una máquina (su operador y los consejeros), con la salida de cada comando, lo más reciente primero. No ejecuta nada.',
+      inputSchema: schema({ ...machineArg, limit: int('Cuántos, de 1 a 30 (por defecto 10).') }, ['machine']),
+      call: (a) => {
+        const m = machine(a);
+        const limit = Math.min(30, Math.max(1, Number(a.limit) || 10));
+        const list = store.recent(m.id, 200).filter((c) => ['run', 'upload', 'download', 'query'].includes(c.kind)).slice(0, limit);
+        if (!list.length) return `En ${m.name} aún no se ha hecho nada.`;
+        return list
+          .map((c) => {
+            const who = c.actor ? `consejero ${c.actor}` : `operador${c.ticketId ? `, ticket #${c.ticketId}` : ''}`;
+            const what = c.kind === 'run' || c.kind === 'query' ? c.input.command : `${c.kind === 'upload' ? 'subir' : 'bajar'} ${c.input.local} ↔ ${c.input.remote}`;
+            const result = c.status === 'done' ? (c.output ? cut(c.output, 2000) : '') : `(${c.status}${c.error && c.error !== 'running' ? `: ${c.error}` : ''})`;
+            return `[${c.createdAt}] ${who}: ${what}${c.why ? `\n  Por qué: ${c.why}` : ''}\n${result}`;
+          })
+          .join('\n\n---\n\n');
+      },
+    },
+    {
+      name: 'machine_query',
+      description:
+        'Ejecuta en una máquina un comando que solo mira (ls, cat, tail -n, df -h, free -m, ps, systemctl status, journalctl --no-pager -n, docker ps…), sin terminal y aparte de la consola del operador: no le molesta. ' +
+        'Solo en las máquinas donde la persona lo permite, y solo comandos de consulta: sin ; && | > ni sustituciones. Para cambiar algo, propónselo al Chat (propose_to_chat), que se lo encarga al operador.',
+      inputSchema: schema({ ...machineArg, command: str('El comando, de los que solo miran.') }, ['machine', 'command']),
+      call: noCall,
+      run: async (a) => {
+        const m = machine(a);
+        if (!m.advisorsLook) throw new BusError(`la persona no deja a los consejeros ejecutar nada en «${m.name}»: mira con machine_look y machine_log, o pídelo al Chat con propose_to_chat`);
+        const command = String(a.command ?? '').trim();
+        if (COMMAND_CONTROLS.test(command)) throw new BusError('el comando no puede llevar caracteres de control');
+        if (command.length > MACHINE_LIMITS.command) throw new BusError(`el comando, como mucho ${MACHINE_LIMITS.command} caracteres`);
+        if (!isReadOnly(command, m.readOnly))
+          throw new BusError('solo comandos que miran (ls, cat, tail -n, df, free, ps, systemctl status, journalctl…), sin ; && | > ni sustituciones. Para cambiar algo, propónselo al Chat');
+        return ask(m.id, 'query', { command }, 60_000);
+      },
+    },
+  ];
 }
 
 export function serveMcp(config: Config) {

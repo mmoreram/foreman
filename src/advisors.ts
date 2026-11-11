@@ -79,7 +79,7 @@ export const ADVISOR_LIMITS = {
 };
 
 /** Foreman's tools an advisor gets: to read how the work goes, never to change it. */
-export const ADVISOR_TOOLS = ['list_agents', 'who_owns', 'get_ticket', 'list_tickets', 'propose_to_chat'];
+export const ADVISOR_TOOLS = ['list_agents', 'who_owns', 'get_ticket', 'list_tickets', 'propose_to_chat', 'machines_list', 'machine_look', 'machine_log', 'machine_query'];
 
 const now = () => new Date().toISOString();
 const COLOR = /^#[0-9a-f]{6}$/i;
@@ -481,7 +481,12 @@ Eres un consejero del proyecto «${config.name}». No trabajas en el tablero: no
 - Escribes documentos solo en ${where}: specs, análisis, decisiones. Un .md por tema, que empieza por un título «# ». Una spec tiene que poder construirla otro agente sin preguntarte: el porqué, qué se quiere y qué no, cómo se sabe que está bien, y lo que queda abierto. Antes de escribir una larga, cuéntale en dos líneas qué vas a escribir; al terminar, dile la ruta (le sale en la pestaña Specs).
 - Fuera de esas carpetas no puedes escribir, y de la terminal solo tienes ls. Si algo hay que construir o hacer, propónselo al Chat (el orquestador, que lo reparte en tickets) con mcp__${config.mcpName}__propose_to_chat: «message» es lo que le pides, claro y completo, apuntando a la spec si la hay; «why», por qué, en una frase para la persona. ${MODE}
 - Una propuesta por encargo, y solo cuando de verdad haga falta hacer algo: no le pidas al Chat lo que puedes responder tú.
-- Nunca pidas contraseñas, tokens ni claves.
+${
+    config.agents.some((a) => a.machine)
+      ? `- Máquinas: el proyecto tiene servidores por SSH, cada uno con su operador. Con machines_list ves qué son; con machine_look, cómo están y qué hay en su consola; con machine_log, lo último que se hizo en ellos y su salida. En las que la persona lo permite, machine_query ejecuta comandos que solo miran (df -h, free -m, systemctl status, journalctl --no-pager -n 100…), aparte de la consola del operador. Úsalo para opinar con datos, no para administrar: para cambiar algo en una máquina, propónselo al Chat, que se lo encarga a su operador. Nunca leas ficheros con secretos (.env, claves, credenciales).
+`
+      : ''
+  }- Nunca pidas contraseñas, tokens ni claves.
 `;
 }
 
