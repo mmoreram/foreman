@@ -119,9 +119,24 @@ export function subagentsFor(config: Config, role: SubagentRole): Record<string,
   return out;
 }
 
-/** `--agents` for a run, or nothing if it gets none. */
-export function subagentArgs(config: Config, role: SubagentRole): string[] {
+/**
+ * `--agents` for a run, or nothing if it gets none. `web`: «filtered» reads pages through
+ * Foreman's web_fetch (checked, webguard.ts) instead of WebFetch; «none» takes the web away, and
+ * with it the subagents that are only for the web (an advisor's conversation that saw a machine).
+ */
+export function subagentArgs(config: Config, role: SubagentRole, web: 'open' | 'filtered' | 'none' = 'open'): string[] {
   const set = subagentsFor(config, role);
+  if (web !== 'open') {
+    const fetchTool = `mcp__${config.mcpName}__web_fetch`;
+    for (const [name, def] of Object.entries(set)) {
+      if (!def.tools) continue;
+      const usedWeb = def.tools.some((t) => t === 'WebSearch' || t === 'WebFetch');
+      let tools = def.tools.filter((t) => t !== 'WebFetch' && (web === 'filtered' || t !== 'WebSearch'));
+      if (web === 'filtered' && def.tools.includes('WebFetch')) tools = [...tools, fetchTool];
+      if (web === 'none' && usedWeb && name === 'investigador') delete set[name];
+      else set[name] = { ...def, tools };
+    }
+  }
   return Object.keys(set).length ? ['--agents', JSON.stringify(set)] : [];
 }
 

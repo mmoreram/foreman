@@ -657,6 +657,8 @@ CREATE TABLE IF NOT EXISTS advisor_conversations (
   session_id TEXT,
   seen_id INTEGER NOT NULL DEFAULT 0,
   read_id INTEGER NOT NULL DEFAULT 0,
+  -- The machines it has looked at (JSON list of names): from then on, no web (webguard.ts).
+  tainted TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -770,8 +772,31 @@ CREATE TABLE IF NOT EXISTS machines (
   autostart INTEGER NOT NULL DEFAULT 1,
   -- The advisors may run read-only queries on it (apart from the operator's console).
   advisors_look INTEGER NOT NULL DEFAULT 0,
+  -- What the advisors may look at besides the general state: {services, logs, containers}.
+  advisor_catalog TEXT,
   created_at TEXT NOT NULL
 );
+-- Web pages checked for instructions aimed at an agent (webguard.ts), by their text's hash.
+CREATE TABLE IF NOT EXISTS web_checks (
+  hash TEXT PRIMARY KEY,
+  verdict TEXT NOT NULL,
+  fragment TEXT,
+  reason TEXT,
+  created_at TEXT NOT NULL
+);
+-- Pages kept from an advisor because they looked like instructions for it; the person may let one through.
+CREATE TABLE IF NOT EXISTS web_blocks (
+  id INTEGER PRIMARY KEY,
+  advisor TEXT NOT NULL,
+  conversation_id INTEGER NOT NULL,
+  url TEXT NOT NULL,
+  fragment TEXT,
+  reason TEXT,
+  status TEXT NOT NULL DEFAULT 'blocked',
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS web_blocks_conversation ON web_blocks(conversation_id, id);
 CREATE TABLE IF NOT EXISTS machine_commands (
   id INTEGER PRIMARY KEY,
   machine TEXT NOT NULL,
@@ -1112,6 +1137,9 @@ export class Bus {
     // The machine's user, in its own field: «root@vps» becomes user «root» and host «vps».
     const machineColumns = new Set(this.db.prepare('PRAGMA table_info(machines)').all().map((c) => String(c.name)));
     if (!machineColumns.has('advisors_look')) this.db.exec('ALTER TABLE machines ADD COLUMN advisors_look INTEGER NOT NULL DEFAULT 0');
+    if (!machineColumns.has('advisor_catalog')) this.db.exec('ALTER TABLE machines ADD COLUMN advisor_catalog TEXT');
+    const advisorConversationColumns = new Set(this.db.prepare('PRAGMA table_info(advisor_conversations)').all().map((c) => String(c.name)));
+    if (!advisorConversationColumns.has('tainted')) this.db.exec('ALTER TABLE advisor_conversations ADD COLUMN tainted TEXT');
     const commandColumns = new Set(this.db.prepare('PRAGMA table_info(machine_commands)').all().map((c) => String(c.name)));
     if (!commandColumns.has('actor')) this.db.exec('ALTER TABLE machine_commands ADD COLUMN actor TEXT');
     if (!machineColumns.has('user')) {

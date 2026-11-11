@@ -1,6 +1,6 @@
 import { sshBans } from './machines.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createWriteStream, mkdirSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { BusError, MODELS, type Bus } from './bus.ts';
 import { HUMAN, type Config } from './config.ts';
@@ -164,6 +164,7 @@ export class AdvisorStore {
     try {
       this.db.prepare('DELETE FROM advisor_messages WHERE conversation_id IN (SELECT id FROM advisor_conversations WHERE advisor = ?)').run(id);
       this.db.prepare('DELETE FROM advisor_proposals WHERE advisor = ?').run(id);
+      this.db.prepare('DELETE FROM web_blocks WHERE advisor = ?').run(id);
       this.db.prepare('DELETE FROM advisor_conversations WHERE advisor = ?').run(id);
       // Only the list: the files stay where they are.
       this.db.prepare('DELETE FROM advisor_documents WHERE advisor = ?').run(id);
@@ -223,7 +224,9 @@ export class AdvisorStore {
     this.conversation(id);
     this.db.prepare('DELETE FROM advisor_messages WHERE conversation_id = ?').run(id);
     this.db.prepare('DELETE FROM advisor_proposals WHERE conversation_id = ?').run(id);
+    this.db.prepare('DELETE FROM web_blocks WHERE conversation_id = ?').run(id);
     this.db.prepare('DELETE FROM advisor_conversations WHERE id = ?').run(id);
+    rmSync(taintFile(this.bus.config, id), { force: true });
   }
 
   /** The files it has written or edited, the latest first. */
@@ -341,7 +344,8 @@ export class AdvisorStore {
     const waiting = Number(this.db.prepare("SELECT COUNT(*) AS n FROM advisor_proposals WHERE conversation_id = ? AND status = 'pending'").get(conversationId)?.n ?? 0);
     if (waiting >= ADVISOR_LIMITS.pendingProposals)
       throw new BusError(`ya hay ${waiting} propuestas esperando a la persona en esta conversación: espera a que decida`);
-    const auto = a.chatMode === 'free' && this.sentToday(advisor) < ADVISOR_LIMITS.freePerDay;
+    // A conversation that saw a machine always asks: what it sends could carry something of it.
+    const auto = a.chatMode === 'free' && !this.tainted(conversationId).length && this.sentToday(advisor) < ADVISOR_LIMITS.freePerDay;
     const at = now();
     const id = Number(
       this.db
@@ -404,6 +408,54 @@ export class AdvisorStore {
     this.db.prepare("UPDATE advisor_proposals SET status = 'failed', error = ? WHERE id = ?").run(error, id);
   }
 
+  // ── Machines seen: from then on, the conversation has no web ──
+
+  /** The machines a conversation has looked at. */
+  tainted(conversationId: number): string[] {
+    const v = this.db.prepare('SELECT tainted FROM advisor_conversations WHERE id = ?').get(conversationId)?.tainted;
+    return v ? JSON.parse(String(v)) : [];
+  }
+
+  /** It looked at a machine: noted in the database, and in the file the web guard (bin/foreman-guard) checks during this turn. */
+  taint(conversationId: number, machine: string) {
+    const list = this.tainted(conversationId);
+    if (!list.includes(machine)) this.db.prepare('UPDATE advisor_conversations SET tainted = ? WHERE id = ?').run(JSON.stringify([...list, machine]), conversationId);
+    const file = taintFile(this.bus.config, conversationId);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, machine);
+  }
+
+  // ── Web pages kept from it ──
+
+  blockPage(advisor: string, conversationId: number, url: string, fragment: string | null, reason: string | null): number {
+    return Number(
+      this.db
+        .prepare('INSERT INTO web_blocks (advisor, conversation_id, url, fragment, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(advisor, conversationId, url, fragment, reason, now()).lastInsertRowid,
+    );
+  }
+
+  webBlocks(conversationId: number): WebBlock[] {
+    return this.db.prepare('SELECT * FROM web_blocks WHERE conversation_id = ? ORDER BY id').all(conversationId).map(toWebBlock);
+  }
+
+  webBlock(id: number): WebBlock {
+    const r = this.db.prepare('SELECT * FROM web_blocks WHERE id = ?').get(id);
+    if (!r) throw new BusError(`no existe el bloqueo ${id}`);
+    return toWebBlock(r);
+  }
+
+  /** «Cargarla igualmente»: the person lets that page through, in that conversation. */
+  allowPage(id: number) {
+    const b = this.webBlock(id);
+    if (b.status !== 'blocked') throw new BusError('esa página ya está decidida');
+    this.db.prepare("UPDATE web_blocks SET status = 'allowed', decided_at = ? WHERE id = ?").run(now(), id);
+  }
+
+  pageAllowed(conversationId: number, url: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM web_blocks WHERE conversation_id = ? AND url = ? AND status = 'allowed'").get(conversationId, url);
+  }
+
   /** What the person decided on its proposals since its last turn, for the next one; marked told. */
   takeDecided(conversationId: number): Proposal[] {
     const list = this.db
@@ -413,6 +465,26 @@ export class AdvisorStore {
     if (list.length) this.db.prepare(`UPDATE advisor_proposals SET told = 1 WHERE id IN (${list.map(() => '?').join(', ')})`).run(...list.map((p) => p.id));
     return list;
   }
+}
+
+export type WebBlock = { id: number; advisor: string; conversationId: number; url: string; fragment: string | null; reason: string | null; status: 'blocked' | 'allowed'; createdAt: string };
+
+function toWebBlock(r: Record<string, any>): WebBlock {
+  return {
+    id: Number(r.id),
+    advisor: String(r.advisor),
+    conversationId: Number(r.conversation_id),
+    url: String(r.url),
+    fragment: r.fragment ?? null,
+    reason: r.reason ?? null,
+    status: r.status === 'allowed' ? 'allowed' : 'blocked',
+    createdAt: String(r.created_at),
+  };
+}
+
+/** The file bin/foreman-guard looks for: there, the conversation has seen a machine. */
+export function taintFile(config: Config, conversationId: number): string {
+  return join(dirname(config.db), 'taint', `advisor-${conversationId}`);
 }
 
 function toProposal(r: Record<string, any>): Proposal {

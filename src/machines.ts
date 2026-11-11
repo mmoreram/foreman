@@ -41,8 +41,10 @@ export type Machine = {
   readOnly: string[];
   /** Connect when Foreman starts. */
   autostart: boolean;
-  /** The advisors may run read-only queries on it, apart from the operator's console. */
+  /** The advisors may run the catalog's queries on it, apart from the operator's console. */
   advisorsLook: boolean;
+  /** What they may look at besides the general state. */
+  advisorCatalog: AdvisorCatalog;
   createdAt: string;
 };
 
@@ -133,22 +135,91 @@ export function isReadOnly(command: string, extra: string[] = []): boolean {
 }
 
 /**
- * An advisor's query (machine_query) is stricter than an operator's looking command: an advisor
- * also reads the web, and a page could talk it into reading a secret to send it out. So the paths
- * go literal (no quotes, variables, globs or ~ that would hide a name), nothing that reads secrets
- * by name, and no command that dumps them in bulk (docker inspect's environment, ps e, grep -r).
- * A brake, not a wall: a secret in a file with an innocent name is still readable.
+ * What an advisor may look at on a machine (machine_query): a catalog, never a free command. The
+ * general state is always there; services, log files and containers, only the ones the person
+ * listed in the machine's card. Foreman builds each command itself from a fixed template, so
+ * nothing the advisor writes reaches the shell but a name from those lists.
  */
-const HIDES_NAMES = /[$'"\\*?[\]{}~]/;
-const SECRET_NAMES =
-  /\.env\b|\.env\.|\.ssh\b|id_(rsa|dsa|ecdsa|ed25519)|\.(pem|key|p12|pfx|jks|keystore|kdbx)\b|shadow|\/root\b|\.netrc|\.pgpass|\.my\.cnf|\.git-credentials|\.aws\b|\.azure\b|\.gcloud|\.config\/gcloud|\.docker\/config|\.kube\b|\.npmrc|\.pypirc|\.htpasswd|wp-config|credential|secret|passw|token|private|environ\b|\.vault|auth\.json|\.bash_history|\.zsh_history|\.mysql_history|\.psql_history/i;
-const BULK = /^(docker\s+inspect|docker\s+compose\s+config)\b|^(grep|egrep|zgrep)\s(.*\s)?(-\w*[rR]\w*|--recursive|--dereference-recursive)(\s|$)|^ps\s+(.*\s)?[a-z]*e[a-z]*(\s|$)/;
+export type AdvisorCatalog = { services: string[]; logs: string[]; containers: string[] };
+export const EMPTY_CATALOG: AdvisorCatalog = { services: [], logs: [], containers: [] };
 
-export function isAdvisorQuery(command: string, extra: string[] = []): boolean {
-  const c = command.trim();
-  if (!isReadOnly(c, extra)) return false;
-  if (HIDES_NAMES.test(c) || SECRET_NAMES.test(c) || BULK.test(c)) return false;
-  return true;
+/** Names a secret file goes by: never in the catalog. */
+export const SECRET_NAMES =
+  /\.env\b|\.env\.|\.ssh\b|id_(rsa|dsa|ecdsa|ed25519)|\.(pem|key|p12|pfx|jks|keystore|kdbx)\b|shadow|\/root\b|\.netrc|\.pgpass|\.my\.cnf|\.git-credentials|\.aws\b|\.azure\b|\.gcloud|\.docker\/config|\.kube\b|\.npmrc|\.pypirc|\.htpasswd|wp-config|credential|secret|passw|token|private|environ\b|\.vault|auth\.json|_history\b/i;
+
+const UNIT = /^[A-Za-z0-9@._:-]{1,100}$/;
+const CONTAINER = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const LOG_PATH = /^\/[A-Za-z0-9._@+/-]{1,250}$/;
+
+export function parseCatalog(raw: unknown): AdvisorCatalog {
+  const list = (k: keyof AdvisorCatalog): string[] => {
+    const v = (raw as any)?.[k];
+    const items = (Array.isArray(v) ? v : typeof v === 'string' ? v.split('\n') : []).map((x: unknown) => String(x).trim()).filter(Boolean);
+    return [...new Set<string>(items)];
+  };
+  const out = { services: list('services'), logs: list('logs'), containers: list('containers') };
+  for (const [k, items] of Object.entries(out)) if (items.length > 30) throw new BusError(`como mucho 30 en ${k}`);
+  for (const u of out.services) if (!UNIT.test(u)) throw new BusError(`«${u}»: un servicio es su nombre en systemd (nginx, web.service), sin espacios`);
+  for (const c of out.containers) if (!CONTAINER.test(c)) throw new BusError(`«${c}»: un contenedor es su nombre en Docker, sin espacios`);
+  for (const l of out.logs) {
+    if (!LOG_PATH.test(l) || l.split('/').includes('..')) throw new BusError(`«${l}»: un log es una ruta absoluta (/var/log/nginx/error.log), sin espacios ni «..»`);
+    if (SECRET_NAMES.test(l)) throw new BusError(`«${l}»: tiene nombre de fichero con secretos; los consejeros no lo leen`);
+  }
+  return out;
+}
+
+export type Probe = 'system' | 'processes' | 'ports' | 'versions' | 'docker' | 'service' | 'service_logs' | 'log' | 'container_logs';
+export const PROBES: Record<Probe, { label: string; target?: keyof AdvisorCatalog; lines?: boolean }> = {
+  system: { label: 'carga, memoria y disco' },
+  processes: { label: 'los procesos que más CPU usan' },
+  ports: { label: 'los puertos abiertos y quién escucha' },
+  versions: { label: 'el sistema y las versiones de lo instalado' },
+  docker: { label: 'los contenedores de Docker' },
+  service: { label: 'el estado de un servicio', target: 'services' },
+  service_logs: { label: 'los logs de un servicio (journalctl)', target: 'services', lines: true },
+  log: { label: 'las últimas líneas de un log', target: 'logs', lines: true },
+  container_logs: { label: 'los logs de un contenedor', target: 'containers', lines: true },
+};
+
+/**
+ * The command of a probe, from its template; checks the target is one the person listed. Throws
+ * what the advisor can do instead.
+ */
+export function probeCommand(machine: Pick<Machine, 'name' | 'advisorCatalog'>, probe: string, target?: unknown, lines?: unknown): string {
+  const p = PROBES[probe as Probe];
+  if (!p) throw new BusError(`no existe la consulta «${probe}»: ${Object.keys(PROBES).join(', ')}`);
+  const n = Math.min(500, Math.max(1, Math.trunc(Number(lines)) || 100));
+  let t = '';
+  if (p.target) {
+    t = String(target ?? '').trim();
+    const allowed = machine.advisorCatalog[p.target];
+    if (!allowed.includes(t))
+      throw new BusError(
+        allowed.length
+          ? `«${t}» no está entre los que la persona deja mirar en ${machine.name}: ${allowed.join(', ')}`
+          : `en ${machine.name} la persona no ha puesto ningún ${p.target === 'services' ? 'servicio' : p.target === 'logs' ? 'log' : 'contenedor'} que puedas mirar`,
+      );
+  }
+  switch (probe as Probe) {
+    case 'system':
+      return 'uptime; echo; free -m; echo; df -h -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null || df -h';
+    case 'processes':
+      return 'ps -eo pid,user,%cpu,%mem,etime,comm --sort=-%cpu | head -n 25';
+    case 'ports':
+      return 'ss -tlnp 2>/dev/null || ss -tln';
+    case 'versions':
+      return 'uname -srm; grep -E "^(PRETTY_NAME|VERSION)=" /etc/os-release 2>/dev/null; command -v nginx >/dev/null && nginx -v 2>&1; for c in node python3 php psql mysql docker pm2 redis-server; do command -v $c >/dev/null && echo "$c: $($c --version 2>&1 | head -n 1)"; done; true';
+    case 'docker':
+      return 'docker ps -a --format "table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"';
+    case 'service':
+      return `systemctl status ${t} --no-pager -n 0`;
+    case 'service_logs':
+      return `journalctl -u ${t} --no-pager -n ${n}`;
+    case 'log':
+      return `tail -n ${n} ${t}`;
+    case 'container_logs':
+      return `docker logs --tail ${n} ${t} 2>&1`;
+  }
 }
 
 // ── Secrets: the machine's password and its own key, outside the repo and the database ─────────
@@ -227,6 +298,7 @@ function toMachine(r: Record<string, any>): Machine {
     readOnly: JSON.parse(r.read_only ?? '[]'),
     autostart: !!r.autostart,
     advisorsLook: !!r.advisors_look,
+    advisorCatalog: r.advisor_catalog ? { ...EMPTY_CATALOG, ...JSON.parse(r.advisor_catalog) } : { ...EMPTY_CATALOG },
     createdAt: String(r.created_at),
   };
 }
@@ -305,12 +377,13 @@ export class MachineStore {
     const tmux = input.tmux === undefined ? true : !!input.tmux;
     const autostart = input.autostart === undefined ? true : !!input.autostart;
     const advisorsLook = !!input.advisorsLook;
+    const advisorCatalog = parseCatalog(input.advisorCatalog);
     const id = typeof input.id === 'string' ? input.id : '';
     if (id) {
       this.get(id);
       this.db
-        .prepare('UPDATE machines SET name = ?, color = ?, host = ?, user = ?, role = ?, model = ?, mode = ?, tmux = ?, read_only = ?, autostart = ?, advisors_look = ? WHERE id = ?')
-        .run(name, color, host, user || null, role, model, mode, tmux ? 1 : 0, JSON.stringify(readOnly), autostart ? 1 : 0, advisorsLook ? 1 : 0, id);
+        .prepare('UPDATE machines SET name = ?, color = ?, host = ?, user = ?, role = ?, model = ?, mode = ?, tmux = ?, read_only = ?, autostart = ?, advisors_look = ?, advisor_catalog = ? WHERE id = ?')
+        .run(name, color, host, user || null, role, model, mode, tmux ? 1 : 0, JSON.stringify(readOnly), autostart ? 1 : 0, advisorsLook ? 1 : 0, JSON.stringify(advisorCatalog), id);
     } else {
       if (this.list().length >= MACHINE_LIMITS.machines) throw new BusError(`como mucho ${MACHINE_LIMITS.machines} máquinas por proyecto`);
       // It names an agent: it can't be anyone else's id.
@@ -321,8 +394,8 @@ export class MachineStore {
       for (let i = 2; taken.has(next); i++) next = `${base}-${i}`;
       if (!ID.test(next)) throw new BusError('no he podido sacar un id de ese nombre');
       this.db
-        .prepare('INSERT INTO machines (id, name, color, host, user, role, model, mode, tmux, read_only, autostart, advisors_look, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(next, name, color, host, user || null, role, model, mode, tmux ? 1 : 0, JSON.stringify(readOnly), autostart ? 1 : 0, advisorsLook ? 1 : 0, now());
+        .prepare('INSERT INTO machines (id, name, color, host, user, role, model, mode, tmux, read_only, autostart, advisors_look, advisor_catalog, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(next, name, color, host, user || null, role, model, mode, tmux ? 1 : 0, JSON.stringify(readOnly), autostart ? 1 : 0, advisorsLook ? 1 : 0, JSON.stringify(advisorCatalog), now());
       input = { ...input, id: next };
     }
     this.bus.syncMachineAgents();
@@ -1239,10 +1312,9 @@ export class Machines {
       }
       if (c.kind === 'read') return this.store.finish(c.id, { status: 'done', output: await s.read(Number(c.input.lines) || 60) });
       if (c.kind === 'query') {
-        // Checked again here: what reaches serve is what counts.
-        const command = String(c.input.command ?? '');
+        // Built here, from the catalog as it is now: what reaches serve is what counts.
         if (!m.advisorsLook) throw new BusError(`la persona no deja a los consejeros consultar «${m.name}»`);
-        if (!isAdvisorQuery(command, m.readOnly)) throw new BusError('solo comandos que miran, con rutas literales y sin ficheros de secretos');
+        const command = probeCommand(m, String(c.input.probe ?? ''), c.input.target, c.input.lines);
         const r = await s.query(command);
         return this.store.finish(c.id, { status: 'done', output: `Código de salida: ${r.exitCode ?? '?'}\n${r.output || '(no escribió nada)'}`, exitCode: r.exitCode });
       }
@@ -1302,5 +1374,9 @@ export function sshBans(): string[] {
 }
 
 /** The tools an operator's run gets: Foreman's, and reading the repo and the web. Nothing local that runs or writes. */
-export const OPERATOR_TOOLS = ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'TodoWrite'];
-export const OPERATOR_BANS = ['Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
+/**
+ * An operator has its machine (secrets included) in front of it: with the web too, a page could
+ * talk it into sending one out. So no web: what it needs to look up, it asks for with a ticket.
+ */
+export const OPERATOR_TOOLS = ['Read', 'Glob', 'Grep', 'TodoWrite'];
+export const OPERATOR_BANS = ['Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'WebSearch', 'WebFetch'];

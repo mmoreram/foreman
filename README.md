@@ -40,7 +40,7 @@ You see it all in a web panel, **Foreman Board**: who is working on what, every 
 
 ## Features
 
-### <img src="docs/icons/board.svg" width="32" height="32" alt=""> Ticket board
+### <img src="docs/icons/board.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Ticket board
 
 The board (the screenshot at the top) is where you see the whole team at a glance. Every ticket follows the same standard: **what** is asked, **for whom**, **why**, and **when it counts as done**, plus optional context and limits. That standard is what lets an agent pick up a ticket cold and do the right thing.
 
@@ -51,7 +51,7 @@ Besides the usual Backlog, Doing and Done, there are two columns that matter:
 
 Each card says in one line **why it isn't moving**: "queued, Frontend is working on #9", "waiting for its subticket #9", "waiting for you for 2 min". On top, a summary of the day (open, closed, failed, runs per agent) and a list of **things worth a look**: tickets waiting on you for over a day, agents that keep failing, files edited by two agents this week.
 
-### <img src="docs/icons/question.svg" width="32" height="32" alt=""> Questions with options
+### <img src="docs/icons/question.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Questions with options
 
 When an agent hits a decision that is yours to make, it doesn't guess and it doesn't stall: it moves the ticket to **Waiting for you** with the question, its findings, and the options it sees. You click one, or write your own answer, and the agent **carries on in the same session**, with everything it had already read still in context.
 
@@ -59,7 +59,7 @@ You choose how often this happens. Each agent can *always ask*, *decide unless i
 
 ![An agent explains why the share button fails in Safari and offers three ways to fix it](docs/screenshots/ticket-question.png)
 
-### <img src="docs/icons/form.svg" width="32" height="32" alt=""> Forms
+### <img src="docs/icons/form.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Forms
 
 When an agent needs several pieces of information at once (an email, a tone, which social networks to link), it sends a **form** instead of a wall of questions: text fields, single and multiple choice, required fields marked. You fill it in once and the answers reach the agent as structured data.
 
@@ -67,7 +67,7 @@ Forms never ask for secrets: passwords and keys go through *My tasks*, so they n
 
 ![An agent asks for a contact email, a tone and the social networks to link, as a form](docs/screenshots/form.png)
 
-### <img src="docs/icons/live.svg" width="32" height="32" alt=""> Every step, live
+### <img src="docs/icons/live.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Every step, live
 
 Open any ticket and you see its runs **as they happen**: what the agent writes, which files it reads and edits, which commands it runs, which tests fail and what it does about it. Nothing happens behind your back, and when something goes wrong you can see exactly where.
 
@@ -77,7 +77,7 @@ Open any ticket and you see its runs **as they happen**: what the agent writes, 
 
 ![Ticket detail: the ticket chain and the current run, step by step, including a failing test](docs/screenshots/run.png)
 
-### <img src="docs/icons/chat.svg" width="32" height="32" alt=""> Chat with the orchestrator
+### <img src="docs/icons/chat.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Chat with the orchestrator
 
 You don't have to write tickets yourself. Tell your lead agent what you want, as you would a colleague. It reads the code and the specs, proposes a plan, asks what it needs to know, and **opens the tickets for you**, already split between the right agents and in the right order (the frontend waits for the backend, for example).
 
@@ -88,7 +88,7 @@ You don't have to write tickets yourself. Tell your lead agent what you want, as
 
 ![The Chat: the person asks for recipe search by ingredients and the lead agent explains how it split the work](docs/screenshots/chat.png)
 
-### <img src="docs/icons/tasks.svg" width="32" height="32" alt=""> My tasks: what only you can do
+### <img src="docs/icons/tasks.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;My tasks: what only you can do
 
 Some things an agent simply can't do: log in to a console, create an API key, renew a domain, press a button on a physical device. Instead of getting stuck, the agent leaves you a **task**, kept apart from the ticket conversation so it doesn't get lost:
 
@@ -99,7 +99,7 @@ You close it with **Done**, **I need more information** (the agent answers right
 
 ![A task for the person: enable Cloud Messaging in Firebase, with the reason, steps and a command to copy](docs/screenshots/tasks.png)
 
-### <img src="docs/icons/report.svg" width="32" height="32" alt=""> Reports
+### <img src="docs/icons/report.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Reports
 
 A single request of yours can turn into five tickets across three agents. When all of them are closed, Foreman puts it together in a **report**, so you don't have to piece it together yourself:
 
@@ -110,7 +110,7 @@ While some of it is still running, the report says so ("in progress · 2 of 3 cl
 
 ![A report: what Backend and Frontend did to make search ignore accents, and what's left pending](docs/screenshots/reports.png)
 
-### <img src="docs/icons/loop.svg" width="32" height="32" alt=""> Loop: progress on its own, within a budget
+### <img src="docs/icons/loop.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Loop: progress on its own, within a budget
 
 The loop is for keeping a project moving while you're away. You give it a **brief** (a goal, when it counts as done, and what it must not touch) and a **budget** (for example, at most 60% of the 5-hour window). From then on:
 
@@ -120,7 +120,7 @@ The loop is for keeping a project moving while you're away. You give it a **brie
 
 ![The Loop: a brief in progress, both usage windows against their caps, and the decision journal](docs/screenshots/loop.png)
 
-### <img src="docs/icons/calendar.svg" width="32" height="32" alt=""> Autopilot: scheduled tickets
+### <img src="docs/icons/calendar.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Autopilot: scheduled tickets
 
 Where the loop chases a goal, autopilot opens a ticket **at a set time**. "Every Monday at 9, review last week's production errors." "Every morning at 8, change the recipe of the day." "On the 28th, write the release notes." You ask the Chat and the lead agent creates the schedule.
 
@@ -130,7 +130,7 @@ Where the loop chases a goal, autopilot opens a ticket **at a set time**. "Every
 
 ![Autopilot: daily and weekly schedules with their next occurrence and who created them](docs/screenshots/autopilot.png)
 
-### <img src="docs/icons/advisor.svg" width="32" height="32" alt=""> Advisors: think before you build
+### <img src="docs/icons/advisor.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Advisors: think before you build
 
 Not every conversation should end in code. Advisors are agents **outside the board** for thinking things through with you: someone with a business head, someone who thinks about product and UX, or whatever role you write. Each one has its own colour and saved conversations.
 
@@ -140,7 +140,7 @@ Not every conversation should end in code. Advisors are agents **outside the boa
 
 ![A business advisor argues against charging for a feature, with the spec it wrote open alongside](docs/screenshots/advisor.png)
 
-### <img src="docs/icons/agents.svg" width="32" height="32" alt=""> Agents: each one's model and autonomy
+### <img src="docs/icons/agents.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Agents: each one's model and autonomy
 
 One screen for the whole team: what each agent is doing right now, its open tickets, what it closed today and the folders it owns. And two settings per agent, which apply from its next run:
 
@@ -151,19 +151,19 @@ What's forbidden (`git push`, deploying without you…) stays forbidden in all t
 
 ![The agents view: each agent with its model, its decision mode and its tickets](docs/screenshots/agents.png)
 
-### <img src="docs/icons/projects.svg" width="32" height="32" alt=""> Several projects, one panel
+### <img src="docs/icons/projects.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Several projects, one panel
 
 One Foreman serves all your projects, each with its own team, its own repository and its own database. The home page shows **everything waiting for you, across all of them**, who is working where, and each project's activity over the last day. Switching projects keeps you on the same view.
 
 ![The home page: what's waiting for you across projects, and each project's activity](docs/screenshots/overview.png)
 
-### <img src="docs/icons/newproject.svg" width="32" height="32" alt=""> New project, by talking
+### <img src="docs/icons/newproject.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;New project, by talking
 
 You don't need to write any configuration. Type a folder, and an assistant looks at it without touching anything. If there's code, it tells you what it thinks the project is; if it's empty, it asks what you want to build. After a few answers it **proposes a team**: who does what, who plans, which folders belong to whom and which model each one uses. You adjust it by talking ("merge these two", "drop the deploy one") and it writes the configuration.
 
 ![The new-project assistant asking which folder the project lives in](docs/screenshots/new.png)
 
-### <img src="docs/icons/more.svg" width="32" height="32" alt=""> And also
+### <img src="docs/icons/more.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;And also
 
 - **Plan usage always in sight**: the 5-hour and weekly windows in the top bar, with an automatic pause before you run out.
 - **Deploys with confirmation**: the *Deploy* button shows what would be published, and nobody deploys without your "yes". You follow each step live, and if it fails because of the code, a ticket to fix it opens on its own.
