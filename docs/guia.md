@@ -191,7 +191,14 @@ Lo que puede hacer está cerrado, con `--permission-mode dontAsk` y una lista de
 - **Pide permiso** (por defecto): la propuesta sale en su conversación como una tarjeta con el mensaje y el porqué. **Enviar al Chat** la manda, **Editar** te deja retocarla antes y **Descartar** la tira. Mientras espera, su peón lleva un «!». En su siguiente turno, Foreman le dice qué decidiste (y, si la retocaste, cómo salió).
 - **Libre**: la manda sin preguntar, como mucho 10 al día por consejero; pasado eso, vuelve a pedir permiso. Solo mientras habla contigo: los consejeros no trabajan solos.
 
-**Las máquinas.** En un proyecto con máquinas, los consejeros las ven siempre: `machines_list` (qué son), `machine_look` (si están conectadas y qué hay en la consola) y `machine_log` (lo último que hizo el operador, con su salida). No ejecutan nada. Si en la ficha de una máquina marcas **Los consejeros pueden mirar** (apagado por defecto), pueden además lanzar en ella comandos que solo miran con `machine_query`, nunca otros, sea cual sea el modo de la máquina. Van por la misma conexión, pero aparte de la consola del operador: sin terminal, sin escribir donde él trabaja y sin molestarle. Quedan en sus últimos comandos, con el nombre del consejero. Para cambiar algo en una máquina, el consejero se lo propone al Chat, que se lo encarga al operador.
+**Las máquinas.** En un proyecto con máquinas, los consejeros las ven siempre: `machines_list` (qué son), `machine_look` (si están conectadas y qué hay en la consola) y `machine_log` (lo último que hizo el operador, con su salida). No ejecutan nada. Si en la ficha de una máquina marcas **Los consejeros pueden mirar** (apagado por defecto), pueden además lanzar en ella comandos que solo miran con `machine_query`, nunca otros, sea cual sea el modo de la máquina. Van por la misma conexión, pero aparte de la consola del operador: sin terminal, sin escribir donde él trabaja y sin molestarle. Quedan en sus últimos comandos, con el nombre del consejero. Son más estrictas que las del operador, porque un consejero también lee la web y una página podría intentar convencerle de leer un secreto para sacarlo fuera. Por eso, en sus consultas:
+- las rutas van tal cual: sin comillas, `$`, `~`, comodines ni llaves, que podrían esconder un nombre;
+- no se puede leer nada con nombre de secreto (`.env`, `.ssh`, claves, `credentials`, `secret`, `token`, `passw…`, `/root`, `shadow`…);
+- no valen los comandos que vuelcan secretos de golpe: `docker inspect`, `ps e` y `grep -r`.
+
+Es un freno, no una muralla: un secreto en un fichero de nombre inocente se puede leer. Marca la casilla solo en máquinas donde eso no te preocupe.
+
+Para cambiar algo en una máquina, el consejero se lo propone al Chat, que se lo encarga al operador.
 
 Cada propuesta enviada abre una **conversación nueva** en el Chat, titulada «De <consejero>: …», con su mensaje marcado con el consejero. La tarjeta enlaza con ella. Como mucho, 5 propuestas esperando por conversación.
 

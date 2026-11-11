@@ -9,7 +9,7 @@ import { AdvisorStore } from '../src/advisors.ts';
 import { Bus } from '../src/bus.ts';
 import { loadConfig } from '../src/config.ts';
 import { Dispatcher, runTools } from '../src/dispatcher.ts';
-import { hostArgs, isReadOnly, Machines, MachineSession, MachineStore, readSecret, secretsDir } from '../src/machines.ts';
+import { hostArgs, isAdvisorQuery, isReadOnly, Machines, MachineSession, MachineStore, readSecret, secretsDir } from '../src/machines.ts';
 import { tools } from '../src/mcp.ts';
 import { ticket } from './helpers.ts';
 
@@ -50,6 +50,11 @@ test('máquinas: los comandos que solo miran, y los que no', () => {
   for (const c of ['ls\rrm -rf x', 'ls\x0f', 'cat \x1b[A', 'rm -rf /tmp/x', 'ls; rm x', 'cat a > b', 'ls | sh', 'echo $(id)', 'find / -delete', 'journalctl --vacuum-size=1M', 'systemctl restart nginx', 'sudo ls', 'ls\nrm x', ''])
     assert.ok(!isReadOnly(c), c);
   assert.ok(isReadOnly('pm2 list', ['pm2 list']), 'los propios de la máquina');
+  // An advisor's queries: stricter (it reads the web too: nothing that reads or hides a secret's name).
+  for (const c of ['df -h /', 'free -m', 'ps -ef', 'ps aux', 'tail -n 50 /var/log/nginx/error.log', 'systemctl status nginx', 'ls -la /var/www', 'grep error /var/log/syslog'])
+    assert.ok(isAdvisorQuery(c), c);
+  for (const c of ['cat /var/www/app/.env', 'cat app.env', 'cat .env.production', 'ls ~/.ssh', 'cat /root/x', 'cat /etc/shadow', 'cat "/var/www/.e"nv', 'cat /var/www/.e*', 'cat $HOME/x', 'cat config/credentials.yml', 'cat secrets.json', 'docker inspect web', 'ps auxe', 'ps e', 'grep -r DB_ /var/www', 'cat /proc/1/environ', 'cat wp-config.php', 'cat server.key', 'rm x'])
+    assert.ok(!isAdvisorQuery(c), c);
   // Commands of the list that change things with some arguments.
   for (const c of ['hostname -I', 'date +%F', 'ip a', 'ip route show', 'git branch -a', 'crontab -l', 'crontab -l -u www-data', 'nginx -t', 'ss -tlnp'])
     assert.ok(isReadOnly(c), c);
@@ -205,6 +210,7 @@ test('máquinas: la sesión con ssh, los comandos del operador por la cola, y la
     assert.doesNotMatch(s.screen().slice(screenBefore), /ls subido/, 'no pasa por la consola del operador');
     await assert.rejects(call('machine_query', { machine: 'vps', command: 'rm -rf web' }), /solo comandos que miran/);
     await assert.rejects(call('machine_query', { machine: 'vps', command: 'ls > fuera' }), /solo comandos que miran/);
+    await assert.rejects(call('machine_query', { machine: 'vps', command: 'cat web/.env' }), /nada que lea secretos/);
     assert.match(await call('machine_log', { machine: 'vps', limit: 1 }), /consejero negocio: ls subido\nCódigo de salida: 0/);
     assert.ok(!tools(bus, { agent: 'dev', ticketId: t.id }).some((x) => x.name === 'machine_query'), 'los agentes de la crew no');
   } finally {

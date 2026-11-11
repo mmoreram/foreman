@@ -7,7 +7,7 @@ import { formatLocal, nextOccurrence } from './schedule.ts';
 import { fromEnv, type Config } from './config.ts';
 import { ticketLine, ticketText } from './format.ts';
 import { misroutes, ownerOf } from './routing.ts';
-import { address, COMMAND_CONTROLS, isReadOnly, MACHINE_LIMITS, MachineStore, MODE_LABEL, type CommandStatus, type MachineCommand } from './machines.ts';
+import { address, COMMAND_CONTROLS, isAdvisorQuery, isReadOnly, MACHINE_LIMITS, MachineStore, MODE_LABEL, type CommandStatus, type MachineCommand } from './machines.ts';
 
 type Args = Record<string, any>;
 type Tool = {
@@ -969,6 +969,10 @@ function advisorMachineTools(bus: Bus, advisor: string): Tool[] {
         if (command.length > MACHINE_LIMITS.command) throw new BusError(`el comando, como mucho ${MACHINE_LIMITS.command} caracteres`);
         if (!isReadOnly(command, m.readOnly))
           throw new BusError('solo comandos que miran (ls, cat, tail -n, df, free, ps, systemctl status, journalctl…), sin ; && | > ni sustituciones. Para cambiar algo, propónselo al Chat');
+        if (!isAdvisorQuery(command, m.readOnly))
+          throw new BusError(
+            'no: las rutas van tal cual (sin comillas, $, ~, comodines ni llaves) y nada que lea secretos (.env, claves, .ssh, credenciales, tokens, contraseñas, docker inspect, ps e, grep -r). Si de verdad hace falta, pídeselo a la persona',
+          );
         return ask(m.id, 'query', { command }, 60_000);
       },
     },

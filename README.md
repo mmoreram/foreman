@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/icons/foreman.svg" width="72" height="72" alt="">
+
 # Foreman
 
 **A team of Claude Code agents that split the work among themselves.<br>You make the calls; they hand each other tickets.**
@@ -38,82 +40,139 @@ You see it all in a web panel, **Foreman Board**: who is working on what, every 
 
 ## Features
 
-### 🗂️ Ticket board
+### <img src="docs/icons/board.svg" width="32" height="32" alt=""> Ticket board
 
-Every ticket says what is asked, for whom, why and **when it counts as done**. The columns are the usual ones plus two that matter: **Blocked** (waiting on another ticket, using nothing) and **Waiting for you**. Each card explains in one line **why it isn't moving**: "queued, Frontend is working on #9", "waiting for its subticket", "waiting for you for 2 min".
+The board (the screenshot at the top) is where you see the whole team at a glance. Every ticket follows the same standard: **what** is asked, **for whom**, **why**, and **when it counts as done**, plus optional context and limits. That standard is what lets an agent pick up a ticket cold and do the right thing.
 
-### ❓ Questions, options and forms
+Besides the usual Backlog, Doing and Done, there are two columns that matter:
 
-When an agent needs something, it asks you with one-click options, or with a form if it needs several pieces of information. You answer and it carries on in the same session, without losing context.
+- **Blocked**: tickets waiting on a subticket, on other tickets, or on a task of yours. They use no run and no quota while they wait.
+- **Waiting for you**: a question, an approval, or a ticket Foreman handed back because something went wrong.
 
-| A question with options | A form |
-|---|---|
-| ![An agent asks how to fix the share button in Safari, offering three options](docs/screenshots/ticket-question.png) | ![An agent asks for an email, a tone and social links to write a page](docs/screenshots/form.png) |
+Each card says in one line **why it isn't moving**: "queued, Frontend is working on #9", "waiting for its subticket #9", "waiting for you for 2 min". On top, a summary of the day (open, closed, failed, runs per agent) and a list of **things worth a look**: tickets waiting on you for over a day, agents that keep failing, files edited by two agents this week.
 
-### 👀 Every step, live
+### <img src="docs/icons/question.svg" width="32" height="32" alt=""> Questions with options
 
-You see what each agent does as it does it: which files it reads and edits, which commands it runs, which tests fail. You also get the whole **ticket chain**, from your request down to the last subticket. And if you don't want to read all of it, **"Explain this ticket"** sums it up in plain words.
+When an agent hits a decision that is yours to make, it doesn't guess and it doesn't stall: it moves the ticket to **Waiting for you** with the question, its findings, and the options it sees. You click one, or write your own answer, and the agent **carries on in the same session**, with everything it had already read still in context.
 
-![Ticket detail: the ticket chain and the run, step by step](docs/screenshots/run.png)
+You choose how often this happens. Each agent can *always ask*, *decide unless it's irreversible* (the default), or *always decide*.
 
-### 💬 Chat with the orchestrator
+![An agent explains why the share button fails in Safari and offers three ways to fix it](docs/screenshots/ticket-question.png)
 
-Tell your lead agent what you want, as in any chat. It reads the code, proposes a plan and **opens the tickets for you**. You can have several conversations at once, each with its own memory. And if you'd rather talk than type, there's **🎤 Dictate**.
+### <img src="docs/icons/form.svg" width="32" height="32" alt=""> Forms
 
-![The Chat: the person asks for recipe search by ingredients and the lead splits the work](docs/screenshots/chat.png)
+When an agent needs several pieces of information at once (an email, a tone, which social networks to link), it sends a **form** instead of a wall of questions: text fields, single and multiple choice, required fields marked. You fill it in once and the answers reach the agent as structured data.
 
-### ✅ My tasks: what only you can do
+Forms never ask for secrets: passwords and keys go through *My tasks*, so they never pass through an agent.
 
-Some things an agent can't do: log in to a console, create a key, pay for something. For those, it leaves you a **task** with the reason, the steps and the exact commands (with a copy button). You mark it done, ask for more information or say you can't, and the agent carries on.
+![An agent asks for a contact email, a tone and the social networks to link, as a form](docs/screenshots/form.png)
 
-![A task for the person: enable Cloud Messaging in Firebase, with steps and a command](docs/screenshots/tasks.png)
+### <img src="docs/icons/live.svg" width="32" height="32" alt=""> Every step, live
 
-### 📋 Reports
+Open any ticket and you see its runs **as they happen**: what the agent writes, which files it reads and edits, which commands it runs, which tests fail and what it does about it. Nothing happens behind your back, and when something goes wrong you can see exactly where.
 
-When everything done for one of your requests is finished, you get a **report**: what each agent did, how it checked it, which files it touched and, at the top, **what's left for you** (what failed or is still pending).
+- **Ticket chain**: the whole tree, from your original request down to the last subticket, with the status of each one.
+- **Run summary**: every run records the files it read and edited, the commands and tests it ran, and what it did on the board ("opened a ticket for Backend", "closed it").
+- **"Explain this ticket"**: a plain-words summary of what was asked, what's done, what's left and what's on you, for when a ticket has grown long.
 
-![A report: what Backend and Frontend did to fix accent-insensitive search](docs/screenshots/reports.png)
+![Ticket detail: the ticket chain and the current run, step by step, including a failing test](docs/screenshots/run.png)
 
-### 🔁 Loop: progress on its own, within a budget
+### <img src="docs/icons/chat.svg" width="32" height="32" alt=""> Chat with the orchestrator
 
-Give it a standing brief ("work through TODO.md in order") with a **quota cap** (say, 60% of the 5-hour window). **The code decides when work may happen** (budget, weekly pace, nothing half-done), without using any quota; **the agent decides what to do** and logs it in a journal with its reasoning. It stops on its own if things go wrong, and it never deploys.
+You don't have to write tickets yourself. Tell your lead agent what you want, as you would a colleague. It reads the code and the specs, proposes a plan, asks what it needs to know, and **opens the tickets for you**, already split between the right agents and in the right order (the frontend waits for the backend, for example).
+
+- **Several conversations**, each with its own Claude Code session and memory, and several can answer at once.
+- **See what it's doing** while it thinks (files, commands, board queries), and cancel it if it goes the wrong way.
+- **Write while it's busy**: your messages queue up and it reads them on its next turn.
+- **Dictate** if you'd rather talk than type.
+
+![The Chat: the person asks for recipe search by ingredients and the lead agent explains how it split the work](docs/screenshots/chat.png)
+
+### <img src="docs/icons/tasks.svg" width="32" height="32" alt=""> My tasks: what only you can do
+
+Some things an agent simply can't do: log in to a console, create an API key, renew a domain, press a button on a physical device. Instead of getting stuck, the agent leaves you a **task**, kept apart from the ticket conversation so it doesn't get lost:
+
+- **Why** it's needed, the **steps**, and the **exact commands**, with the folder to run them in, what you should see, and a copy button.
+- **When it's done**, and what to send back.
+
+You close it with **Done**, **I need more information** (the agent answers right there), **I can't** (with the reason, so the agent looks for another way) or **Dismiss**. If you're not sure what to do with one, **Hand over** passes it to the Chat, which looks at the ticket and tells you whether it's still needed.
+
+![A task for the person: enable Cloud Messaging in Firebase, with the reason, steps and a command to copy](docs/screenshots/tasks.png)
+
+### <img src="docs/icons/report.svg" width="32" height="32" alt=""> Reports
+
+A single request of yours can turn into five tickets across three agents. When all of them are closed, Foreman puts it together in a **report**, so you don't have to piece it together yourself:
+
+- **For you**, at the top: what failed or was cancelled, what the agents left pending, and your open tasks.
+- **Per agent**: each ticket with its summary, **how it was checked** (tests, a benchmark, a manual try in the browser), and the files it touched.
+
+While some of it is still running, the report says so ("in progress · 2 of 3 closed"). When it's ready, you get a notification.
+
+![A report: what Backend and Frontend did to make search ignore accents, and what's left pending](docs/screenshots/reports.png)
+
+### <img src="docs/icons/loop.svg" width="32" height="32" alt=""> Loop: progress on its own, within a budget
+
+The loop is for keeping a project moving while you're away. You give it a **brief** (a goal, when it counts as done, and what it must not touch) and a **budget** (for example, at most 60% of the 5-hour window). From then on:
+
+- **The code decides when work may happen**, without using any quota: nothing of the loop's still open, the budget isn't reached, and the week is paced day by day so you don't burn it all on Monday.
+- **The agent decides what to do.** On each turn it reads the brief, the board and the journal, and either opens up to a few tickets, waits, or declares the goal done. Every decision goes into the **journal** with its reasoning.
+- **It stops itself** after several failed tickets in a row or turns that get nothing done, and it **never deploys**.
 
 ![The Loop: a brief in progress, both usage windows against their caps, and the decision journal](docs/screenshots/loop.png)
 
-### 📅 Autopilot: scheduled tickets
+### <img src="docs/icons/calendar.svg" width="32" height="32" alt=""> Autopilot: scheduled tickets
 
-"Every Monday at 9, review last week's production errors." "Every morning, change the recipe of the day." Ask the Chat, and Foreman opens those tickets on its own, on time. View them as a list or a calendar.
+Where the loop chases a goal, autopilot opens a ticket **at a set time**. "Every Monday at 9, review last week's production errors." "Every morning at 8, change the recipe of the day." "On the 28th, write the release notes." You ask the Chat and the lead agent creates the schedule.
 
-![Autopilot: daily and weekly schedules with their next occurrence](docs/screenshots/autopilot.png)
+- **One-off or recurring**, in your project's time zone.
+- **No pile-ups**: a recurring ticket can be skipped if the previous one is still open, and missed runs while Foreman was off are caught up once, not ten times.
+- **List or calendar** (week or month), with each past occurrence linked to the ticket it opened. Pause, resume, run now or delete each one.
 
-### ♟ Advisors: think before you build
+![Autopilot: daily and weekly schedules with their next occurrence and who created them](docs/screenshots/autopilot.png)
 
-Agents **outside the board** for thinking things through with you: a business person, a product and UX person… They read the code, search the web, push back on your ideas and **write down what was decided** in a spec. They don't touch the code: whatever needs building, you hand to the Chat afterwards.
+### <img src="docs/icons/advisor.svg" width="32" height="32" alt=""> Advisors: think before you build
 
-![A business advisor answers whether to charge for a feature and writes a spec alongside](docs/screenshots/advisor.png)
+Not every conversation should end in code. Advisors are agents **outside the board** for thinking things through with you: someone with a business head, someone who thinks about product and UX, or whatever role you write. Each one has its own colour and saved conversations.
 
-### 🤖 Agents: each one's model and autonomy
+- They **read the code, search the web and push back** on your ideas.
+- They **write down what was decided** as a spec, which opens right next to the conversation and updates as they write it.
+- They **can't touch the code** or open tickets: they can only write specs. When it's time to build, you hand the spec to the Chat.
 
-For each agent, pick the **model** (Opus, Sonnet or Haiku) and **how much it decides on its own**: *always ask*, *decide unless it's irreversible* (the default) or *always decide*. What's forbidden (`git push`, deploying without you…) stays forbidden in all three.
+![A business advisor argues against charging for a feature, with the spec it wrote open alongside](docs/screenshots/advisor.png)
 
-![The agents view: each one with its model, its decision mode and its tickets](docs/screenshots/agents.png)
+### <img src="docs/icons/agents.svg" width="32" height="32" alt=""> Agents: each one's model and autonomy
 
-### And also
+One screen for the whole team: what each agent is doing right now, its open tickets, what it closed today and the folders it owns. And two settings per agent, which apply from its next run:
 
-- **Several projects in one panel**, each with its own team and database, plus a home page with everything waiting for you across all of them.
-- **New project from the panel**: type a folder, and an assistant looks at the code (or asks what you want to build) and **proposes the team**. You adjust it by talking, and it writes the configuration.
-- **Plan usage always in sight**: the 5-hour and weekly windows, with an automatic pause before you run out.
-- **Deploys with confirmation**: the *Deploy* button shows what would be published, and nobody deploys without your "yes". If it fails because of the code, a ticket to fix it opens on its own.
-- **Machines over SSH**: an *operator* agent works on your server in a terminal you can watch and take over at any time. By default it asks your permission before any command that changes something.
-- **Built-in subagents**: a verifier that runs the tests before closing, a reviewer that checks your tasks make sense, a code explorer and a web researcher.
-- **Images**: attach screenshots to a ticket (paste with Ctrl+V works too), and agents show you theirs for approval.
-- **TODO.md as the source of truth**: request a task with one click, and it gets ticked off when it's done.
+- **Model**: Opus for planning and hard problems, Sonnet for everyday code, Haiku for quick, repetitive work.
+- **How it decides**: *always ask*, *decide unless it's irreversible* (it picks what it recommends and asks before deleting, publishing, deploying or writing to someone), or *always decide*.
+
+What's forbidden (`git push`, deploying without you…) stays forbidden in all three modes.
+
+![The agents view: each agent with its model, its decision mode and its tickets](docs/screenshots/agents.png)
+
+### <img src="docs/icons/projects.svg" width="32" height="32" alt=""> Several projects, one panel
+
+One Foreman serves all your projects, each with its own team, its own repository and its own database. The home page shows **everything waiting for you, across all of them**, who is working where, and each project's activity over the last day. Switching projects keeps you on the same view.
+
+![The home page: what's waiting for you across projects, and each project's activity](docs/screenshots/overview.png)
+
+### <img src="docs/icons/newproject.svg" width="32" height="32" alt=""> New project, by talking
+
+You don't need to write any configuration. Type a folder, and an assistant looks at it without touching anything. If there's code, it tells you what it thinks the project is; if it's empty, it asks what you want to build. After a few answers it **proposes a team**: who does what, who plans, which folders belong to whom and which model each one uses. You adjust it by talking ("merge these two", "drop the deploy one") and it writes the configuration.
+
+![The new-project assistant asking which folder the project lives in](docs/screenshots/new.png)
+
+### <img src="docs/icons/more.svg" width="32" height="32" alt=""> And also
+
+- **Plan usage always in sight**: the 5-hour and weekly windows in the top bar, with an automatic pause before you run out.
+- **Deploys with confirmation**: the *Deploy* button shows what would be published, and nobody deploys without your "yes". You follow each step live, and if it fails because of the code, a ticket to fix it opens on its own.
+- **Machines over SSH**: an *operator* agent works on your server in a real terminal that you can watch and take over at any time. By default, it asks before any command that changes something.
+- **Built-in subagents**: a verifier that runs the tests before a ticket is closed, a reviewer that checks your tasks make sense, a code explorer and a web researcher.
+- **Images**: attach screenshots to a ticket (pasting with Ctrl+V works too), and agents attach theirs for you to approve.
+- **TODO.md as the source of truth**: request a task with one click, and it gets ticked off when its ticket is done.
 - **Your MCP servers**: import the ones you already use in Claude Code with one click, and decide which agent gets each.
 - **Restart without losing anything**: if Foreman stops, every agent resumes its session where it was when it comes back.
-
-| All your projects | Creating a project |
-|---|---|
-| ![The home page with every project and what's waiting for you](docs/screenshots/overview.png) | ![The new-project assistant](docs/screenshots/new.png) |
 
 ---
 

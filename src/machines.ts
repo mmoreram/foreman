@@ -132,6 +132,25 @@ export function isReadOnly(command: string, extra: string[] = []): boolean {
   return true;
 }
 
+/**
+ * An advisor's query (machine_query) is stricter than an operator's looking command: an advisor
+ * also reads the web, and a page could talk it into reading a secret to send it out. So the paths
+ * go literal (no quotes, variables, globs or ~ that would hide a name), nothing that reads secrets
+ * by name, and no command that dumps them in bulk (docker inspect's environment, ps e, grep -r).
+ * A brake, not a wall: a secret in a file with an innocent name is still readable.
+ */
+const HIDES_NAMES = /[$'"\\*?[\]{}~]/;
+const SECRET_NAMES =
+  /\.env\b|\.env\.|\.ssh\b|id_(rsa|dsa|ecdsa|ed25519)|\.(pem|key|p12|pfx|jks|keystore|kdbx)\b|shadow|\/root\b|\.netrc|\.pgpass|\.my\.cnf|\.git-credentials|\.aws\b|\.azure\b|\.gcloud|\.config\/gcloud|\.docker\/config|\.kube\b|\.npmrc|\.pypirc|\.htpasswd|wp-config|credential|secret|passw|token|private|environ\b|\.vault|auth\.json|\.bash_history|\.zsh_history|\.mysql_history|\.psql_history/i;
+const BULK = /^(docker\s+inspect|docker\s+compose\s+config)\b|^(grep|egrep|zgrep)\s(.*\s)?(-\w*[rR]\w*|--recursive|--dereference-recursive)(\s|$)|^ps\s+(.*\s)?[a-z]*e[a-z]*(\s|$)/;
+
+export function isAdvisorQuery(command: string, extra: string[] = []): boolean {
+  const c = command.trim();
+  if (!isReadOnly(c, extra)) return false;
+  if (HIDES_NAMES.test(c) || SECRET_NAMES.test(c) || BULK.test(c)) return false;
+  return true;
+}
+
 // ── Secrets: the machine's password and its own key, outside the repo and the database ─────────
 
 /** Where the secrets are: ~/.config/foreman/secrets, one folder per project. */
@@ -1223,7 +1242,7 @@ export class Machines {
         // Checked again here: what reaches serve is what counts.
         const command = String(c.input.command ?? '');
         if (!m.advisorsLook) throw new BusError(`la persona no deja a los consejeros consultar «${m.name}»`);
-        if (!isReadOnly(command, m.readOnly)) throw new BusError('solo comandos que miran');
+        if (!isAdvisorQuery(command, m.readOnly)) throw new BusError('solo comandos que miran, con rutas literales y sin ficheros de secretos');
         const r = await s.query(command);
         return this.store.finish(c.id, { status: 'done', output: `Código de salida: ${r.exitCode ?? '?'}\n${r.output || '(no escribió nada)'}`, exitCode: r.exitCode });
       }
