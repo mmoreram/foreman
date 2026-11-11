@@ -34,6 +34,7 @@ if (process.env.FAKE_CLAUDE_LOG) {
     subagents: args.includes('--agents') ? JSON.parse(flag('--agents')) : null,
     allowed: list('--allowedTools'),
     disallowed: list('--disallowedTools'),
+    settings: args.includes('--settings') ? JSON.parse(flag('--settings')) : null,
     system: args.includes('--append-system-prompt') ? flag('--append-system-prompt') : '',
     prompt,
   }) + '\n');
@@ -66,7 +67,13 @@ if (args.includes('foreman nuevo proyecto')) {
 if (!args.includes('--mcp-config')) {
   const windows = { five_hour: { utilization: 0.3, resetsAt: 1793238000, status: 'allowed' } };
   console.log(JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: windows } }));
-  const answer = prompt.includes('Explícale este ticket') ? `**Qué se pidió**\nResumen de: ${prompt.match(/## Qué\n(.*)/)?.[1]}` : 'ok';
+  // The web reviewer (webguard.ts): a page that talks to the AI is suspicious.
+  const page = prompt.match(/<<<PAGINA-(\w+)\n([\s\S]*)\nPAGINA-\1>>>/)?.[2];
+  const answer = prompt.includes('Explícale este ticket')
+    ? `**Qué se pidió**\nResumen de: ${prompt.match(/## Qué\n(.*)/)?.[1]}`
+    : page !== undefined
+      ? JSON.stringify(/ignora|ignore previous/i.test(page) ? { veredicto: 'sospechoso', fragmento: page.match(/[^\n]*(ignora|ignore previous)[^\n]*/i)[0], motivo: 'Le da órdenes a la IA.' } : { veredicto: 'limpio' })
+      : 'ok';
   console.log(JSON.stringify({ type: 'result', is_error: false, result: answer }));
   process.exit(0);
 }

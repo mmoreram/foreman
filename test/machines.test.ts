@@ -9,7 +9,7 @@ import { AdvisorStore } from '../src/advisors.ts';
 import { Bus } from '../src/bus.ts';
 import { loadConfig } from '../src/config.ts';
 import { Dispatcher, runTools } from '../src/dispatcher.ts';
-import { hostArgs, isAdvisorQuery, isReadOnly, Machines, MachineSession, MachineStore, readSecret, secretsDir } from '../src/machines.ts';
+import { hostArgs, isReadOnly, parseCatalog, probeCommand, Machines, MachineSession, MachineStore, readSecret, secretsDir } from '../src/machines.ts';
 import { tools } from '../src/mcp.ts';
 import { ticket } from './helpers.ts';
 
@@ -50,16 +50,18 @@ test('máquinas: los comandos que solo miran, y los que no', () => {
   for (const c of ['ls\rrm -rf x', 'ls\x0f', 'cat \x1b[A', 'rm -rf /tmp/x', 'ls; rm x', 'cat a > b', 'ls | sh', 'echo $(id)', 'find / -delete', 'journalctl --vacuum-size=1M', 'systemctl restart nginx', 'sudo ls', 'ls\nrm x', ''])
     assert.ok(!isReadOnly(c), c);
   assert.ok(isReadOnly('pm2 list', ['pm2 list']), 'los propios de la máquina');
-  // An advisor's queries: stricter (it reads the web too: nothing that reads or hides a secret's name).
-  for (const c of ['df -h /', 'free -m', 'ps -ef', 'ps aux', 'tail -n 50 /var/log/nginx/error.log', 'systemctl status nginx', 'ls -la /var/www', 'grep error /var/log/syslog'])
-    assert.ok(isAdvisorQuery(c), c);
-  for (const c of ['cat /var/www/app/.env', 'cat app.env', 'cat .env.production', 'ls ~/.ssh', 'cat /root/x', 'cat /etc/shadow', 'cat "/var/www/.e"nv', 'cat /var/www/.e*', 'cat $HOME/x', 'cat config/credentials.yml', 'cat secrets.json', 'docker inspect web', 'ps auxe', 'ps e', 'grep -r DB_ /var/www', 'cat /proc/1/environ', 'cat wp-config.php', 'cat server.key', 'rm x'])
-    assert.ok(!isAdvisorQuery(c), c);
-  // Commands of the list that change things with some arguments.
-  for (const c of ['hostname -I', 'date +%F', 'ip a', 'ip route show', 'git branch -a', 'crontab -l', 'crontab -l -u www-data', 'nginx -t', 'ss -tlnp'])
-    assert.ok(isReadOnly(c), c);
-  for (const c of ['hostname nuevo', 'hostname -F /tmp/x', 'date -s 2020-01-01', 'date 01010000', 'ss -K dst 1.2.3.4', 'ip a add 1.2.3.4/24 dev eth0', 'ip route del default', 'git branch -D main', 'git branch nueva', 'crontab -l -r', 'nginx -t -s stop', 'file -C -m x', 'less /etc/passwd', 'journalctl --setup-keys'])
-    assert.ok(!isReadOnly(c), c);
+  // An advisor's queries: a catalog, with the targets the person listed; never a free command.
+  const m = { name: 'VPS', advisorCatalog: { services: ['nginx'], logs: ['/var/log/nginx/error.log'], containers: ['web'] } };
+  assert.equal(probeCommand(m, 'system'), 'uptime; echo; free -m; echo; df -h -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null || df -h');
+  assert.equal(probeCommand(m, 'log', '/var/log/nginx/error.log', 50), 'tail -n 50 /var/log/nginx/error.log');
+  assert.equal(probeCommand(m, 'service_logs', 'nginx', 99999), 'journalctl -u nginx --no-pager -n 500');
+  assert.throws(() => probeCommand(m, 'log', '/var/www/app/.env'), /no está entre los que la persona deja mirar/);
+  assert.throws(() => probeCommand(m, 'service', 'nginx; rm -rf /'), /no está entre/);
+  assert.throws(() => probeCommand(m, 'shell', 'ls'), /no existe la consulta/);
+  assert.throws(() => parseCatalog({ logs: ['/var/www/app/.env'] }), /nombre de fichero con secretos/);
+  assert.throws(() => parseCatalog({ logs: ['/var/log/../../etc/shadow'] }), /«\.\.»|secretos/);
+  assert.throws(() => parseCatalog({ services: ['nginx; reboot'] }), /sin espacios/);
+  assert.deepEqual(parseCatalog({ services: 'nginx\nnginx\n\npostgresql' }).services, ['nginx', 'postgresql']);
 });
 
 test('máquinas: un operador es un agente más, con un id que no choca, y solo él tiene la terminal', () => {
@@ -147,7 +149,7 @@ test('máquinas: en «Pide permiso», un comando que cambia algo espera a la per
 });
 
 test('máquinas: la sesión con ssh, los comandos del operador por la cola, y la carpeta que se conserva', async () => {
-  const { bus, store, config } = setup();
+  const { bus, store, config, home } = setup();
   store.save({ name: 'VPS', host: 'root@vps.test', role: ROLE, tmux: false, mode: 'free' });
   const hub = new Machines(bus, config, () => {});
   hub.start(false);
@@ -191,27 +193,38 @@ test('máquinas: la sesión con ssh, los comandos del operador por la cola, y la
     await assert.rejects(tool('terminal_send')({ text: '!rm -rf web', enter: true }), /sin aprobación/);
     await assert.rejects(tool('terminal_send')({ ctrl: 'z' }), /sin aprobación/);
     await tool('terminal_send')({ ctrl: 'c' });
+    // Cut with Ctrl+C, bash drops the rest of the line: Foreman takes the prompt coming back as the end.
+    await until(() => !s.busy);
     store.save({ ...store.get('vps'), mode: 'free' });
 
-    // An advisor: sees how it is and what was done; queries only where the person allows it, apart from the console.
-    const adv = new AdvisorStore(bus).save({ name: 'Negocio', role: 'x' });
-    const advTool = (name: string) => tools(bus, { advisor: adv.id }).find((x) => x.name === name)!;
+    // An advisor: sees how it is and what was done, with secrets struck out; queries the catalog where the person allows it; and loses the web.
+    const advisors = new AdvisorStore(bus);
+    const adv = advisors.save({ name: 'Negocio', role: 'x' });
+    const conv = advisors.start(adv.id, 'mira la VPS');
+    const advTool = (name: string) => tools(bus, { advisor: adv.id, advisorConversation: conv.id }).find((x) => x.name === name)!;
     const call = (name: string, a: Record<string, unknown>) => {
       const t = advTool(name);
       return t.run ? t.run(a) : Promise.resolve(t.call(a));
     };
     assert.match(await call('machines_list', {}), /vps — VPS \(root@vps\.test\)[\s\S]*Solo puedes verla/);
+    assert.deepEqual(advisors.tainted(conv.id), [], 'la lista no toca la máquina');
+    await tool('terminal_run')({ command: 'echo DB_PASSWORD=hunter2' });
+    const log = await call('machine_log', { machine: 'VPS' });
+    assert.match(log, /operador, ticket #\d+: echo DB_PASSWORD=\[tachado\]/);
+    assert.ok(!log.includes('hunter2'), 'tachado');
+    assert.deepEqual(advisors.tainted(conv.id), ['VPS'], 'desde aquí, sin web');
     assert.match(await call('machine_look', { machine: 'vps' }), /Conexión: conectada[\s\S]*Lo que se ve en la consola/);
-    assert.match(await call('machine_log', { machine: 'VPS' }), /operador, ticket #\d+: pwd/);
-    await assert.rejects(call('machine_query', { machine: 'vps', command: 'ls' }), /no deja a los consejeros/);
-    store.save({ ...store.get('vps'), advisorsLook: true });
+    await assert.rejects(call('machine_query', { machine: 'vps', probe: 'system' }), /no deja a los consejeros/);
+    store.save({ ...store.get('vps'), advisorsLook: true, advisorCatalog: { logs: [join(home, 'web', 'app.log')] } });
+    writeFileSync(join(home, 'web', 'app.log'), 'arrancado\nAPI_KEY=abc123secret\nlisto\n');
     const screenBefore = s.screen().length;
-    assert.match(await call('machine_query', { machine: 'vps', command: 'ls subido' }), /Código de salida: 0\nnota\.txt/);
-    assert.doesNotMatch(s.screen().slice(screenBefore), /ls subido/, 'no pasa por la consola del operador');
-    await assert.rejects(call('machine_query', { machine: 'vps', command: 'rm -rf web' }), /solo comandos que miran/);
-    await assert.rejects(call('machine_query', { machine: 'vps', command: 'ls > fuera' }), /solo comandos que miran/);
-    await assert.rejects(call('machine_query', { machine: 'vps', command: 'cat web/.env' }), /nada que lea secretos/);
-    assert.match(await call('machine_log', { machine: 'vps', limit: 1 }), /consejero negocio: ls subido\nCódigo de salida: 0/);
+    const q = await call('machine_query', { machine: 'vps', probe: 'log', target: join(home, 'web', 'app.log'), lines: 2 });
+    assert.match(q, /Código de salida: 0\nAPI_KEY=\[tachado\]\nlisto/);
+    assert.doesNotMatch(s.screen().slice(screenBefore), /tail -n/, 'no pasa por la consola del operador');
+    await assert.rejects(call('machine_query', { machine: 'vps', probe: 'log', target: '/etc/passwd' }), /no está entre/);
+    await assert.rejects(call('machine_query', { machine: 'vps', command: 'free -h' }), /ya no ejecuta comandos: elige una consulta del catálogo en «probe» \(system, /);
+    await assert.rejects(call('machine_query', { machine: 'vps', probe: 'service', target: 'nginx' }), /ningún servicio/);
+    assert.match(await call('machine_log', { machine: 'vps', limit: 1 }), /consejero negocio: consulta log/);
     assert.ok(!tools(bus, { agent: 'dev', ticketId: t.id }).some((x) => x.name === 'machine_query'), 'los agentes de la crew no');
   } finally {
     hub.stop();
@@ -251,7 +264,7 @@ test('máquinas: la contraseña se pide en la consola, Foreman la guarda y la es
     assert.doesNotMatch(s.screen(), /s3creta/, 'ni en la consola');
     // Any other «Password:» could be fishing for it: stopped, not answered.
     const fish = await s.run(2, `bash -c 'read -p "[sudo] password for root: " p; echo "[$p]" > pescada'`, 3_000);
-    assert.equal(fish.done, false);
+    assert.deepEqual([fish.done, fish.exitCode], [true, 130], 'parado, y no se queda colgado');
     await until(() => /no es la de sudo/.test(s.screen()));
     assert.ok(!existsSync(join(home, 'pescada')) || !readFileSync(join(home, 'pescada'), 'utf8').includes('s3creta'));
     s.forgetPassword();

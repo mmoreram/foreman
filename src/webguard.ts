@@ -1,6 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { lookup as dnsLookup, type LookupAddress, type LookupAllOptions, type LookupOneOptions } from 'node:dns';
+import { get as httpGet } from 'node:http';
+import { get as httpsGet } from 'node:https';
+import { BlockList, isIP } from 'node:net';
 import type { Bus } from './bus.ts';
 import type { Config } from './config.ts';
 import { askClaude } from './dispatcher.ts';
@@ -64,15 +66,32 @@ export function stripInvisible(text: string): string {
   return text.replace(INVISIBLE, '');
 }
 
+/**
+ * Addresses never fetched: this machine, its networks, the cloud's metadata, and the IPv6 forms
+ * that carry an IPv4 inside (mapped, compatible, NAT64, 6to4), blocked whole: a web page never
+ * needs them, and they are how «127.0.0.1» hides.
+ */
+/** For the tests only (set in-process, never from outside): lets them fetch from a local server. */
+export const testing = { allowLocal: false };
+
+// One list per family: Node checks an IPv4 against IPv6 rules too (as ::ffff:a.b.c.d), so ::ffff:0:0/96 would catch them all.
+const BLOCKED_V4 = new BlockList();
+const BLOCKED_V6 = new BlockList();
+for (const [net, bits] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24],
+  ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4],
+] as const)
+  BLOCKED_V4.addSubnet(net, bits, 'ipv4');
+for (const [net, bits] of [
+  ['::', 96], ['::ffff:0:0', 96], ['64:ff9b::', 96], ['64:ff9b:1::', 48], ['100::', 64], ['2001::', 32], ['2001:db8::', 32], ['2002::', 16], ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8],
+] as const)
+  BLOCKED_V6.addSubnet(net, bits, 'ipv6');
+
 /** An address that is this machine, its network or the cloud's metadata: never fetched. */
 export function privateAddress(ip: string): boolean {
-  if (isIP(ip) === 4) {
-    const [a, b] = ip.split('.').map(Number);
-    return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
-  }
-  const v = ip.toLowerCase();
-  if (v.startsWith('::ffff:')) return privateAddress(v.slice(7));
-  return v === '::' || v === '::1' || v.startsWith('fc') || v.startsWith('fd') || v.startsWith('fe8') || v.startsWith('fe9') || v.startsWith('fea') || v.startsWith('feb') || v.startsWith('ff');
+  const family = isIP(ip);
+  if (!family) return true;
+  return family === 4 ? BLOCKED_V4.check(ip, 'ipv4') : BLOCKED_V6.check(ip, 'ipv6');
 }
 
 async function checkUrl(raw: string): Promise<URL> {
@@ -85,49 +104,63 @@ async function checkUrl(raw: string): Promise<URL> {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('solo http y https');
   if (url.username || url.password) throw new Error('nada de usuario y contraseña en la URL');
   const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (testing.allowLocal) return url;
   if (/^localhost$|\.localhost$|\.local$|\.internal$/i.test(host)) throw new Error('esa dirección es de esta máquina o de su red: no se lee');
-  const addresses = isIP(host) ? [host] : (await lookup(host, { all: true })).map((a) => a.address);
-  if (!addresses.length || addresses.some(privateAddress)) throw new Error('esa dirección es de esta máquina o de su red: no se lee');
+  if (isIP(host) && privateAddress(host)) throw new Error('esa dirección es de esta máquina o de su red: no se lee');
   return url;
+}
+
+/**
+ * The connection's own name lookup: it resolves, refuses if any address is private, and connects
+ * to the one it checked. The check and the connection see the same address (no DNS rebinding).
+ */
+function guardedLookup(hostname: string, options: LookupOneOptions | LookupAllOptions | number, callback: (...args: any[]) => void) {
+  const all = typeof options === 'object' && !!(options as LookupAllOptions).all;
+  dnsLookup(hostname, { all: true }, (err, addresses) => {
+    if (err) return callback(err);
+    const list = addresses as LookupAddress[];
+    if (testing.allowLocal) return all ? callback(null, list) : callback(null, list[0].address, list[0].family);
+    if (!list.length || list.some((a) => privateAddress(a.address))) return callback(Object.assign(new Error('esa dirección es de esta máquina o de su red: no se lee'), { code: 'EPRIVATE' }));
+    return all ? callback(null, list) : callback(null, list[0].address, list[0].family);
+  });
+}
+
+/** One request, no redirects followed: status, headers and the body up to the limit. */
+function request(url: URL): Promise<{ status: number; location: string | null; type: string; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const get = url.protocol === 'https:' ? httpsGet : httpGet;
+    const req = get(url, { lookup: guardedLookup as any, headers: { 'user-agent': 'Mozilla/5.0 (compatible; Foreman)', accept: 'text/html,text/plain,application/json,*/*;q=0.5' }, timeout: WEB_LIMITS.timeoutMs }, (res) => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      res.on('data', (c: Buffer) => {
+        size += c.length;
+        if (size > WEB_LIMITS.bytes) return res.destroy();
+        chunks.push(c);
+      });
+      const done = () => resolve({ status: res.statusCode ?? 0, location: (res.headers.location as string) ?? null, type: String(res.headers['content-type'] ?? ''), body: Buffer.concat(chunks) });
+      res.on('end', done);
+      res.on('close', done);
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('la web tarda demasiado')));
+    req.on('error', reject);
+  });
 }
 
 /** Fetches a page: http(s) only, never this machine or its network (redirects included), with limits. */
 export async function fetchPage(raw: string): Promise<{ url: string; type: string; body: string }> {
   let url = await checkUrl(raw);
   for (let hop = 0; ; hop++) {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), WEB_LIMITS.timeoutMs);
-    try {
-      const res = await fetch(url, { redirect: 'manual', signal: ctl.signal, headers: { 'user-agent': 'Mozilla/5.0 (compatible; Foreman)', accept: 'text/html,text/plain,application/json,*/*;q=0.5' } });
-      if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
-        if (hop >= WEB_LIMITS.redirects) throw new Error('demasiadas redirecciones');
-        url = await checkUrl(new URL(res.headers.get('location')!, url).toString());
-        continue;
-      }
-      if (!res.ok) throw new Error(`la web contesta ${res.status}`);
-      const type = (res.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
-      if (type && !/^text\/|json|xml|javascript/.test(type)) throw new Error(`no es una página de texto (${type})`);
-      const reader = res.body?.getReader();
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      if (reader)
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          size += value.length;
-          if (size > WEB_LIMITS.bytes) {
-            ctl.abort();
-            break;
-          }
-          chunks.push(value);
-        }
-      return { url: url.toString(), type, body: Buffer.concat(chunks).toString('utf8') };
-    } catch (e) {
-      if ((e as Error).name === 'AbortError') throw new Error('la web tarda demasiado');
-      throw e;
-    } finally {
-      clearTimeout(timer);
+    const res = await request(url);
+    if (res.status >= 300 && res.status < 400 && res.location) {
+      if (hop >= WEB_LIMITS.redirects) throw new Error('demasiadas redirecciones');
+      url = await checkUrl(new URL(res.location, url).toString());
+      continue;
     }
+    if (res.status < 200 || res.status >= 300) throw new Error(`la web contesta ${res.status}`);
+    const type = res.type.split(';')[0].trim().toLowerCase();
+    if (type && !/^text\/|json|xml|javascript/.test(type)) throw new Error(`no es una página de texto (${type})`);
+    return { url: url.toString(), type, body: res.body.toString('utf8') };
   }
 }
 

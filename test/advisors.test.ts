@@ -76,7 +76,7 @@ test('consejeros: cada conversación es una sesión suya, solo lee del tablero y
     advisors.send(one.id, 'Y otra cosa');
     const two = advisors.start(a.id, 'Otro tema');
     await until(() => answers(one.id).length === 2 && answers(two.id).length === 1 && !advisors.running().length);
-    assert.match(answers(one.id)[0].body, /^Consejo: Hola \| herramientas: list_agents,who_owns,get_ticket,list_tickets,propose_to_chat$/);
+    assert.match(answers(one.id)[0].body, /^Consejo: Hola \| herramientas: list_agents,who_owns,get_ticket,list_tickets,propose_to_chat,web_fetch$/);
     assert.match(answers(one.id)[1].body, /^Consejo: Y otra cosa/, 'lo enviado mientras piensa va en el siguiente turno');
     assert.ok(advisors.store.conversation(one.id).unread);
     advisors.store.markRead(one.id);
@@ -99,6 +99,13 @@ test('consejeros: cada conversación es una sesión suya, solo lee del tablero y
   assert.equal(calls[0].subagents.explorador.model, 'haiku');
   assert.ok(advisors.store.conversations(a.id).flatMap((c) => advisors.store.messages(c.id)).some((m) => m.steps.includes('↳ Busca «precio»')), 'los pasos de un subagente, anidados');
   assert.match(calls[0].system, /Tu papel: Negocio[\s\S]*responsable de negocio[\s\S]*solo en specs\//);
+  // The web: pages only through web_fetch (checked), the guard hook on, the investigator reading through Foreman too.
+  assert.ok(calls[0].disallowed.includes('WebFetch') && !calls[0].allowed.includes('WebFetch'));
+  assert.ok(calls[0].allowed.includes('WebSearch'));
+  assert.match(calls[0].settings.hooks.PreToolUse[0].hooks[0].command, /bin\/foreman-guard$/);
+  assert.equal(calls[0].settings.hooks.PreToolUse[0].matcher, 'WebSearch|WebFetch');
+  assert.deepEqual(calls[0].subagents.investigador.tools, ['WebSearch', 'Read', 'Glob', 'Grep', 'mcp__foreman__web_fetch']);
+  assert.match(calls[0].system, /mcp__foreman__web_fetch \(WebFetch no lo tienes\)/);
 });
 
 test('consejeros: apuntan los documentos que escriben en sus carpetas, y nada de fuera', async () => {
@@ -182,4 +189,31 @@ test('consejeros: proponen pedirle algo al Chat; con permiso sale como una conve
   } finally {
     advisors.stop();
   }
+});
+
+test('consejeros: una conversación que ha mirado una máquina se queda sin web y pide permiso para el Chat', async () => {
+  const { bus, config, path, dir } = setup();
+  const log = join(dir, 'calls.log');
+  process.env.FAKE_CLAUDE_LOG = log;
+  const mcp = [process.execPath, '--disable-warning=ExperimentalWarning', join(HERE, '../src/cli.ts'), 'mcp', '--config', path];
+  const advisors = new Advisors(bus, config, mcp, () => {});
+  advisors.toChat = (body, title, via) => bus.startChat({ agent: 'lead', body, title, via }).id;
+  const a = advisors.store.save({ name: 'Negocio', role: ROLE, chatMode: 'free' });
+  const answers = (id: number) => advisors.store.messages(id).filter((m) => m.author === a.id);
+  try {
+    const c = advisors.start(a.id, 'Hola');
+    await until(() => answers(c.id).length === 1 && !advisors.running().length);
+    advisors.store.taint(c.id, 'VPS');
+    assert.equal(advisors.store.propose(a.id, c.id, 'Algo', 'Porque sí').status, 'pending', 'aunque esté en «Libre»');
+    advisors.send(c.id, 'Sigue');
+    await until(() => answers(c.id).length === 2 && !advisors.running().length);
+  } finally {
+    advisors.stop();
+  }
+  const calls = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const last = calls.at(-1);
+  assert.equal(last.prompt, 'Sigue');
+  assert.ok(!last.allowed.includes('WebSearch') && last.disallowed.includes('WebSearch') && last.disallowed.includes('WebFetch'), 'sin web');
+  assert.equal(last.subagents.investigador, undefined, 'ni su investigador');
+  assert.ok(!JSON.stringify(last.subagents).includes('web_fetch'));
 });

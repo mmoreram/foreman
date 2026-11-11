@@ -394,7 +394,7 @@ export function MachinesDrawer(props: { state: State; selected: string; select: 
   );
 }
 
-type Draft = { id?: string; name: string; host: string; user: string; role: string; model: string; mode: MachineMode; color: string; tmux: boolean; autostart: boolean; advisorsLook: boolean; readOnly: string };
+type Draft = { id?: string; name: string; host: string; user: string; role: string; model: string; mode: MachineMode; color: string; tmux: boolean; autostart: boolean; advisorsLook: boolean; catalog: { services: string; logs: string; containers: string }; readOnly: string };
 const COLORS = ['#3d6b8a', '#6b4f8a', '#8a6b3d', '#3d8a6b', '#8a3d55', '#556b2f'];
 const ROLE_HINT = `Por ejemplo:
 Es la VPS de producción de la web (Ubuntu 24.04). Corre nginx, la app en Node con pm2 (proceso «web») y PostgreSQL.
@@ -411,11 +411,17 @@ export function MachinesSettings(props: { state: State }) {
     setError('');
     if (!id) {
       const color = COLORS.find((c) => !machines.some((m) => m.color === c)) ?? COLORS[0];
-      return setEditing({ name: '', host: '', user: '', role: '', model: 'sonnet', mode: 'ask', color, tmux: true, autostart: true, advisorsLook: false, readOnly: '' });
+      return setEditing({ name: '', host: '', user: '', role: '', model: 'sonnet', mode: 'ask', color, tmux: true, autostart: true, advisorsLook: false, catalog: { services: '', logs: '', containers: '' }, readOnly: '' });
     }
     try {
       const m = (await api<Machine[]>('/api/machines')).find((x) => x.id === id);
-      if (m) setEditing({ ...m, user: m.user ?? '', readOnly: m.readOnly.join('\n') });
+      if (m)
+        setEditing({
+          ...m,
+          user: m.user ?? '',
+          readOnly: m.readOnly.join('\n'),
+          catalog: { services: m.advisorCatalog.services.join('\n'), logs: m.advisorCatalog.logs.join('\n'), containers: m.advisorCatalog.containers.join('\n') },
+        });
     } catch (e) {
       setError((e as Error).message);
     }
@@ -425,7 +431,8 @@ export function MachinesSettings(props: { state: State }) {
     setBusy(true);
     setError('');
     try {
-      const m = await api<Machine>('/api/machines', editing);
+      const { catalog, ...rest } = editing;
+      const m = await api<Machine>('/api/machines', { ...rest, advisorCatalog: catalog });
       const isNew = !editing.id;
       setEditing(null);
       // A new one: straight to its console, connecting, so the first login (password, its key) happens there.
@@ -538,13 +545,32 @@ export function MachinesSettings(props: { state: State }) {
           <label class="check">
             <input type="checkbox" checked={editing.advisorsLook} onChange={(e) => set({ advisorsLook: e.currentTarget.checked })} />
             <span>
-              Los consejeros pueden mirar{' '}
+              Los consejeros pueden consultarla{' '}
               <span class="meta">
-                (ejecutar comandos que solo miran, nunca otros, aparte de la consola del operador y sin molestarle; quedan en sus últimos comandos. Sin esto, solo ven su estado y
-                lo que ha hecho el operador)
+                (consultas de un catálogo, nunca comandos libres: estado general, procesos, puertos, versiones, contenedores y lo que pongas abajo. Van aparte de la consola del
+                operador, sin molestarle, y con los secretos tachados. Sin esto, solo ven su estado y lo que ha hecho el operador)
               </span>
             </span>
           </label>
+          {editing.advisorsLook && (
+            <div class="machine-catalog">
+              <label>
+                Servicios
+                <textarea rows={3} value={editing.catalog.services} onInput={(e) => set({ catalog: { ...editing.catalog, services: e.currentTarget.value } })} placeholder={'nginx\npostgresql'} />
+                <span class="meta">Su estado y sus logs (systemd). Uno por línea.</span>
+              </label>
+              <label>
+                Logs
+                <textarea rows={3} value={editing.catalog.logs} onInput={(e) => set({ catalog: { ...editing.catalog, logs: e.currentTarget.value } })} placeholder={'/var/log/nginx/error.log'} />
+                <span class="meta">Sus últimas líneas. Rutas absolutas; nada con nombre de secreto (.env, claves…).</span>
+              </label>
+              <label>
+                Contenedores
+                <textarea rows={3} value={editing.catalog.containers} onInput={(e) => set({ catalog: { ...editing.catalog, containers: e.currentTarget.value } })} placeholder="web" />
+                <span class="meta">Sus logs (Docker). Uno por línea.</span>
+              </label>
+            </div>
+          )}
           <details>
             <summary class="meta">Comandos de consulta propios</summary>
             <label>

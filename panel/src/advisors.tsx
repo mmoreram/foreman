@@ -17,6 +17,7 @@ import {
   type ChatMode,
   type Conversation,
   type Proposal,
+  type WebBlock,
   type SpecDoc,
   type State,
   useDropdown,
@@ -156,7 +157,52 @@ export function bucket(iso: string): string {
   return 'Antes';
 }
 
-type View = { conversation: Conversation; messages: AdvisorMessage[]; proposals: Proposal[]; running: AdvisorRun | null };
+type View = { conversation: Conversation; messages: AdvisorMessage[]; proposals: Proposal[]; webBlocks?: WebBlock[]; tainted?: string[]; running: AdvisorRun | null };
+
+/** A page Foreman kept from the advisor: why, and «Cargarla igualmente». */
+function WebBlockCard(props: { block: WebBlock; onView: (v: View) => void }) {
+  const b = props.block;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const allow = async () => {
+    if (!confirm(`¿Dejar pasar ${b.url}? El consejero la leerá entera, con lo que parecía sospechoso.`)) return;
+    setBusy(true);
+    setError('');
+    try {
+      props.onView(await api<View>(`/api/web-blocks/${b.id}/allow`, {}));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div class={`web-block ${b.status}`}>
+      <div class="proposal-head">
+        <strong>{b.status === 'blocked' ? 'Foreman ha retenido una página' : 'Página que dejaste pasar'}</strong>
+        <span class="meta">
+          {clock(b.createdAt)} ({ago(b.createdAt)})
+        </span>
+      </div>
+      <p class="web-block-url">
+        <a href={b.url} target="_blank" rel="noopener noreferrer">
+          {b.url}
+        </a>
+      </p>
+      {b.reason && <p>{b.reason}</p>}
+      {b.fragment && <blockquote class="web-block-fragment">{b.fragment}</blockquote>}
+      {b.status === 'blocked' && (
+        <div class="actions">
+          <button disabled={busy} onClick={allow}>
+            Cargarla igualmente
+          </button>
+          <span class="meta">Parecía traer instrucciones para una IA. Si es un error, déjala pasar y díselo al consejero.</span>
+        </div>
+      )}
+      {error && <p class="error">{error}</p>}
+    </div>
+  );
+}
 
 /**
  * A proposal of the advisor to ask the Chat for something, in its conversation. Pending: the
@@ -500,9 +546,18 @@ export function AdvisorView(props: {
           ) : (
             <>
               <h2 class="advisor-title">{shown.conversation.title}</h2>
-              {[...shown.messages.map((m) => ({ at: m.at, m, p: null as Proposal | null })), ...(shown.proposals ?? []).map((p) => ({ at: p.createdAt, m: null as AdvisorMessage | null, p }))]
+              {!!shown.tainted?.length && (
+                <p class="advisor-tainted" title="Para que nada de la máquina pueda salir fuera: sin búsquedas ni páginas web, y las propuestas al Chat piden tu permiso">
+                  Ha mirado {shown.tainted.join(', ')}: esta conversación ya no tiene web.
+                </p>
+              )}
+              {[
+                ...shown.messages.map((m) => ({ at: m.at, m, p: null as Proposal | null, w: null as WebBlock | null })),
+                ...(shown.proposals ?? []).map((p) => ({ at: p.createdAt, m: null as AdvisorMessage | null, p, w: null as WebBlock | null })),
+                ...(shown.webBlocks ?? []).map((w) => ({ at: w.createdAt, m: null as AdvisorMessage | null, p: null as Proposal | null, w })),
+              ]
                 .sort((x, y) => x.at.localeCompare(y.at))
-                .map(({ m, p }) => (p ? <ProposalCard key={`p${p.id}`} proposal={p} advisor={a} onView={setView} /> : m && (
+                .map(({ m, p, w }) => (w ? <WebBlockCard key={`w${w.id}`} block={w} onView={setView} /> : p ? <ProposalCard key={`p${p.id}`} proposal={p} advisor={a} onView={setView} /> : m && (
                 <div
                   class={`bubble ${m.author === 'human' ? 'right' : 'left advisor-bubble'} ${m.error ? 'chat-error' : ''} ${queued.includes(m) ? 'queued' : ''}`}
                   style={m.author === 'human' ? ({ '--c': PEOPLE.get('human')?.color } as any) : undefined}

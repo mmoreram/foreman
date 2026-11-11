@@ -324,7 +324,8 @@ export type MachineSessionView = {
   user: string | null;
   waiting: number;
 };
-export type MachineView = { id: string; name: string; color: string; host: string; user: string | null; model: string; mode: MachineMode; tmux: boolean; autostart: boolean; advisorsLook: boolean; createdAt: string; session: MachineSessionView };
+export type MachineView = { id: string; name: string; color: string; host: string; user: string | null; model: string; mode: MachineMode; tmux: boolean; autostart: boolean; advisorsLook: boolean; advisorCatalog: AdvisorCatalog; createdAt: string; session: MachineSessionView };
+export type AdvisorCatalog = { services: string[]; logs: string[]; containers: string[] };
 export type Machine = MachineView & { role: string; readOnly: string[] };
 export type MachineCommand = {
   id: number;
@@ -347,6 +348,8 @@ export type MachineCommand = {
 export type ChatMode = 'ask' | 'free';
 export type AdvisorSummary = { id: string; name: string; color: string; model: string; chatMode: ChatMode; running: number; unread: number; proposals: number };
 export type Advisor = { id: string; name: string; role: string; color: string; model: string; chatMode: ChatMode; createdAt: string };
+/** A web page kept from an advisor because it looked like it had instructions for it (src/webguard.ts). */
+export type WebBlock = { id: number; advisor: string; conversationId: number; url: string; fragment: string | null; reason: string | null; status: 'blocked' | 'allowed'; createdAt: string };
 /** What an advisor proposes to ask the Chat (src/advisors.ts). */
 export type Proposal = {
   id: number;

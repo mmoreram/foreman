@@ -1221,3 +1221,14 @@ button.advisor-doc-close:hover { color: var(--text); }
 .proposal-where { margin: 0; }
 .bubble.via-advisor { border-style: dashed; border-right-style: solid; }
 .command-actor { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 999px; font-size: 11px; color: #fff; background: var(--c, var(--muted)); }
+/* An advisor's conversation that has looked at a machine; a page kept from it. */
+.advisor-tainted { margin: -4px 0 4px; font-size: 13px; color: var(--muted); }
+.advisor-tainted::before { content: '◉ '; color: var(--wait); }
+.web-block { max-width: 760px; width: 100%; justify-self: start; display: grid; gap: 6px; padding: 12px 14px; border: 1px solid var(--line); border-left: 3px solid var(--warn); border-radius: 8px; background: color-mix(in srgb, var(--warn) 5%, var(--surface)); }
+.web-block.allowed { border-left-color: var(--muted); opacity: 0.75; }
+.web-block p { margin: 0; }
+.web-block-url { overflow-wrap: anywhere; font-size: 13px; }
+.web-block-fragment { margin: 0; padding: 6px 10px; border-left: 2px solid var(--line); color: var(--muted); font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.web-block .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.machine-catalog { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding-left: 26px; }
+@media (max-width: 760px) { .machine-catalog { grid-template-columns: 1fr; } }

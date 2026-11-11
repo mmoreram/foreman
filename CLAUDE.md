@@ -20,6 +20,7 @@ Hasta el 2026-11-01 vivía en `/var/www/tinysearch/tools/agent-bus`; se movió a
   - `buttons.ts`: los comandos (menú Comandos de la barra de arriba) que pone un planificador (`set_button`) y que se ejecutan al pulsarlos, una vez aprobados.
   - `setup.ts`: «Nuevo proyecto», el asistente que mira una carpeta, propone el equipo y crea el `foreman.json`.
   - `subagents.ts`: los subagentes que Foreman da a cada ejecución (`--agents`): revisor de tareas, verificador, explorador e investigador, más los del `foreman.json`.
+  - `webguard.ts`: lo que protege a los consejeros de la *prompt injection* (`specs/consejeros-seguridad.md`): tachar secretos, leer webs sin tocar la red local, limpiarlas y revisarlas con Haiku sin herramientas. La marca de «ha mirado una máquina» está en `advisors.ts` y la hace cumplir `bin/foreman-guard`, un hook PreToolUse.
   - `machines.ts`: las máquinas de los operadores (agentes con una máquina por SSH; ver `specs/operadores-ssh.md`). Contiene la sesión que abre `serve` con el `ssh` del sistema (tmux, reconexión y contraseña con `bin/foreman-askpass`), la cola `machine_commands` por la que el MCP de un operador le pide comandos a `serve`, los modos y los secretos (`~/.config/foreman/secrets`). Los operadores entran en `config.agents` con `Bus.syncMachineAgents`.
   - `specs.ts`: las especificaciones (`.md` de las carpetas de `specs`) que enseña la pestaña Specs.
   - `server.ts`: HTTP y SSE, un handler por proyecto bajo `/p/<id>/`.

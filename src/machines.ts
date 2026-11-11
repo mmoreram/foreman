@@ -478,7 +478,7 @@ export function operatorProtocol(config: Config, machine: Machine, hasPassword: 
 
 Eres el operador de la máquina «${machine.name}» (${address(machine)}), por SSH. Eres el único agente que trabaja en ella: los demás te piden cosas con tickets.${machine.user ? ` Entras como «${machine.user}»${machine.user === 'root' ? '' : ': para lo que necesite root, sudo'}.` : ''}
 
-Foreman mantiene abierta una sesión en ella${machine.tmux ? ', dentro de tmux' : ''}, y trabajas en esa sesión con estas herramientas (no tienes Bash en local, ni puedes usar ssh: todo pasa por la sesión):
+Foreman mantiene abierta una sesión en ella${machine.tmux ? ', dentro de tmux' : ''}, y trabajas en esa sesión con estas herramientas (no tienes Bash en local, ni puedes usar ssh: todo pasa por la sesión). Tampoco tienes web: con la máquina delante, una página podría intentar que sacaras algo de ella. Si necesitas documentación o buscar un error, pídeselo al planificador con un ticket o a la persona con ask_human:
 - ${tool('terminal_run')}: ejecuta un comando en la máquina y espera a que acabe; te da la salida y el código de salida. Sigue en la misma carpeta y con las mismas variables que dejó el anterior. Si tarda más de su «timeout_seconds», sigue en marcha: mira con terminal_read, páralo con terminal_send (ctrl "c") o espera con check_back.
 - ${tool('terminal_send')}: teclea en la consola: contestar a un programa que pregunta algo, Ctrl+C (ctrl "c"), salir de un programa. Fuera de «${MODE_LABEL.free}», solo para contestar a un comando tuyo aprobado por la persona; a uno que se ejecutó sin aprobación (solo mira) solo puedes mandarle Ctrl+C.
 - ${tool('terminal_read')}: lo que se ve ahora en la consola.
@@ -602,7 +602,7 @@ export class MachineSession {
   private retryTimer: NodeJS.Timeout | null = null;
   private wanted = false;
   /** The operator's command going now: what it typed, and the output since. */
-  busy: { id: number; command: string; nonce: string; startedAt: string; since: number; start: number | null; asked: number; answers: boolean } | null = null;
+  busy: { id: number; command: string; nonce: string; startedAt: string; since: number; start: number | null; asked: number; answers: boolean; interruptedAt?: number } | null = null;
   /** When the person last typed, and when the operator last ran something: it's told if she used the console meanwhile. */
   humanAt = 0;
   agentAt = 0;
@@ -859,7 +859,25 @@ export class MachineSession {
       this.onChange();
     }
     this.humanAt = Date.now();
+    if (data.includes('\x03')) this.interrupted();
     this.child.stdin!.write(data);
+  }
+
+  /**
+   * A Ctrl+C while a command of the operator runs: bash drops the rest of the line, «__fm» with it,
+   * so its end is never written. waitFor then takes the shell back at its prompt as the end.
+   */
+  private interrupted() {
+    if (this.busy) this.busy.interruptedAt = Date.now();
+  }
+
+  /** The shell is waiting for a command (nothing of anyone's in front): from tmux, or from what the stream ends with. */
+  private async shellIdle(): Promise<boolean> {
+    if (this.tmux) {
+      const cmd = await this.pane('#{pane_current_command}');
+      if (cmd !== null) return /^(-?(ba|z|da|k|fi)?sh)$/.test(cmd);
+    }
+    return /[$#%>] ?$/.test(stripAnsi(this.buffer.slice(-300)).replace(/\s+$/, ' ').trimEnd() + ' ');
   }
 
   /** «Tomar el control» / «Devolver». */
@@ -871,7 +889,9 @@ export class MachineSession {
 
   /** Ctrl+C, from the panel's «Cortar», whoever has the keyboard. */
   interrupt() {
-    if (this.child) this.child.stdin!.write('\x03');
+    if (!this.child) return;
+    this.interrupted();
+    this.child.stdin!.write('\x03');
   }
 
   // ── The operator's commands ──
@@ -969,6 +989,14 @@ export class MachineSession {
         this.onChange();
         return { done: true, output, exitCode: Number.isFinite(exitCode) ? exitCode : null };
       }
+      // Cut with Ctrl+C: the shell back at its prompt is the end (bash dropped the «__fm» that would say so).
+      const cut = this.busy?.interruptedAt;
+      if (cut && Date.now() - cut > 1000 && this.busy?.nonce === nonce && (await this.shellIdle())) {
+        const output = await this.output();
+        this.busy = null;
+        this.onChange();
+        return { done: true, output, exitCode: 130 };
+      }
       if (Date.now() >= until) return { done: false, output: await this.output(), exitCode: null };
       await new Promise((r) => setTimeout(r, 400));
     }
@@ -1029,6 +1057,7 @@ export class MachineSession {
       return;
     }
     // No password, or the saved one didn't do: stop it rather than leave it waiting.
+    this.interrupted();
     this.child!.stdin!.write('\x03');
     this.note(
       !sudo
@@ -1068,6 +1097,7 @@ export class MachineSession {
       const k = input.ctrl.toLowerCase();
       const allowed = mode === 'free' ? /^[a-z\\\]]$/ : /^[cdz]$/;
       if (!allowed.test(k) || k === 'm' || k === 'j') throw new BusError(mode === 'free' ? 'ctrl: una letra (c para Ctrl+C, d para Ctrl+D…), no m ni j' : 'ctrl: c, d o z');
+      if (k === 'c') this.interrupted();
       this.child!.stdin!.write(String.fromCharCode(k.charCodeAt(0) & 0x1f));
       this.agentAt = Date.now();
       return;
@@ -1373,7 +1403,7 @@ export function sshBans(): string[] {
   return ['Bash(ssh:*)', 'Bash(scp:*)', 'Bash(sftp:*)', 'Bash(rsync:*)', 'Bash(mosh:*)', 'Bash(ssh-add:*)', 'Bash(ssh-agent:*)', `Read(/${root}/**)`, `Edit(/${root}/**)`];
 }
 
-/** The tools an operator's run gets: Foreman's, and reading the repo and the web. Nothing local that runs or writes. */
+/** The tools an operator's run gets: Foreman's, and reading the repo. Nothing local that runs or writes, and no web. */
 /**
  * An operator has its machine (secrets included) in front of it: with the web too, a page could
  * talk it into sending one out. So no web: what it needs to look up, it asks for with a ticket.

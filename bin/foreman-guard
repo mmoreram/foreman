@@ -1,0 +1,11 @@
+#!/bin/sh
+# PreToolUse hook for an advisor's run (src/advisors.ts): once its conversation has looked at a
+# machine (the MCP server writes FOREMAN_TAINT_FILE), no web, so nothing of the machine can go out.
+# Claude Code runs it for the advisor and for its subagents; exit 2 refuses the call, and what goes
+# to stderr is what the model reads.
+cat >/dev/null
+if [ -n "$FOREMAN_TAINT_FILE" ] && [ -e "$FOREMAN_TAINT_FILE" ]; then
+  echo "Esta conversación ha mirado una máquina: desde entonces no tiene web, para que nada de la máquina pueda salir fuera. Sigue sin la web; si hace falta investigar, dile a la persona que abra otra conversación." >&2
+  exit 2
+fi
+exit 0

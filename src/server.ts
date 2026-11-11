@@ -117,6 +117,9 @@ function openProject(
     conversation: advisors.store.conversation(id),
     messages: advisors.store.messages(id),
     proposals: advisors.store.proposals(id).map((p) => ({ ...p, chatTitle: p.chatConversationId ? chatTitleOf(p.chatConversationId) : null })),
+    // Pages kept from it, and the machines it has looked at (from then on, no web).
+    webBlocks: advisors.store.webBlocks(id),
+    tainted: advisors.store.tainted(id),
     running: advisors.status(id),
   });
   const chatTitleOf = (id: number) => {
@@ -535,6 +538,13 @@ function openProject(
       const an = path.match(/^\/api\/advisors\/([a-z0-9-]+)\/conversations$/);
       if (an) return send(201, advisors.start(an[1], text(body.body)));
       // A proposal of an advisor to the Chat: «Enviar al Chat» (with her changes) or «Descartar».
+      // A page kept from an advisor: «Cargarla igualmente».
+      const wb = path.match(/^\/api\/web-blocks\/(\d+)\/allow$/);
+      if (wb) {
+        advisors.store.allowPage(Number(wb[1]));
+        changed();
+        return send(200, conversationView(advisors.store.webBlock(Number(wb[1])).conversationId));
+      }
       const pr = path.match(/^\/api\/proposals\/(\d+)\/(approve|discard)$/);
       if (pr) {
         const id = Number(pr[1]);
