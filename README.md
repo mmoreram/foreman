@@ -24,6 +24,8 @@
 
 ---
 
+<br>
+
 ## What it is
 
 If you use Claude Code on a real project, you probably end up with several terminals open: one for the frontend, one for the backend, one reviewing… and **you in the middle, copying and pasting** what one says into the other.
@@ -46,6 +48,8 @@ You see it all in a web panel, **Foreman Board**: who is working on what, every 
 
 ---
 
+<br>
+
 ## Features
 
 <a name="feature-board"></a>
@@ -61,6 +65,8 @@ Besides the usual Backlog, Doing and Done, there are two columns that matter:
 
 Each card says in one line **why it isn't moving**: "queued, Frontend is working on #9", "waiting for its subticket #9", "waiting for you for 2 min". On top, a summary of the day (open, closed, failed, runs per agent) and a list of **things worth a look**: tickets waiting on you for over a day, agents that keep failing, files edited by two agents this week.
 
+<br>
+
 <a name="feature-question"></a>
 
 ### <img src="docs/icons/question.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Questions with options
@@ -71,6 +77,8 @@ You choose how often this happens. Each agent can *always ask*, *decide unless i
 
 ![An agent explains why the share button fails in Safari and offers three ways to fix it](docs/screenshots/ticket-question.png)
 
+<br>
+
 <a name="feature-form"></a>
 
 ### <img src="docs/icons/form.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Forms
@@ -80,6 +88,8 @@ When an agent needs several pieces of information at once (an email, a tone, whi
 Forms never ask for secrets: passwords and keys go through *My tasks*, so they never pass through an agent.
 
 ![An agent asks for a contact email, a tone and the social networks to link, as a form](docs/screenshots/form.png)
+
+<br>
 
 <a name="feature-live"></a>
 
@@ -92,6 +102,8 @@ Open any ticket and you see its runs **as they happen**: what the agent writes, 
 - **"Explain this ticket"**: a plain-words summary of what was asked, what's done, what's left and what's on you, for when a ticket has grown long.
 
 ![Ticket detail: the ticket chain and the current run, step by step, including a failing test](docs/screenshots/run.png)
+
+<br>
 
 <a name="feature-chat"></a>
 
@@ -106,6 +118,8 @@ You don't have to write tickets yourself. Tell your lead agent what you want, as
 
 ![The Chat: the person asks for recipe search by ingredients and the lead agent explains how it split the work](docs/screenshots/chat.png)
 
+<br>
+
 <a name="feature-tasks"></a>
 
 ### <img src="docs/icons/tasks.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;My tasks: what only you can do
@@ -118,6 +132,8 @@ Some things an agent simply can't do: log in to a console, create an API key, re
 You close it with **Done**, **I need more information** (the agent answers right there), **I can't** (with the reason, so the agent looks for another way) or **Dismiss**. If you're not sure what to do with one, **Hand over** passes it to the Chat, which looks at the ticket and tells you whether it's still needed.
 
 ![A task for the person: enable Cloud Messaging in Firebase, with the reason, steps and a command to copy](docs/screenshots/tasks.png)
+
+<br>
 
 <a name="feature-report"></a>
 
@@ -132,6 +148,8 @@ While some of it is still running, the report says so ("in progress · 2 of 3 cl
 
 ![A report: what Backend and Frontend did to make search ignore accents, and what's left pending](docs/screenshots/reports.png)
 
+<br>
+
 <a name="feature-loop"></a>
 
 ### <img src="docs/icons/loop.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Loop: progress on its own, within a budget
@@ -144,6 +162,8 @@ The loop is for keeping a project moving while you're away. You give it a **brie
 
 ![The Loop: a brief in progress, both usage windows against their caps, and the decision journal](docs/screenshots/loop.png)
 
+<br>
+
 <a name="feature-calendar"></a>
 
 ### <img src="docs/icons/calendar.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Autopilot: scheduled tickets
@@ -155,6 +175,8 @@ Where the loop chases a goal, autopilot opens a ticket **at a set time**. "Every
 - **List or calendar** (week or month), with each past occurrence linked to the ticket it opened. Pause, resume, run now or delete each one.
 
 ![Autopilot: daily and weekly schedules with their next occurrence and who created them](docs/screenshots/autopilot.png)
+
+<br>
 
 <a name="feature-advisor"></a>
 
@@ -169,6 +191,8 @@ Not every conversation should end in code. Advisors are agents **outside the boa
 
 ![A business advisor argues against charging for a feature, with the spec it wrote open alongside](docs/screenshots/advisor.png)
 
+<br>
+
 <a name="feature-agents"></a>
 
 ### <img src="docs/icons/agents.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Agents: each one's model and autonomy
@@ -181,6 +205,8 @@ One screen for the whole team: what each agent is doing right now, its open tick
 What's forbidden (`git push`, deploying without you…) stays forbidden in all three modes.
 
 ![The agents view: each agent with its model, its decision mode and its tickets](docs/screenshots/agents.png)
+
+<br>
 
 <a name="feature-machine"></a>
 
@@ -211,6 +237,8 @@ The **console** is a real terminal, one click away from any view. You see live w
 - **New machines are checked**: the first time, the console shows the host fingerprint for you to trust, and Foreman refuses to connect if a known machine's key changes.
 - **Operators have no web access**: with a server in front of them, a web page could try to get something out of it. If an operator needs to look something up, it asks another agent with a ticket. See [prompt injection](#prompt-injection).
 
+<br>
+
 <a name="feature-projects"></a>
 
 ### <img src="docs/icons/projects.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;Several projects, one panel
@@ -219,6 +247,8 @@ One Foreman serves all your projects, each with its own team, its own repository
 
 ![The home page: what's waiting for you across projects, and each project's activity](docs/screenshots/overview.png)
 
+<br>
+
 <a name="feature-newproject"></a>
 
 ### <img src="docs/icons/newproject.svg" width="24" height="24" align="absmiddle" alt="">&nbsp;&nbsp;New project, by talking
@@ -226,6 +256,8 @@ One Foreman serves all your projects, each with its own team, its own repository
 You don't need to write any configuration. Type a folder, and an assistant looks at it without touching anything. If there's code, it tells you what it thinks the project is; if it's empty, it asks what you want to build. After a few answers it **proposes a team**: who does what, who plans, which folders belong to whom and which model each one uses. You adjust it by talking ("merge these two", "drop the deploy one") and it writes the configuration.
 
 ![The new-project assistant asking which folder the project lives in](docs/screenshots/new.png)
+
+<br>
 
 <a name="feature-more"></a>
 
@@ -240,6 +272,8 @@ You don't need to write any configuration. Type a folder, and an assistant looks
 - **Restart without losing anything**: if Foreman stops, every agent resumes its session where it was when it comes back.
 
 ---
+
+<br>
 
 ## How it works
 
@@ -264,6 +298,8 @@ flowchart LR
 Everything lives on your machine: one Node process, one SQLite database per project and the panel on `localhost`.
 
 ---
+
+<br>
 
 ## Install
 
@@ -302,6 +338,8 @@ Then register it with `bin/foreman projects add ./foreman.json`.
 
 ---
 
+<br>
+
 ## Safety and limits
 
 Foreman lets agents work while you're not watching, so it ships with brakes:
@@ -331,12 +369,16 @@ No single layer is perfect: a secret with an innocent-looking name can slip past
 
 ---
 
+<br>
+
 ## Project status
 
 Foreman started as a personal tool and is used daily on real projects. Keep in mind:
 
 - **The interface and the agents' messages are in Spanish.**
 - It's **local and single-user**: no accounts, no remote access.
+
+<br>
 
 ## Documentation
 
@@ -346,6 +388,8 @@ These are in Spanish:
 - [Agent contract](docs/contract.md): the tools, a ticket's states and the rules the agents follow.
 - [Specs](specs/): the design of the loop, autopilot, SSH operators and project creation.
 
+<br>
+
 ## Development
 
 ```bash
@@ -354,6 +398,8 @@ npx tsc -p tsconfig.json     # type check
 ```
 
 The server is TypeScript run directly by Node (no build step); the panel is Preact, bundled with esbuild.
+
+<br>
 
 ## License
 
