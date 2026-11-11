@@ -117,27 +117,28 @@ test('formularios: una tarea con formulario se cierra rellenándolo', () => {
 
 test('formularios: el Chat pone uno en su respuesta y lo que envías le llega como mensaje tuyo', () => {
   const { bus } = setup();
-  const msg = bus.addChat({ agent: 'lead', author: 'human', body: 'Quiero añadir otra tienda' });
+  const conv = bus.startChat({ agent: 'lead', body: 'Quiero añadir otra tienda' });
+  const msg = bus.chat(conv.id)[0].id;
   const chatTools = tools(bus, { agent: 'lead', chatMessageId: msg });
   assert.ok(chatTools.some((x) => x.name === 'chat_form'));
   assert.ok(!tools(bus, { agent: 'dev', ticketId: 1 }).some((x) => x.name === 'chat_form'), 'solo en el chat');
   assert.ok(!tools(bus, { agent: 'lead', chatMessageId: msg, waits: false }).some((x) => x.name === 'chat_form'), 'ni con un dispatcher viejo');
 
-  assert.equal(bus.takeChatForm('lead'), null);
+  assert.equal(bus.takeChatForm(msg), null);
   chatTools.find((x) => x.name === 'chat_form')!.call({ form: ALTA });
   // What chat.ts does when the answer is saved.
-  const reply = bus.addChat({ agent: 'lead', author: 'lead', body: 'Rellena esto y la doy de alta', form: bus.takeChatForm('lead') });
-  assert.equal(bus.takeChatForm('lead'), null, 'se usa una vez');
-  assert.equal(bus.chat('lead').at(-1)!.form?.title, 'Alta de la tienda');
+  const reply = bus.addChat({ conversationId: conv.id, author: 'lead', body: 'Rellena esto y la doy de alta', form: bus.takeChatForm(msg) });
+  assert.equal(bus.takeChatForm(msg), null, 'se usa una vez');
+  assert.equal(bus.chat(conv.id).at(-1)!.form?.title, 'Alta de la tienda');
 
-  assert.throws(() => bus.answerChatForm({ agent: 'lead', messageId: msg, form: {} }), /no tiene formulario/);
-  bus.answerChatForm({ agent: 'lead', messageId: reply, form: { tienda: 'Kave Home', pais: 'España', productos: 50 }, note: 'Sin prisa' });
-  const [answered, mine] = bus.chat('lead').slice(-2);
+  assert.throws(() => bus.answerChatForm({ messageId: msg, form: {} }), /no tiene formulario/);
+  bus.answerChatForm({ messageId: reply, form: { tienda: 'Kave Home', pais: 'España', productos: 50 }, note: 'Sin prisa' });
+  const [answered, mine] = bus.chat(conv.id).slice(-2);
   assert.equal(answered.answers?.tienda, 'Kave Home');
   assert.equal(mine.author, 'human');
   assert.match(mine.body, /Kave Home[\s\S]*Sin prisa$/);
-  assert.equal(bus.chatUnseen('lead').at(-1)!.id, mine.id, 'el Chat lo leerá en su próximo turno');
-  assert.throws(() => bus.answerChatForm({ agent: 'lead', messageId: reply, form: { tienda: 'x', pais: 'España', productos: 1 } }), /ya enviaste/);
+  assert.equal(bus.chatUnseen(conv.id).at(-1)!.id, mine.id, 'el Chat lo leerá en su próximo turno');
+  assert.throws(() => bus.answerChatForm({ messageId: reply, form: { tienda: 'x', pais: 'España', productos: 1 } }), /ya enviaste/);
 });
 
 test('formularios: una base de datos de antes gana las columnas sin perder nada', () => {
@@ -145,7 +146,7 @@ test('formularios: una base de datos de antes gana las columnas sin perder nada'
   const t = ticket(bus, { from: 'human', to: 'dev', title: 'x' });
   bus.startRun(t.id);
   bus.createTask({ agent: 'dev', ticketId: t.id, title: 'Vieja', why: 'x', steps: ['x'], doneWhen: 'x' });
-  bus.addChat({ agent: 'lead', author: 'lead', body: 'Hola' });
+  bus.startChat({ agent: 'lead', body: 'Hola' });
   bus.close();
   const raw = new DatabaseSync(db);
   raw.exec('ALTER TABLE human_tasks DROP COLUMN answers; ALTER TABLE chat DROP COLUMN form; ALTER TABLE chat DROP COLUMN answers');
@@ -157,5 +158,5 @@ test('formularios: una base de datos de antes gana las columnas sin perder nada'
   const again = new Bus(loadConfig(path));
   assert.equal(again.task(1).title, 'Vieja');
   assert.equal(again.task(1).form, null);
-  assert.equal(again.chat('lead')[0].form, null);
+  assert.equal(again.chat(again.chatConversations('lead')[0].id)[0].form, null);
 });

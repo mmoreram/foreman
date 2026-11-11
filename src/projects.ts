@@ -40,6 +40,26 @@ export function addProject(configPath: string, name?: string, path = registryPat
   return id;
 }
 
+export const PROJECT_NAME_LIMIT = 60;
+
+/**
+ * Renames a registered project: the name goes on its registry line, which wins over the one in
+ * its foreman.json, so the project's files stay as they are. Its id (its address, /p/<id>/)
+ * doesn't change. An empty name takes it off, back to its foreman.json's. Returns the name it
+ * goes by now, or null if it isn't in the registry.
+ */
+export function renameProject(configPath: string, name: string, path = registryPath()): string | null {
+  const file = resolve(configPath);
+  const entries = readRegistry(path);
+  const entry = entries.find((e) => resolve(e.config) === file);
+  if (!entry) return null;
+  const clean = name.replace(/\s+/g, ' ').trim().slice(0, PROJECT_NAME_LIMIT);
+  if (clean) entry.name = clean;
+  else delete entry.name;
+  writeRegistry(entries, path);
+  return clean || loadConfig(file).name;
+}
+
 /** Removes a project from the registry by id. Its bus and its files stay where they are. */
 export function removeProject(id: string, path = registryPath()): boolean {
   const entries = readRegistry(path);

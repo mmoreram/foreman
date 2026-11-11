@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -13,7 +13,7 @@ import { parseTodo } from '../src/todo.ts';
 import { tools } from '../src/mcp.ts';
 import { ticket } from './helpers.ts';
 import { Chat } from '../src/chat.ts';
-import { addProject, loadProjects, removeProject } from '../src/projects.ts';
+import { addProject, loadProjects, removeProject, renameProject } from '../src/projects.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -275,7 +275,7 @@ test('extremo a extremo: humano → a → b → a, con claude simulado', async (
   assert.match(calls[2].prompt, /Novedades en el ticket/);
 });
 
-test('chat: responde en texto, recuerda la sesión, junta lo enviado mientras piensa y abre tickets', async () => {
+test('chat: cada conversación es una sesión suya; responde en texto, junta lo enviado mientras piensa y abre tickets', async () => {
   const { bus, config, path, dir } = setup();
   writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), planners: ['a'] }));
   config.planners = ['a'];
@@ -283,41 +283,81 @@ test('chat: responde en texto, recuerda la sesión, junta lo enviado mientras pi
   process.env.FAKE_CLAUDE_LOG = log;
   const mcp = [process.execPath, '--disable-warning=ExperimentalWarning', join(HERE, '../src/cli.ts'), 'mcp', '--config', path];
   const chat = new Chat(bus, config, mcp, () => {});
-  const replies = () => bus.chat('a').filter((m) => m.author === 'a');
+  const replies = (id: number) => bus.chat(id).filter((m) => m.author === 'a');
+  let one = 0;
+  let two = 0;
   try {
-    chat.send('Hola');
-    assert.ok(chat.status(), 'está respondiendo');
-    chat.send('¿Cómo va?');
-    chat.send('Y otra cosa');
-    await until(() => replies().length === 2 && !chat.status());
-    assert.equal(replies()[0].body, 'Recibido: Hola');
-    assert.equal(replies()[1].body, 'Recibido: ¿Cómo va?\n\nY otra cosa', 'lo enviado mientras pensaba va junto en el siguiente turno');
-    assert.deepEqual(replies()[0].steps.slice(0, 2), ['Lee PLAN.md', 'Edita src/a.ts'], 'pasos con rutas relativas al repo');
+    one = chat.start('Hola').id;
+    assert.ok(chat.status(one), 'está respondiendo');
+    chat.send(one, '¿Cómo va?');
+    chat.send(one, 'Y otra cosa');
+    await until(() => replies(one).length === 2 && !chat.running().length);
+    assert.equal(replies(one)[0].body, 'Recibido: Hola');
+    assert.equal(replies(one)[1].body, 'Recibido: ¿Cómo va?\n\nY otra cosa', 'lo enviado mientras pensaba va junto en el siguiente turno');
+    assert.deepEqual(replies(one)[0].steps.slice(0, 2), ['Lee PLAN.md', 'Edita src/a.ts'], 'pasos con rutas relativas al repo');
 
-    chat.send('abre un ticket a b');
-    await until(() => replies().length === 3 && !chat.status());
+    chat.send(one, 'abre un ticket a b');
+    // Another conversation answers at the same time, from scratch.
+    two = chat.start('Otra cosa').id;
+    assert.equal(chat.running().length, 2, 'las dos a la vez');
+    await until(() => replies(one).length === 3 && replies(two).length === 1 && !chat.running().length);
     const opened = bus.tickets({ owner: 'b' });
     assert.equal(opened.length, 1);
     assert.equal(opened[0].from, 'a');
     assert.equal(opened[0].parentId, null);
-
-    chat.reset();
-    chat.send('De nuevo');
-    await until(() => replies().length === 4 && !chat.status());
   } finally {
     chat.stop();
   }
   const calls = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-  assert.deepEqual(calls.map((c) => c.resume), [null, 'sess-a-chat', 'sess-a-chat', null], 'retoma la sesión hasta la conversación nueva');
+  assert.deepEqual(calls.map((c) => [c.prompt, c.resume]), [['Hola', null], ['¿Cómo va?\n\nY otra cosa', 'sess-a-chat'], ['abre un ticket a b', 'sess-a-chat'], ['Otra cosa', null]]);
   assert.match(calls[0].system, /el chat del panel/);
   assert.ok(calls[0].disallowed.includes('mcp__foreman__complete'));
-  assert.equal(bus.chat('a').filter((m) => m.author === 'system').length, 1);
+  const list = bus.chatConversations('a');
+  assert.deepEqual(list.map((c) => c.updatedAt), list.map((c) => c.updatedAt).sort().reverse(), 'la del último mensaje arriba');
+  bus.pinChat(one, true);
+  assert.deepEqual(bus.chatConversations('a').map((c) => [c.title, c.pinned]), [['Hola', true], ['Otra cosa', false]], 'las fijadas, siempre arriba');
+  assert.equal(bus.chatUnread('a'), 2);
+  bus.markChatRead(two);
+  assert.equal(bus.chatUnread('a'), 1);
+  bus.renameChat(one, 'Saludos');
+  assert.equal(bus.chatConversation(one).title, 'Saludos');
+  bus.removeChat(two);
+  assert.throws(() => bus.chatConversation(two), /no existe/);
+  assert.deepEqual(bus.chat(two), [], 'con sus mensajes');
+  assert.equal(bus.tickets({ owner: 'b' }).length, 1, 'lo que abrió se queda');
+});
 
-  const before = bus.chat('a');
-  const mark = before.findIndex((m) => m.author === 'system');
-  assert.equal(bus.clearOldChat('a'), mark, 'borra todo lo anterior a la conversación nueva');
-  assert.deepEqual(bus.chat('a'), before.slice(mark));
-  assert.equal(bus.clearOldChat('a'), 0);
+test('chat: el hilo de antes se parte en conversaciones por sus «Conversación nueva», sin perder nada', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { bus, config } = setup();
+  config.planners = ['a'];
+  bus.close();
+  // A database from before: one thread per agent, with markers, and the state in settings.
+  const raw = new DatabaseSync(config.db);
+  raw.exec('DROP TABLE chat; DROP TABLE chat_conversations');
+  raw.exec('CREATE TABLE chat (id INTEGER PRIMARY KEY, agent TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL, steps TEXT, error INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, form TEXT, answers TEXT)');
+  const add = raw.prepare('INSERT INTO chat (agent, author, body, created_at) VALUES (?, ?, ?, ?)');
+  add.run('a', 'human', '## Primera idea\n\nDetalles', '2026-11-01T10:00:00Z');
+  add.run('a', 'a', 'Respuesta 1', '2026-11-01T10:01:00Z');
+  add.run('a', 'system', 'Conversación nueva', '2026-11-02T09:00:00Z');
+  add.run('a', 'human', 'Segunda', '2026-11-02T09:01:00Z');
+  add.run('a', 'a', 'Respuesta 2', '2026-11-02T09:02:00Z');
+  add.run('a', 'a', 'Respuesta 3', '2026-11-02T09:03:00Z');
+  raw.exec("INSERT INTO settings (key, value) VALUES ('chatSession:a', 'sess-vieja'), ('chatSeen:a', '4'), ('chatRead:a', '5')");
+  raw.close();
+
+  const migrated = new Bus(config);
+  const [second, first] = migrated.chatConversations('a');
+  assert.deepEqual([first.title, second.title], ['Primera idea', 'Segunda']);
+  assert.deepEqual(migrated.chat(first.id).map((m) => m.body), ['## Primera idea\n\nDetalles', 'Respuesta 1']);
+  assert.deepEqual(migrated.chat(second.id).map((m) => m.body), ['Segunda', 'Respuesta 2', 'Respuesta 3'], 'la marca queda oculta');
+  assert.deepEqual([migrated.chatSession(first.id), migrated.chatSession(second.id)], [null, 'sess-vieja'], 'la última sigue con su sesión');
+  assert.deepEqual([first.unread, second.unread], [false, true], 'lo que no habías leído sigue sin leer');
+  assert.deepEqual(migrated.chatPending('a'), [], 'nada pendiente para el agente');
+  assert.equal(second.updatedAt, '2026-11-02T09:03:00Z');
+  assert.ok(existsSync(`${config.db}.antes-de-conversaciones`), 'con una copia de antes');
+  migrated.close();
+  assert.equal(new Bus(config).chatConversations('a').length, 2, 'solo una vez');
 });
 
 test('extremo a extremo: ask_human deja el ticket esperando y la respuesta lo retoma', async () => {
@@ -435,7 +475,7 @@ test('las ejecuciones guardan sus pasos y la actividad los resume', async () => 
   const events = bus.runEvents(bus.runs(t.id)[0].id);
   assert.deepEqual(
     events.map((e) => e.summary.replace(/\/tmp\/[^ ]+\/src/, 'src')),
-    ['Sesión iniciada · fake', 'Voy a ello', 'Lee PLAN.md', 'Edita src/b.ts', '$ npm test', 'Foreman · complete: x'],
+    ['Sesión iniciada · fake', 'Voy a ello', 'Lee PLAN.md', 'Edita src/b.ts', '$ npm test', 'Foreman · complete: x', '↳ Busca «precio»'],
   );
   const kinds = bus.activity({ ticketId: t.id }).map((a) => a.kind);
   assert.ok(kinds.includes('ticket') && kinds.includes('run_start') && kinds.includes('run_end') && kinds.includes('message'));
@@ -819,4 +859,94 @@ test('proyectos: el de --config va primero, los registrados después, con ids ú
   assert.equal(loadProjects(main.path, () => [], registry).length, 1);
 });
 
+test('proyectos: cambiar el nombre lo pone en el registro, sin tocar el proyecto ni su dirección', () => {
+  const one = setup();
+  const registry = join(one.dir, 'projects.json');
+  const before = readFileSync(one.path, 'utf8');
+  const id = addProject(one.path, undefined, registry);
+  assert.equal(renameProject(one.path, '  Mi   tienda ', registry), 'Mi tienda');
+  let [p] = loadProjects(null, () => [], registry);
+  assert.deepEqual([p.id, p.name], [id, 'Mi tienda'], 'el id no cambia');
+  assert.equal(readFileSync(one.path, 'utf8'), before, 'su foreman.json sigue igual');
+  assert.equal(renameProject(one.path, '', registry), one.config.name, 'vacío: vuelve al de su foreman.json');
+  [p] = loadProjects(null, () => [], registry);
+  assert.deepEqual([p.id, p.name], [id, one.config.name]);
+  assert.equal(renameProject(join(one.dir, 'otro.json'), 'X', registry), null, 'uno que no está registrado');
+});
+
 const slugOf = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+
+test('chat: lo que escribe un Foreman viejo en una base ya migrada vuelve a su conversación, con sus formularios', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { bus, config } = setup();
+  config.planners = ['a'];
+  const c = bus.startChat({ agent: 'a', body: 'Hola' });
+  bus.close();
+  // The old Foreman goes on writing its thread, without conversations; its MCP server, newer,
+  // leaves the form under the message it answers.
+  const raw = new DatabaseSync(config.db);
+  const add = raw.prepare('INSERT INTO chat (agent, author, body, created_at) VALUES (?, ?, ?, ?)');
+  // After the conversation it started (not fixed dates: the order is by time).
+  const at = (min: number) => new Date(Date.now() + min * 60_000).toISOString();
+  const asked = Number(add.run('a', 'human', 'Dame el formulario', at(1)).lastInsertRowid);
+  add.run('a', 'a', 'Aquí lo tienes', at(2));
+  add.run('a', 'system', 'Conversación nueva', at(30));
+  add.run('a', 'human', 'Otra cosa', at(31));
+  raw.prepare('INSERT INTO settings (key, value) VALUES (?, ?), (?, ?)').run(`chatForm:${asked}`, JSON.stringify({ title: 'Alta', fields: [{ id: 'x', label: 'X', type: 'text' }] }), 'chatSession:a', 'sess-nueva');
+  raw.close();
+
+  const again = new Bus(config);
+  const [newer, first] = again.chatConversations('a');
+  assert.equal(first.id, c.id);
+  assert.deepEqual(again.chat(c.id).map((m) => [m.body, m.form?.title ?? null]), [['Hola', null], ['Dame el formulario', null], ['Aquí lo tienes', 'Alta']]);
+  assert.deepEqual(again.chat(newer.id).map((m) => m.body), ['Otra cosa'], 'tras su «Conversación nueva», otra');
+  assert.equal(again.chatSession(newer.id), 'sess-nueva');
+  assert.equal(again.takeChatForm(asked), null, 'el formulario ya está en su respuesta');
+});
+
+test('reinicio: un ticket cortado sigue solo en su sesión; un deploy, uno sin sesión o uno cortado dos veces, a la persona', () => {
+  const { bus } = setup({}, ['a', 'deploy', 'docs']);
+  // Cut mid-run: its session was noted as soon as Claude Code said it.
+  const t = ticket(bus, { from: 'human', to: 'a', title: 'Largo' });
+  const r1 = bus.startRun(t.id).run;
+  bus.noteRunSession(r1.id, 'sess-largo');
+  // Never got to say its session.
+  const bare = ticket(bus, { from: 'human', to: 'a', title: 'Sin sesión' });
+  bus.startRun(bare.id);
+  // A deploy.
+  const done = ticket(bus, { from: 'human', to: 'a', title: 'Algo' });
+  bus.startRun(done.id);
+  bus.complete({ agent: 'a', ticketId: done.id, summary: 'Hecho', docs: 'ninguno' });
+  const d = bus.createDeploy({ target: 'hosting' });
+  const rd = bus.startRun(d.id).run;
+  bus.noteRunSession(rd.id, 'sess-deploy');
+
+  bus.recoverOrphanRuns();
+  let w = bus.ticket(t.id);
+  assert.deepEqual([w.status, w.wake, w.awaiting, w.sessionId], ['doing', true, null, 'sess-largo'], 'sigue, en su sesión');
+  assert.match(bus.messages(t.id).at(-1)!.body, /Foreman se reinició en mitad de tu ejecución/);
+  assert.equal(bus.runs(t.id, 1)[0].status, 'cancelled');
+  assert.deepEqual([bus.ticket(bare.id).status, bus.ticket(bare.id).awaiting], ['waiting', 'human'], 'sin sesión que retomar');
+  assert.deepEqual([bus.ticket(d.id).status, bus.ticket(d.id).awaiting], ['waiting', 'human'], 'un deploy no se retoma solo');
+
+  // Cut again in the run that resumed it: now it goes to the person.
+  const r2 = bus.startRun(t.id).run;
+  bus.noteRunSession(r2.id, 'sess-largo');
+  bus.recoverOrphanRuns();
+  w = bus.ticket(t.id);
+  assert.deepEqual([w.status, w.awaiting], ['waiting', 'human']);
+  assert.match(bus.messages(t.id).at(-1)!.body, /otra vez/);
+});
+
+test('reinicio: una respuesta del Chat cortada se vuelve a pedir; una ya respondida, no', () => {
+  const { bus, config } = setup();
+  config.planners = ['a'];
+  const cut = bus.startChat({ agent: 'a', body: 'Hazme un resumen' });
+  bus.markChatSeen(cut.id, bus.chat(cut.id)[0].id); // given to the agent, then Foreman stopped
+  const fine = bus.startChat({ agent: 'a', body: 'Hola' });
+  bus.markChatSeen(fine.id, bus.chat(fine.id)[0].id);
+  bus.addChat({ conversationId: fine.id, author: 'a', body: 'Hola' });
+  assert.deepEqual(bus.chatPending('a'), []);
+  assert.equal(bus.chatReopenInterrupted('a'), 1);
+  assert.deepEqual(bus.chatPending('a'), [cut.id]);
+});

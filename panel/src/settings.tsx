@@ -1,6 +1,8 @@
+import { AdvisorsSettings } from './advisors.tsx';
 import { useEffect, useState } from 'preact/hooks';
 import { api, Chip, type State } from './shared.tsx';
 import { ButtonsSettings } from './buttons.tsx';
+import { MachinesSettings } from './machines.tsx';
 
 type ServerLine = { name: string; kind: 'stdio' | 'http' | 'sse'; target: string; env: string[] };
 type Known = ServerLine & { from: string };
@@ -31,7 +33,9 @@ export function SettingsView(props: { state: State; version: number; panel?: pre
         <h2>Proyecto</h2>
         <dl class="settings-terms">
           <dt>Nombre</dt>
-          <dd>{p.name}</dd>
+          <dd>
+            <ProjectName name={props.state.project.name} configFile={data.configFile} />
+          </dd>
           <dt>Carpeta</dt>
           <dd>
             <code>{p.root}</code>
@@ -59,9 +63,64 @@ export function SettingsView(props: { state: State; version: number; panel?: pre
           relee solo.
         </p>
       </section>
+      <RestartSettings state={props.state} />
+      <AdvisorsSettings state={props.state} />
+      <MachinesSettings state={props.state} />
       <ButtonsSettings state={props.state} />
       <McpSettings data={data} onChange={setData} />
     </main>
+  );
+}
+
+/** The project's name, as the panel shows it: changed here, it goes on Foreman's list of projects, not in the project. */
+function ProjectName(props: { name: string; configFile: string }) {
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState(props.name);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  if (!editing)
+    return (
+      <>
+        <strong>{props.name}</strong>{' '}
+        <button class="link" onClick={() => (setValue(props.name), setError(''), setEditing(true))}>
+          Cambiar
+        </button>
+      </>
+    );
+  const save = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      await api('/api/project/name', { name: value });
+      setEditing(false);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form class="project-name-form" onSubmit={(e) => (e.preventDefault(), save())}>
+      <input
+        value={value}
+        maxLength={60}
+        autoFocus
+        aria-label="Nombre del proyecto"
+        onInput={(e) => setValue(e.currentTarget.value)}
+        onKeyDown={(e) => e.key === 'Escape' && setEditing(false)}
+      />
+      <button class="primary" type="submit" disabled={busy}>
+        Guardar
+      </button>
+      <button type="button" onClick={() => setEditing(false)} disabled={busy}>
+        Cancelar
+      </button>
+      <span class="meta">
+        Es el nombre que sale en el panel. La dirección del proyecto no cambia, y su <code>{props.configFile}</code> tampoco. Si lo dejas vacío, vuelve a
+        tener el de ese fichero.
+      </span>
+      {error && <span class="error">{error}</span>}
+    </form>
   );
 }
 
@@ -309,5 +368,45 @@ function AddServer(props: {
         </button>
       </div>
     </form>
+  );
+}
+
+/** Restart Foreman without leaving work cut: once what runs finishes, or right now. */
+function RestartSettings(props: { state: State }) {
+  const info = props.state.restart;
+  const [error, setError] = useState('');
+  if (!info) return null;
+  const go = async (when: 'drain' | 'now') => {
+    if (when === 'now' && !confirm('¿Reiniciar ya? Lo que está en marcha se corta y se retoma solo al volver (menos un deploy, que pasaría a ti).')) return;
+    setError('');
+    try {
+      await api('/api/restart', { when });
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  return (
+    <section class="settings-card">
+      <h2>Reiniciar Foreman</h2>
+      <p class="meta">
+        Para que cargue una versión nueva. Con <strong>Cuando terminen</strong> deja de empezar ejecuciones, espera a las que están en marcha (tickets, Chat y
+        consejeros) y se reinicia: no se corta nada. Con <strong>Ya</strong> se reinicia en el momento; lo cortado se retoma solo en su misma sesión, salvo un
+        deploy, que pasa a ti. Sirve para todos los proyectos a la vez, y el panel se recarga solo al volver.
+      </p>
+      {info.supervised ? (
+        <div class="actions">
+          <button class="primary" disabled={info.pending} onClick={() => go('drain')}>
+            {info.pending ? 'Esperando para reiniciar…' : 'Reiniciar cuando terminen'}
+          </button>
+          <button onClick={() => go('now')}>Reiniciar ya</button>
+        </div>
+      ) : (
+        <p class="meta">
+          Este Foreman no puede reiniciarse solo: está arrancado de otra forma o con una versión de antes. Páralo y arráncalo con <code>bin/foreman serve</code>; a partir de
+          ahí, podrá.
+        </p>
+      )}
+      {error && <p class="error">{error}</p>}
+    </section>
   );
 }

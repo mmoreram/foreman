@@ -52,6 +52,20 @@ bin/foreman serve --config <ruta>/foreman.json     # ese primero, y los registra
 
 Sin `--config` usa `FOREMAN_CONFIG`, el `foreman.json` de la carpeta actual o los proyectos registrados; si no hay ninguno, arranca igual y abre Nuevo proyecto. El puerto es `--port`, `FOREMAN_PORT`, el `port` del primer proyecto o 4477.
 
+### Reiniciar sin perder nada
+
+`bin/foreman serve` vigila a Foreman: cuando este pide reiniciarse, lo vuelve a arrancar en la misma terminal. Se pide desde **Configuración → Reiniciar Foreman**, y vale para todos los proyectos a la vez:
+
+- **Cuando terminen:** deja de empezar ejecuciones (tickets, Chat, consejeros), espera a las que están en marcha y se reinicia. Mientras espera, una franja arriba lo dice en todas las páginas, con «Reiniciar ya» y «No reiniciar». Lo que escribas en ese rato espera y se atiende al volver.
+- **Ya:** se reinicia en el momento.
+
+En los dos casos, y también si Foreman se para de otra forma (Ctrl+C, un fallo), al arrancar retoma lo que se cortó:
+- **Tickets:** un ticket cortado se despierta en su misma sesión de Claude Code (Foreman guarda la sesión en cuanto empieza la ejecución), con un aviso para que compruebe lo que quedó a medias.
+- **Lo que pasa a ti en vez de retomarse:** un deploy, porque retomarlo solo sería arriesgado; un ticket sin sesión que retomar; y uno que ya se cortó así en su ejecución anterior, para que algo que tumba Foreman no lo deje en bucle.
+- **Chat y consejeros:** una respuesta cortada se vuelve a pedir.
+
+El panel se recarga solo cuando Foreman vuelve. Un Foreman arrancado de otra forma (sin `bin/foreman serve`) no puede reiniciarse solo, y la tarjeta lo dice.
+
 | Comando | Qué hace |
 |---|---|
 | `setup` | Una vez, tras clonar: comprueba Node y `claude`, instala las dependencias (`npm ci`) y compila el panel. |
@@ -74,6 +88,8 @@ Los proyectos registrados están en `~/.config/foreman/projects.json` (o en `FOR
 2. Regístralo: `bin/foreman projects add /ruta/al/otro/foreman.json`.
 3. Reinicia `serve`.
 
+**Cambiar el nombre de un proyecto:** Configuración → Proyecto → Nombre → Cambiar. Se aplica al momento, sin reiniciar. Se guarda como `name` en su línea de `projects.json`, que manda sobre el `name` de su `foreman.json`. Así el proyecto no se toca y su dirección (`/p/<id>/`) no cambia. Si lo dejas vacío, vuelve al de su `foreman.json`. Un proyecto abierto solo con `--config`, sin registrar, se renombra cambiando el `name` de su `foreman.json`.
+
 Con `--config`, ese proyecto va primero; si no, el primero registrado. `/` y `/api` sin prefijo apuntan al primero. Si la configuración de un proyecto registrado no carga, el servidor lo dice y arranca con los demás.
 
 Cada proyecto va por su cuenta: su dispatcher, su pausa, sus tareas a la vez, su chat y su relectura de `foreman.json`. Ojo, «tareas a la vez» es por proyecto: con dos proyectos a 1, pueden ir dos agentes a la vez, uno en cada repo, y los dos gastan la misma cuota de tu plan. Para usar las herramientas de Foreman desde una sesión interactiva en el otro repo, registra el servidor en su `.mcp.json` con `--config` apuntando a su `foreman.json` (ver [Usarlo desde una sesión interactiva](#usarlo-desde-una-sesión-interactiva)).
@@ -95,7 +111,7 @@ Cada proyecto va por su cuenta: su dispatcher, su pausa, sus tareas a la vez, su
    | `chat_form` | Solo el Chat: un formulario debajo de su respuesta. Lo que envías le llega como un mensaje tuyo. |
    | `check_back` | Volver a mirar algo que el agente dejó en marcha fuera de su ejecución (un import de una hora, un build). El ticket pasa a Bloqueado («revisa a las 14:30») sin ocupar ejecución y se despierta en la misma sesión pasados los minutos que diga (de 2 a 240). Estas revisiones no cuentan para `maxRunsPerTicket`; como mucho `maxCheckBacks` (30) seguidas sin que respondas tú. |
    | `wait_for` | Esperar a otros tickets del tablero que no son subtickets suyos. El ticket pasa a **Bloqueado** sin ocupar ejecución y su agente se despierta cuando se cierran todos. Al abrir un ticket, `after` hace lo mismo antes de que empiece. |
-   | `set_button` | Solo planificadores: un **botón en la barra de arriba** que ejecuta un comando en tu máquina (recargar el servidor local, regenerar algo). Sale sin aprobar, con borde discontinuo: lo abres, ves el comando exacto y lo apruebas. Si cambia el comando, se vuelve a aprobar. `list_buttons` y `remove_button` los consultan y los quitan; tú los ves todos en Configuración. |
+   | `set_button` | Solo planificadores: un **comando en el menú Comandos** de la barra de arriba, que se ejecuta en tu máquina al pulsarlo (recargar el servidor local, regenerar algo). Sale sin aprobar, marcado «revisar»: lo abres, ves el comando exacto y lo apruebas. Si cambia el comando, se vuelve a aprobar. `list_buttons` y `remove_button` los consultan y los quitan; tú los ves todos en Configuración. |
    | `get_ticket`, `list_tickets`, `list_agents` | Consultar. |
 
 4. **Cuando llega algo nuevo** (tu respuesta, el resultado de un subticket, una pregunta), el dispatcher vuelve a despertar al agente con `--resume`: sigue en la misma sesión y solo recibe las novedades.
@@ -107,9 +123,10 @@ Cada proyecto va por su cuenta: su dispatcher, su pausa, sus tareas a la vez, su
 | Vista | Qué ves |
 |---|---|
 | **Tablero** | Los tickets en Backlog, Doing, **Bloqueado** (los que esperan a sus subtickets, a otros tickets o a quien los pidió, y los abiertos con `after` que aún no pueden empezar: no ocupan ninguna ejecución), Esperando a ti y Done. Puedes filtrar por agente, prioridad o texto. Arriba, el **resumen de hoy** (abiertos, cerrados, fallidos, esperándote, ejecuciones cortadas y ejecuciones por agente; pulsar un agente filtra el tablero) y las **cosas que revisar**: tickets que te esperan desde hace más de un día, reasignados dos veces o más, con dos o más ejecuciones cortadas o fallidas en 24 h, agentes que acaban sin cerrar o fallan muchas herramientas, ficheros editados por dos agentes esta semana y agentes que cierran dejando pendientes. |
-| **Mis tareas** | Lo que los agentes necesitan que hagas tú (iniciar sesión, ejecutar algo en tu máquina, pagar o renovar, comprobar algo), aparte de la conversación de los tickets. Cada tarea trae por qué, los pasos, los comandos exactos (con su carpeta, lo que debería salir y un botón para copiarlos), cuándo está hecha y qué tienes que devolver. Se cierra con **Hecho**, **Necesito más información** (se lo pregunta a quien te la puso, que te responde en la misma tarea) o **No puedo hacerla** (con el motivo: el agente busca otro camino). El agente elige en cada una si su ticket espera a que la hagas (sale en Bloqueado, «espera tu tarea») o sigue trabajando mientras tanto. **El Chat también te pone tareas**, sin abrir ticket: lo que hagas en ellas (hecha, una pregunta, no puedo) le llega como un mensaje tuyo y sigue la conversación. Las decisiones siguen en «Esperando a ti». La lista enseña poco (título, por qué, quién y de dónde); al pulsar una se abre a la derecha, en media pantalla, con todo. |
+| **Mis tareas** | Lo que los agentes necesitan que hagas tú (iniciar sesión, ejecutar algo en tu máquina, pagar o renovar, comprobar algo), aparte de la conversación de los tickets. Cada tarea trae por qué, los pasos, los comandos exactos (con su carpeta, lo que debería salir y un botón para copiarlos), cuándo está hecha y qué tienes que devolver. Se cierra con **Hecho**, **Necesito más información** (se lo pregunta a quien te la puso, que te responde en la misma tarea), **No puedo hacerla** (con el motivo: el agente busca otro camino) o **Descartar** (no la vas a hacer y no hace falta explicar por qué: el agente se entera y, si su ticket la esperaba, sigue sin ella; en las del Chat se cierra sin más). Si no sabes qué hacer con una, **Trasladar a** (el nombre de tu agente del Chat) se la pasa al Chat con todo su contexto: mira en qué está el ticket y te dice si sigue haciendo falta, si la puede hacer un agente o qué tienes que hacer exactamente, y puede reescribirla o retirarla. La tarea sigue abierta. El agente elige en cada una si su ticket espera a que la hagas (sale en Bloqueado, «espera tu tarea») o sigue trabajando mientras tanto. **El Chat también te pone tareas**, sin abrir ticket: lo que hagas en ellas (hecha, una pregunta, no puedo) le llega como un mensaje tuyo y sigue la conversación. Las decisiones siguen en «Esperando a ti». La lista enseña poco (título, por qué, quién y de dónde); al pulsar una se abre a la derecha, en media pantalla, con todo. |
 | **Informes** | Lo que ha hecho cada agente para una petición tuya, cuando se ha cerrado todo: lo que el Chat abrió para un mensaje, o un ticket que abriste tú y acabó repartido en subtickets. Arriba, **Para ti**: lo que falló o se canceló, lo que los agentes dejaron pendiente y tus tareas abiertas. Debajo, por agente, cada ticket con su resumen, cómo lo comprobó y los ficheros que tocó. Mientras falta algo, sale «en curso · 2 de 3 cerrados». La lista enseña el título, una línea de resumen y quién ha trabajado; al pulsar uno se abre a la derecha, en media pantalla. Al estar listo te avisa (si tienes los avisos activados) y la pestaña lo marca hasta que lo abres. |
 | **Chat** | Hablas directamente con el orquestador (el primer agente de `planners`), fuera de los tickets. Ver [Chat](#chat). |
+| **Consejeros** (♟) | Agentes para pensar contigo, fuera del tablero: cada uno sale en la barra con su peón y su color, y abre sus conversaciones guardadas. Ver [Consejeros](#consejeros). |
 | **Specs** | Los `.md` de las carpetas de `specs`: la lista a la izquierda, con su título y un buscador, y el documento a la derecha. Los enlaces relativos entre especificaciones se abren en el mismo visor. Cada documento tiene su dirección (`#/specs/f/…`) para pasarla. Ver *Especificaciones* en el [contrato](docs/contract.md). |
 | **TODO** | El `todoFile` del proyecto (por defecto, `TODO.md`) tal como está en disco, por secciones: pendientes, pedidas y hechas. En cada tarea pendiente, **Pedir a Desarrollo** abre el formulario de ticket ya relleno. Una tarea pedida muestra su ticket y su estado, y no se puede pedir dos veces. |
 | **Actividad** | Todo lo que ha pasado, de lo más nuevo a lo más viejo: tickets abiertos, mensajes, ejecuciones que empiezan y terminan. Carga de 50 en 50 al bajar. Se filtra por agente y se busca por palabras (sin importar acentos ni mayúsculas) en los mensajes y en los títulos de los tickets; `#123` muestra solo ese ticket. |
@@ -121,7 +138,16 @@ Cada proyecto va por su cuenta: su dispatcher, su pausa, sus tareas a la vez, su
 | **Configuración** | Los datos del proyecto (carpeta, fichero de configuración, planificadores, zona horaria, guía, especificaciones y TODO) y sus **servidores MCP**: los de todo el proyecto y los de cada agente. Puedes **importar con un clic los que ya tienes en Claude Code** (tus MCP de usuario, los de ese proyecto y su `.mcp.json`), añadir uno a mano (comando, argumentos y variables, o una URL), **probarlo** (Foreman lo arranca y lista sus herramientas, como lo haría un agente) y quitarlo. Los cambios se escriben en `foreman.json`, después de comprobar que Foreman puede cargarlo; Foreman lo relee solo y valen desde la siguiente ejecución. Los valores de las variables no se enseñan, solo sus nombres. En un proyecto con `agent-bus.json` es solo de lectura. Ver [Agentes](#agentes). |
 | **Deploy** | El botón **Desplegar** y el registro de todos los deploys, con su estado, su duración y la lista de novedades de cada uno. Ver [Deploys](#deploys). |
 
-La barra de arriba deja a la vista Tablero, Mis tareas, Chat, Informes y Deploy; el resto de pestañas está en **Más**, y **⚙** abre la Configuración, donde están también el tema, los avisos y las tareas a la vez.
+La barra de arriba, de izquierda a derecha:
+- **El proyecto** (▾ para cambiar de proyecto o crear uno).
+- **Las pestañas** Tablero, Mis tareas, Chat, Informes y Deploy; el resto, en **Más**.
+- **Los consejeros**, cada uno con su peón ♟ en su color; el nombre sale en el que tienes abierto, y en los demás al pasar el ratón. Un punto en la esquina marca respuestas sin leer, y un círculo que gira, que está respondiendo.
+- **Quién trabaja**: el agente, su ticket y cuánto lleva (con varios, cuántos).
+- **El uso del plan**: dos barras, la ventana de 5 horas y la semana. Al pulsarlo se abre el detalle (cuándo se reinicia cada una y las ejecuciones de la última hora) y el botón para actualizarlo.
+- **Comandos ▾**: los comandos que ha puesto un planificador. El botón marca si alguno está en marcha, si falló la última vez (!) o si hay uno por revisar.
+- **❚❚** para pausar los agentes (pausados, dice ▶ Reanudar), **Nuevo ticket** y **⚙** para la Configuración, donde están también el tema, los avisos y las tareas a la vez.
+
+En pantallas más estrechas se quitan las etiquetas del uso y de Comandos; lo demás sigue igual.
 
 Si un ticket te espera porque Foreman te lo ha devuelto (una ejecución que falló o se cortó, un límite), junto a **Responder** sale **Seguir**: responde «Sigue donde lo dejaste.» y el agente retoma su sesión. Lo que hayas escrito va debajo, como indicación.
 
@@ -141,11 +167,95 @@ Todo el texto de tickets y mensajes se muestra como Markdown. El renderizado gen
 
 ## Chat
 
-La pestaña **Chat** es una conversación con el orquestador, el primer agente de `planners`. Cada mensaje lanza una vuelta de Claude Code con su rol y sus permisos de siempre, que retoma la sesión del chat: recuerda lo hablado. Mientras piensa ves en directo lo que hace (ficheros, comandos, consultas a Foreman) y puedes **cancelar**. Lo que escribas mientras tanto se queda en cola y lo lee junto en la vuelta siguiente. Cada respuesta guarda sus acciones, desplegables debajo.
+La pestaña **Chat** son tus conversaciones con el orquestador, el primer agente de `planners`. Funciona como los consejeros: a la izquierda las conversaciones guardadas (las **fijadas** con 📌 arriba, luego por fechas, con la del último mensaje primero; ✎ cambia el título y × la borra), y a la derecha la abierta. Al abrir el Chat sale la última. **Conversación nueva** empieza otra sin perder las anteriores. Cada conversación tiene su propia sesión de Claude Code: cada mensaje lanza una vuelta con su rol y sus permisos de siempre que retoma esa sesión, así que recuerda lo hablado en ella y no lo de las otras. Varias pueden responder a la vez. Mientras piensa ves en directo lo que hace (ficheros, comandos, consultas a Foreman) y puedes **cancelar**. Lo que escribas mientras tanto se queda en cola y lo lee junto en la vuelta siguiente. Cada respuesta guarda sus acciones, desplegables debajo.
 
-Puede consultar Foreman (`list_tickets`, `get_ticket`) y, como planificador, abrir tickets nuevos para repartir trabajo; esos tickets siguen en el tablero y no le despiertan en el chat. Aquí no tiene `complete`, `ask_human` ni `ask_requester`: si necesita algo, te lo pregunta en su respuesta. **Conversación nueva** olvida la sesión; el historial se queda en pantalla. **Limpiar conversaciones antiguas** borra del todo lo anterior a la última conversación nueva (pide confirmación; no se puede deshacer).
+Puede consultar Foreman (`list_tickets`, `get_ticket`) y, como planificador, abrir tickets nuevos para repartir trabajo; esos tickets siguen en el tablero y no le despiertan en el chat. Aquí no tiene `complete`, `ask_human` ni `ask_requester`: si necesita algo, te lo pregunta en su respuesta. Lo que hagas en una tarea que te puso el Chat, o en un formulario suyo, vuelve a la conversación de la que salió; «Trasladar a…» en una tarea abre una conversación nueva para ella.
+
+Antes había un único hilo por proyecto, partido por marcas de «Conversación nueva». Al arrancar, Foreman lo parte una vez en conversaciones por esas marcas, sin borrar nada, y guarda antes una copia de la base de datos al lado (`bus.db.antes-de-conversaciones`). La última conversación conserva su sesión; en las anteriores, si escribes, el orquestador empieza de cero.
 
 El chat no espera a la pausa ni cuenta para el límite de tareas a la vez, porque tú estás esperando. Comparte el repositorio con los agentes que estén trabajando. Usa la misma cuota del plan y `runTimeoutMinutes` como tiempo máximo por respuesta. Se guarda en la tabla `chat` y los registros, en `.foreman/logs/chat-*.log`. Si el panel no está a la vista cuando responde, te avisa con una notificación del escritorio.
+
+## Consejeros
+
+Un **consejero** es un agente que no trabaja en el tablero: piensa contigo sobre el producto, te ayuda a decidir y escribe specs. Por ejemplo, alguien de negocio que conoce el producto, cuestiona las ideas y deja por escrito lo decidido. Se crean en **Configuración → Consejeros** (como mucho 10 por proyecto), con un nombre, su papel (su prompt), el modelo y un color; las plantillas *Negocio* y *Producto y UX* dan un papel ya escrito. Se guardan en la base de datos del proyecto, así que no tocan su `foreman.json` y valen también en los proyectos con `agent-bus.json`.
+
+Cada uno sale en la barra de arriba como un peón ♟ en su color (el nombre, al pasar el ratón). Con más de cuatro, se ven tres peones (siempre con el que tienes abierto) y los demás están en **+N ▾**, con sus nombres; ese botón marca si alguno de ellos está respondiendo o tiene algo sin leer. Al pulsarlo se abre como una app de chat, en la última conversación (o en una nueva si aún no hay ninguna). A la izquierda (30 % del ancho, como mucho 320 px) están los **documentos** que ha escrito o editado, el último arriba; debajo, **Conversación nueva** y las conversaciones guardadas por fechas (Hoy, Ayer, Esta semana…), con la del último mensaje arriba, ✎ para cambiar el título y × para borrarla. A la derecha, la conversación. Al abrir un documento se ponen tres columnas: la lista, el documento (se actualiza solo mientras lo escribe) y la conversación; en pantallas estrechas, el documento y la conversación van en pestañas. × lo cierra y «Abrir en Specs» lo lleva a su pestaña. El título sale del primer mensaje. Cada conversación es una sesión de Claude Code distinta: recuerda lo suyo y no lo de las otras. Varias pueden estar respondiendo a la vez. Una respuesta sin leer marca la conversación y la pestaña.
+
+Lo que puede hacer está cerrado, con `--permission-mode dontAsk` y una lista de lo permitido:
+
+- Leer todo el repo (`Read`, `Glob`, `Grep`), buscar en la web (`WebSearch`, `WebFetch`) y, de la terminal, solo `ls` (nada de `git`: `git diff --output=…` escribiría fuera de las specs).
+- Escribir solo en las carpetas de `specs` (en `docs/` si el proyecto no tiene ninguna). Lo que escribe sale en la pestaña Specs.
+- De Foreman, leer (`list_agents`, `who_owns`, `list_tickets` y `get_ticket`) y **proponer al Chat** (`propose_to_chat`). No abre tickets ni recibe ninguno: el dispatcher no sabe que existe.
+
+**Pedirle cosas al Chat.** Cuando haya algo que construir o hacer, el consejero lo propone al orquestador del Chat, que es quien lo reparte en tickets. Cada consejero tiene uno de dos modos, que se elige en su ficha de Configuración:
+- **Pide permiso** (por defecto): la propuesta sale en su conversación como una tarjeta con el mensaje y el porqué. **Enviar al Chat** la manda, **Editar** te deja retocarla antes y **Descartar** la tira. Mientras espera, su peón lleva un «!». En su siguiente turno, Foreman le dice qué decidiste (y, si la retocaste, cómo salió).
+- **Libre**: la manda sin preguntar, como mucho 10 al día por consejero; pasado eso, vuelve a pedir permiso. Solo mientras habla contigo: los consejeros no trabajan solos.
+
+Cada propuesta enviada abre una **conversación nueva** en el Chat, titulada «De <consejero>: …», con su mensaje marcado con el consejero. La tarjeta enlaza con ella. Como mucho, 5 propuestas esperando por conversación.
+
+Como el Chat, no espera a la pausa ni cuenta para el límite de tareas a la vez, gasta la misma cuota del plan y tiene `runTimeoutMinutes` por respuesta. Los registros van a `.foreman/logs/advisor-*.log`. Quitar un consejero borra sus conversaciones, no los documentos que escribió.
+
+## Subagentes
+
+Cada ejecución (un ticket de la crew, el Chat, un consejero) puede lanzar **subagentes**: un Claude que hace un encargo dentro de esa ejecución, vuelve con un resumen y desaparece. No salen en el tablero; sus pasos sí se ven en la ejecución, debajo de la llamada que los lanzó (con «↳»). Tienen los mismos permisos que quien los lanza, o menos: un subagente de un consejero tampoco puede escribir fuera de sus carpetas (comprobado con Claude Code de verdad).
+
+| Subagente | Lo tienen | Para qué | Modelo |
+|---|---|---|---|
+| `revisor-de-tareas` | Crew y Chat | Antes de cada tarea para ti, lee el borrador como lo leerías tú, sin conocer el ticket, y dice CLARA o REESCRIBIR con lo que no se entendería. | Sonnet |
+| `verificador` | Crew | Antes de cerrar un ticket en el que se ha cambiado algo: lee el cambio, pasa los tests en primer plano y da un veredicto con pruebas. No cambia nada. El veredicto va en «Comprobado» del cierre. | Sonnet |
+| `explorador` | Todos | Responde dónde está algo en el código y cómo encaja, sin llenar el contexto de quien pregunta. | Haiku |
+| `investigador` | Consejeros y Chat | Investiga en la web una pregunta concreta y vuelve con fuentes. | Sonnet |
+
+Están en `src/subagents.ts` y se pasan en cada ejecución con `--agents`. El protocolo de cada agente le dice cuándo usarlos. Un proyecto puede añadir los suyos, cambiar uno o quitarlo en su `foreman.json`:
+
+```json
+"subagents": {
+  "verificador": false,
+  "revisor-legal": { "description": "Revisa textos legales antes de publicarlos", "prompt": "Eres abogado…", "tools": ["Read", "Grep"], "model": "opus", "roles": ["advisor"] }
+}
+```
+
+`roles` (crew, chat, advisor) dice quién lo recibe; sin él, todos. `tools` solo puede quitar herramientas, nunca dar más de las que tiene quien lo lanza.
+
+## Máquinas y operadores
+
+Un **operador** es un agente del equipo con una máquina a su cargo por SSH (una VPS, por ejemplo). Recibe encargos como tickets (tuyos, del Chat o de otros agentes) y los hace en ella. Es el único que entra en esa máquina: los demás le piden lo que haga falta allí. El diseño completo está en [specs/operadores-ssh.md](specs/operadores-ssh.md).
+
+**Crear uno:** Configuración → Máquinas → Añadir una máquina. Le das un nombre, la máquina (una IP, un dominio, con `:puerto` si no es el 22, o un alias de `~/.ssh/config`), el usuario con el que entra (vacío: el de `~/.ssh/config` o, si no hay, el tuyo), su papel (qué es esa máquina, qué corre, dónde está cada cosa, qué no tocar nunca), el modelo y lo que puede hacer solo. Se guarda en la base de datos del proyecto, así que no toca su `foreman.json` y vale también en los proyectos con `agent-bus.json`. Como mucho, 10 por proyecto.
+
+**La sesión es de Foreman, no del agente.** Foreman abre la conexión con el `ssh` del sistema (tu `~/.ssh/config`, tus claves y tu `known_hosts`) y la mantiene abierta. El operador trabaja en ella con sus herramientas `terminal_*`, que solo tiene él. No tiene Bash en local ni puede usar `ssh`. A los demás agentes, al Chat y a los consejeros de un proyecto con máquinas, Foreman les bloquea `ssh`, `scp`, `sftp`, `rsync` y `mosh`, y leer la carpeta de secretos.
+
+**La consola.** El botón redondo de la pantalla, a la izquierda de la barra (junto al proyecto), abre un panel a la derecha, de toda la altura y la mitad del ancho (1000 px como mínimo), por encima de lo que estés viendo. Si hay más de una máquina, su lista va en el lado izquierdo del panel. El punto del botón resume cómo están: verde, conectadas; parpadeando, un operador ejecuta algo; rojo, una necesita que hagas algo (contraseña, huella, error). Se cierra con ×, con Esc (fuera del terminal) o con el mismo botón. También lo abre «Ver la consola de…» desde cualquier ticket del operador. Su dirección es `/m/<máquina>` al final de la de cualquier vista.
+
+Es un terminal de verdad: ves en directo lo que hace el operador y puedes escribir. El teclado lo tiene uno a la vez:
+- Si escribes, pasa a ti y el operador espera.
+- **Devolver al operador** se lo devuelve, y él sabe que tocaste algo.
+- **Cortar** manda Ctrl+C a lo que esté ejecutando.
+
+Debajo están sus últimos comandos, con su código de salida y su ticket.
+
+**tmux.** Por defecto la sesión vive dentro de tmux en la máquina, así que sobrevive a un corte de red y a un reinicio de Foreman: al reconectar sigue donde estaba. Si la máquina no lo tiene, la consola ofrece **Instalar tmux**: escribe en la consola el comando de su gestor de paquetes, con `sudo` si hace falta, para que lo veas. Si se corta la conexión, Foreman reconecta solo, esperando cada vez más (2, 5, 10, 30 y 60 s).
+
+**Usuario y contraseña.**
+- **La primera vez:** si la máquina pide contraseña, la consola te pide usuario y contraseña encima del terminal. El usuario viene relleno con el que ha probado; si lo cambias ahí, se cambia en la máquina. Con «Recordar», Foreman guarda la contraseña en `~/.config/foreman/secrets/` (permisos 600, fuera del repo y de la base de datos), pero solo si ha servido para entrar.
+- **Después:** Foreman se la da a `ssh` al entrar (con `SSH_ASKPASS`, `bin/foreman-askpass`) y la escribe por el operador solo cuando la pide `sudo` dentro de un comando suyo. Para reconocerlo, cada comando lleva un `SUDO_PROMPT` con su propio código; cualquier otra petición de contraseña (`su`, `mysql`, un programa que la imite) no se contesta, y el comando se para.
+- **El operador nunca la ve:** no está en su prompt ni en lo que lee, y el terminal no la muestra.
+- **Si no hay ninguna guardada,** Foreman para el comando y el operador te lo pide.
+- **Una clave en vez de la contraseña:** **Usar una clave en vez de la contraseña** crea una clave solo para esa máquina, la añade a su `~/.ssh/authorized_keys`, y desde entonces entra con ella. La contraseña queda solo para `sudo`.
+
+**Máquina nueva.** La primera vez que Foreman entra en una máquina que no está en tu `known_hosts`, la consola enseña su huella. Al pulsar **Confiar en esta máquina**, Foreman la apunta en su propio `known_hosts` (`~/.config/foreman/secrets/known_hosts`); el tuyo no se toca. Si la clave de una máquina conocida cambia, no entra y te avisa.
+
+**Qué puede hacer solo:**
+
+| Modo | Qué hace el operador |
+|---|---|
+| Solo mirar | Solo comandos que miran: `ls`, `cat`, `tail`, `journalctl`, `systemctl status`, `df`, `ps`, `docker ps`… y los que añadas en la ficha. Lo demás lo rechaza. |
+| Pide permiso (por defecto) | Los que miran, directos. Cualquier otro deja su ticket esperándote, con el comando exacto y su porqué, y botones **Ejecutar** y **No ejecutar**. «Ejecutar» lo ejecuta en la consola (lo ves); cuando acaba, el resultado va al ticket y el operador sigue. |
+| Libre | Ejecuta lo que necesite sin preguntar. Todo queda grabado y a la vista. |
+
+Un comando con `;`, `&&`, `|`, redirecciones, sustituciones o caracteres de control nunca cuenta como «que mira». Fuera de «Libre», el operador solo puede escribir con `terminal_send` en un comando suyo que la persona aprobó; en la línea de comandos, o en uno que se ejecutó sin aprobación, solo Ctrl+C. Subir o bajar ficheros también pide aprobación. Algunos comandos de la lista solo cuentan como «que mira» con ciertos argumentos (`hostname` sin nombre, `date` sin `-s`, `ip a` sin `add`, `git branch` sin nombre ni `-D`…). En la sesión no hay paginadores (`PAGER=cat`). Las descargas van siempre a `.foreman/descargas/<máquina>/`, y no se suben ficheros de `.git` ni de `.foreman`. La lista de comandos de consulta es una ayuda, no una frontera: `cat` puede leer un secreto.
+
+**Lo que no garantiza.** Todos los agentes corren con tu mismo usuario. Un agente que se empeñara podría llegar a tus claves de `~/.ssh` por otro camino que Foreman no bloquea. Para que sea una frontera de verdad, los agentes tendrían que correr con otro usuario del sistema.
 
 ## Autopilot
 

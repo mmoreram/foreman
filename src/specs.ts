@@ -38,8 +38,11 @@ export function listSpecs(config: Config): SpecFile[] {
   return out.sort((a, b) => a.path.localeCompare(b.path));
 }
 
-/** One spec by its path from the root, or null if it isn't a .md inside a spec folder. */
-export function readSpec(config: Config, path: string): Spec | null {
+/**
+ * One spec by its path from the root, or null if it isn't a .md inside a spec folder (or inside
+ * `folders`: an advisor's, which are the docs folder when the project has no specs).
+ */
+export function readSpec(config: Config, path: string, folders: string[] = config.specs): Spec | null {
   if (!path.toLowerCase().endsWith('.md')) return null;
   let real: string;
   try {
@@ -48,7 +51,7 @@ export function readSpec(config: Config, path: string): Spec | null {
     return null;
   }
   // Through the real path, so neither «..» nor a symlink can reach outside the folders.
-  const inside = config.specs.some((dir) => {
+  const inside = folders.some((dir) => {
     try {
       const base = realpathSync(dir);
       return real.startsWith(base + sep);

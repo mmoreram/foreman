@@ -49,6 +49,7 @@ export function whyStopped(t: Ticket, state: State): Reason | null {
   }
   if (t.awaiting === 'timer' && t.wakeAt && !t.wake)
     return { tone: 'wait', text: `Vuelve a mirar a las ${new Date(t.wakeAt).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}${t.checkBack ? `: ${t.checkBack}` : ''}` };
+  if (t.awaiting === 'machine' && t.status === 'doing' && !t.wake) return { tone: 'run', text: 'Ejecutando en su máquina el comando que aprobaste: sigue cuando acabe' };
   if (t.awaiting === 'task' && t.status === 'doing' && !t.wake) return { tone: 'you', text: 'Espera a que hagas una tarea suya: la tienes en Mis tareas' };
   if (t.awaiting === 'requester') return { tone: 'wait', text: `Espera a que ${name(t.from)} responda una pregunta` };
   if (t.waitFor?.length) {

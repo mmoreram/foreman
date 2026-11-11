@@ -87,9 +87,9 @@ test('mcpServers: el chat también los recibe', async () => {
   const mcp = [process.execPath, '--disable-warning=ExperimentalWarning', join(HERE, '../src/cli.ts'), 'mcp', '--config', path];
   const chat = new Chat(bus, config, mcp, () => {});
   try {
-    chat.send('Hola');
+    const c = chat.start('Hola');
     const start = Date.now();
-    while (!chat.messages().some((m) => m.author === 'p') && Date.now() - start < 20_000) await new Promise((r) => setTimeout(r, 50));
+    while (!bus.chat(c.id).some((m) => m.author === 'p') && Date.now() - start < 20_000) await new Promise((r) => setTimeout(r, 50));
   } finally {
     chat.stop();
     delete process.env.FAKE_CLAUDE_LOG;

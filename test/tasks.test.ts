@@ -173,7 +173,8 @@ test('check_back: tiene un máximo, y responder la persona lo reinicia', () => {
 
 test('tareas del Chat: sin ticket, nunca paran nada, y lo que haces en ellas le llega al Chat como un mensaje tuyo', () => {
   const bus = setup();
-  const msg = bus.addChat({ agent: 'lead', author: 'human', body: 'Publica la web' });
+  const conv = bus.startChat({ agent: 'lead', body: 'Publica la web' });
+  const msg = bus.chat(conv.id)[0].id;
   const chat = tools(bus, { agent: 'lead', chatMessageId: msg });
   const call = (name: string, args: Record<string, unknown>) => chat.find((x) => x.name === name)!.call(args);
   assert.match(call('task_for_human', { ...LOGIN, done_when: LOGIN.doneWhen }), /Mis tareas/);
@@ -181,8 +182,8 @@ test('tareas del Chat: sin ticket, nunca paran nada, y lo que haces en ellas le 
   assert.deepEqual([task.ticketId, task.chatAgent, task.blocking], [null, 'lead', false]);
   assert.throws(() => bus.createChatTask({ agent: 'dev', chatMessageId: msg, ...LOGIN }), /solo el agente del Chat/);
 
-  const unseen = () => bus.chatUnseen('lead').map((m) => m.body);
-  bus.markChatSeen('lead', msg);
+  const unseen = () => bus.chatUnseen(conv.id).map((m) => m.body);
+  bus.markChatSeen(conv.id, msg);
   bus.askAboutTask({ taskId: task.id, body: '¿Qué cuenta?' });
   assert.match(unseen().at(-1)!, /tarea T\d+[\s\S]*¿Qué cuenta\?[\s\S]*task_reply/);
   call('task_reply', { task_id: task.id, body: 'La de la empresa' });
@@ -220,6 +221,66 @@ test('tareas: una base de datos con la primera versión de la tabla se rehace si
   const bus = new Bus(config);
   assert.deepEqual(bus.tasks().map((x) => [x.title, x.ticketId, x.chatAgent]), [['Vieja', t.id, null]]);
   assert.equal(bus.taskMessages(1)[0].body, '¿Qué?');
-  const msg = bus.addChat({ agent: 'lead', author: 'human', body: 'x' });
+  const msg = bus.chat(bus.startChat({ agent: 'lead', body: 'x' }).id)[0].id;
   assert.equal(bus.createChatTask({ agent: 'lead', chatMessageId: msg, ...LOGIN }).ticketId, null);
+});
+
+test('tareas: la persona puede descartarla sin decir por qué, y el ticket sigue sin ella', () => {
+  const bus = setup();
+  const { t, run } = working(bus);
+  const a = bus.createTask({ agent: 'dev', ticketId: t.id, ...LOGIN });
+  const b = bus.createTask({ agent: 'dev', ticketId: t.id, ...LOGIN, title: 'Crea la clave de la API' });
+  bus.finishRun(run.id, { status: 'ok' });
+
+  bus.dismissTask({ taskId: a.id });
+  assert.equal(bus.task(a.id).status, 'dismissed');
+  assert.equal(bus.task(a.id).resolution, null);
+  assert.deepEqual([bus.ticket(t.id).awaiting, bus.ticket(t.id).wake], ['task', false], 'con otra bloqueante abierta sigue durmiendo');
+  assert.match(bus.messages(t.id).at(-1)!.body, /descartado la tarea T\d+ «Inicia sesión en Firebase»[\s\S]*Sigue sin ella/);
+
+  bus.dismissTask({ taskId: b.id, body: 'Ya no me interesa esa API' });
+  assert.deepEqual([bus.ticket(t.id).awaiting, bus.ticket(t.id).wake], [null, true]);
+  assert.match(bus.messages(t.id).at(-1)!.body, /Ya no me interesa esa API/);
+  assert.deepEqual(bus.taskCounts(), { open: 0, asking: 0 });
+  assert.throws(() => bus.dismissTask({ taskId: b.id }), /ya está cerrada/);
+});
+
+test('tareas: «Trasladar» se la pasa al Chat con todo su contexto, y un planificador puede responder en ella o retirarla', () => {
+  const bus = setup();
+  const { t } = working(bus);
+  const task = bus.createTask({ agent: 'dev', ticketId: t.id, ...LOGIN });
+  bus.askAboutTask({ taskId: task.id, body: '¿Con qué cuenta?' });
+  const msg = bus.handOverTask({ taskId: task.id, to: 'lead', body: 'No sé si esto sigue haciendo falta' });
+  assert.match(msg, new RegExp(`^Te paso la tarea T${task.id} «Inicia sesión en Firebase», que me puso dev desde el ticket #${t.id} «Publicar la web»`));
+  for (const part of ['No sé si esto sigue haciendo falta', 'task_cancel', 'task_reply', LOGIN.why, '1. Abre una terminal.', 'firebase login', '(en /var/www/web)', LOGIN.doneWhen, 'Yo: ¿Con qué cuenta?'])
+    assert.ok(msg.includes(part), part);
+  assert.equal(bus.task(task.id).status, 'open', 'sigue abierta');
+  assert.match(bus.taskMessages(task.id).at(-1)!.body, /^Se la he pasado a lead/);
+  bus.replyToTask({ agent: 'lead', taskId: task.id, body: 'Con la de empresa.' });
+  assert.equal(bus.task(task.id).asking, false);
+  bus.cancelTask({ agent: 'lead', taskId: task.id, reason: 'Ya hay credenciales en el CI.' });
+  assert.throws(() => bus.handOverTask({ taskId: task.id, to: 'lead' }), /ya está cerrada/);
+});
+
+test('reply: quien abrió un ticket parado (o un planificador) le hace seguir; lo que el agente le preguntó a la persona sigue siendo suyo', () => {
+  const bus = setup();
+  const t = ticket(bus, { from: 'human', to: 'dev', title: 'Algo' });
+  const run = bus.startRun(t.id).run;
+  bus.finishRun(run.id, { status: 'ok', result: 'Espero a la suite', sessionId: 's1' });
+  assert.deepEqual([bus.ticket(t.id).status, bus.ticket(t.id).awaiting], ['waiting', 'human'], 'parado: terminó sin cerrar ni pedir nada');
+  const call = (agent: string, args: Record<string, unknown>) => {
+    const tool = tools(bus, { agent }).find((x) => x.name === 'reply')!;
+    return tool.call({ ...args }) as string;
+  };
+  assert.match(call('lead', { ticket_id: t.id, body: 'Sigue: corre la suite por partes.' }), /sigue con tu mensaje/);
+  let w = bus.ticket(t.id);
+  assert.deepEqual([w.status, w.awaiting, w.wake], ['doing', null, true]);
+  assert.equal(bus.messages(t.id).at(-1)!.kind, 'answer');
+
+  const run2 = bus.startRun(t.id).run;
+  bus.askHuman({ agent: 'dev', ticketId: t.id, question: '¿Despliego a producción?' });
+  bus.finishRun(run2.id, { status: 'ok', result: 'Pregunto', sessionId: 's1' });
+  assert.match(call('lead', { ticket_id: t.id, body: 'Sí, despliega.' }), /sigue esperando a la persona/);
+  w = bus.ticket(t.id);
+  assert.deepEqual([w.status, w.awaiting], ['waiting', 'human'], 'una aprobación no la da otro agente');
 });

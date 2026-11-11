@@ -15,7 +15,7 @@ export type Ticket = {
   status: Status;
   outcome: 'done' | 'failed' | 'cancelled' | null;
   parentId: number | null;
-  awaiting: 'children' | 'requester' | 'human' | 'tickets' | 'task' | 'timer' | null;
+  awaiting: 'children' | 'requester' | 'human' | 'tickets' | 'task' | 'timer' | 'machine' | null;
   /** With awaiting «timer»: when it wakes to check again, and what. */
   wakeAt?: string | null;
   checkBack?: string | null;
@@ -46,6 +46,8 @@ export type Message = {
   images: Attachment[];
   form?: Form | null;
   answers?: FormAnswers | null;
+  /** On a question an operator asks to run a command: the command's id. */
+  approval?: number | null;
   createdAt: string;
 };
 /** A form an agent asks the person to fill in (see src/forms.ts). */
@@ -168,6 +170,8 @@ export type Agent = {
   model?: string;
   /** MCP servers it has besides Foreman's (mcpServers in foreman.json). */
   mcp?: string[];
+  /** An operator: the machine it works on. */
+  machine?: string | null;
 };
 export type AgentStats = {
   id: string;
@@ -206,7 +210,7 @@ export type Report = {
   tickets: ReportTicket[];
   tasks: HumanTask[];
 };
-export type TaskStatus = 'open' | 'done' | 'cant' | 'cancelled';
+export type TaskStatus = 'open' | 'done' | 'cant' | 'cancelled' | 'dismissed';
 export type TaskMessage = { id: number; taskId: number; author: string; kind: 'question' | 'answer' | 'note' | 'system'; body: string; createdAt: string };
 export type HumanTask = {
   id: number;
@@ -232,7 +236,10 @@ export type HumanTask = {
   updatedAt: string;
   messages?: TaskMessage[];
 };
+/** Restarting Foreman: see RestartInfo in server.ts. */
+export type RestartInfo = { pending: boolean; waiting: number; supervised: boolean; boot: string };
 export type State = {
+  restart?: RestartInfo | null;
   project: { id: string; name: string };
   /** Every project the panel serves, this one included. */
   projects: ProjectSummary[];
@@ -250,6 +257,9 @@ export type State = {
   blocked: string | null;
   /** The top bar's buttons a planner set up (src/buttons.ts). */
   buttons?: PanelButton[];
+  /** Consejeros: agents to talk to in saved conversations, outside the board. */
+  advisors?: AdvisorSummary[];
+  machines?: MachineView[];
   quota: Quota | null;
   quotaRefreshing: boolean;
   today: DaySummary;
@@ -267,9 +277,12 @@ export type State = {
   loop?: { agent: string; status: LoopStatus | null } | null;
   /** Spec folders from the project root; empty hides the tab. Missing from a server not yet restarted. */
   specs?: { folders: string[] };
-  chat: { agent: string | null; running: { agent: string; startedAt: string; steps: string[] } | null; unread?: number };
+  /** running: how many conversations are answering; unread: how many have answers you haven't read. */
+  chat: { agent: string | null; running: number; unread?: number };
 };
-export type ChatMessage = { id: number; agent: string; author: string; body: string; steps: string[]; error: boolean; at: string; form?: Form | null; answers?: FormAnswers | null };
+export type ChatConversation = { id: number; agent: string; title: string; pinned: boolean; unread: boolean; createdAt: string; updatedAt: string; running?: boolean };
+export type ChatRun = { conversationId: number; agent: string; startedAt: string; steps: string[] };
+export type ChatMessage = { id: number; conversationId: number; agent: string; author: string; body: string; steps: string[]; error: boolean; at: string; form?: Form | null; answers?: FormAnswers | null; via?: string | null };
 export type DaySummary = {
   opened: number;
   closed: number;
@@ -294,7 +307,65 @@ export type Detail = {
   explaining: boolean;
   tasks?: HumanTask[];
 };
-export type View = 'board' | 'tasks' | 'reports' | 'chat' | 'autopilot' | 'loop' | 'todo' | 'activity' | 'agents' | 'talk' | 'specs' | 'deploy' | 'history' | 'settings';
+export type View = 'advisor' | 'board' | 'tasks' | 'reports' | 'chat' | 'autopilot' | 'loop' | 'todo' | 'activity' | 'agents' | 'talk' | 'specs' | 'deploy' | 'history' | 'settings';
+
+/** An operator's machine and its SSH session (src/machines.ts). */
+export type MachineMode = 'look' | 'ask' | 'free';
+export type MachineSessionView = {
+  state: 'off' | 'connecting' | 'on' | 'reconnecting' | 'needs-password' | 'unknown-host' | 'error';
+  detail: string | null;
+  control: 'agent' | 'human';
+  busy: { id: number; command: string; startedAt: string } | null;
+  tmux: boolean | null;
+  hasPassword: boolean;
+  hasKey: boolean;
+  hostKeys: string[] | null;
+  /** Who it enters as: the machine's user, or the one ssh would use. */
+  user: string | null;
+  waiting: number;
+};
+export type MachineView = { id: string; name: string; color: string; host: string; user: string | null; model: string; mode: MachineMode; tmux: boolean; autostart: boolean; createdAt: string; session: MachineSessionView };
+export type Machine = MachineView & { role: string; readOnly: string[] };
+export type MachineCommand = {
+  id: number;
+  machine: string;
+  ticketId: number | null;
+  kind: 'run' | 'send' | 'read' | 'status' | 'upload' | 'download';
+  input: Record<string, any>;
+  why: string | null;
+  status: 'queued' | 'pending' | 'approved' | 'rejected' | 'running' | 'done' | 'failed';
+  output: string | null;
+  exitCode: number | null;
+  error: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+};
+
+export type ChatMode = 'ask' | 'free';
+export type AdvisorSummary = { id: string; name: string; color: string; model: string; chatMode: ChatMode; running: number; unread: number; proposals: number };
+export type Advisor = { id: string; name: string; role: string; color: string; model: string; chatMode: ChatMode; createdAt: string };
+/** What an advisor proposes to ask the Chat (src/advisors.ts). */
+export type Proposal = {
+  id: number;
+  advisor: string;
+  conversationId: number;
+  message: string;
+  why: string;
+  status: 'pending' | 'approved' | 'sent' | 'discarded' | 'failed';
+  auto: boolean;
+  edited: boolean;
+  chatConversationId: number | null;
+  chatTitle: string | null;
+  error: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+};
+export type Conversation = { id: number; advisor: string; title: string; createdAt: string; updatedAt: string; unread: boolean; running?: boolean };
+export type AdvisorMessage = { id: number; conversationId: number; author: string; body: string; steps: string[]; error: boolean; at: string };
+export type AdvisorRun = { conversationId: number; advisor: string; startedAt: string; steps: string[] };
+/** A file an advisor wrote, still there; `inSpecs`: it also shows in the Specs tab. */
+export type AdvisorDocument = { path: string; title: string; conversationId: number | null; updatedAt: string; modifiedAt: string; inSpecs: boolean };
 
 export type LoopStatus = 'active' | 'paused' | 'done' | 'stopped';
 export type Loop = {
@@ -552,3 +623,31 @@ export type PanelButton = {
   approvedAt: string | null;
   lastRun: ButtonRun | null;
 };
+
+/**
+ * A menu that drops from a button on the top bar: where to put it, and closing it with a click
+ * outside it, Escape, or a change of page. `inside` is the selector of what counts as inside.
+ */
+export function useDropdown(inside: string, width = 240) {
+  const [open, setOpen] = useState(false);
+  const [at, setAt] = useState({ left: 0, top: 0 });
+  const button = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: Event) => {
+      if (!(e.target as Element).closest?.(inside)) setOpen(false);
+    };
+    const esc = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
+    const away = () => setOpen(false);
+    document.addEventListener('pointerdown', close);
+    document.addEventListener('keydown', esc);
+    addEventListener('hashchange', away);
+    return () => (document.removeEventListener('pointerdown', close), document.removeEventListener('keydown', esc), removeEventListener('hashchange', away));
+  }, [open]);
+  const toggle = () => {
+    const r = button.current!.getBoundingClientRect();
+    setAt({ left: Math.max(8, Math.min(r.left, innerWidth - width - 8)), top: r.bottom + 4 });
+    setOpen(!open);
+  };
+  return { open, setOpen, at, button, toggle, style: { left: `${at.left}px`, top: `${at.top}px` } };
+}

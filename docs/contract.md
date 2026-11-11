@@ -87,7 +87,7 @@ Las herramientas de Foreman Crew son un servidor MCP llamado `foreman`: aparecen
 | `task_reply` / `task_cancel` | `task_id`, `body` / `reason` | Responder en una tarea o retirarla. |
 | `check_back` | `minutes`, `reason`, `ticket_id?` | Volver a mirar algo que sigue en marcha fuera de tu ejecución (ver *Algo que sigue en marcha…*). |
 | `wait_for` | `tickets`, `reason`, `ticket_id?` | Tu ticket no puede seguir hasta que se cierren otros que ya están en el tablero. Duerme sin ocupar ejecución y se te despierta cuando se cierran todos (ver *Esperar a otros tickets*). |
-| `reply` | `body`, `images?`, `ticket_id?` | Nota en un ticket. Si lo escribe alguien distinto del dueño, el dueño se despierta. Se usa también para responder a `ask_requester`. |
+| `reply` | `body`, `images?`, `ticket_id?` | Nota en un ticket. Si lo escribe alguien distinto del dueño, el dueño se despierta. Se usa también para responder a `ask_requester`. Quien abrió el ticket, o un planificador en cualquiera, puede escribir en él; si está parado porque su agente terminó sin cerrarlo ni pedir nada, el mensaje le hace seguir como si respondiera la persona. Lo que el agente le preguntó a la persona con `ask_human` solo lo responde ella. |
 | `ask_human` | `question`, `options?`, `images?`, `form?`, `ticket_id?` | Pasa el ticket a `waiting` con tu pregunta. Las `options` aparecen como botones en el panel; si la persona escribe además un texto, te llega la opción y el texto debajo. Para pedir que apruebe algo que se ve, adjúntalo con `images`. Con `form`, rellena un formulario (ver *Formularios*) y no hay botones. |
 | `ask_requester` | `question`, `images?`, `ticket_id?` | Pregunta al agente que te abrió el ticket y lo despierta. Si te lo abrió la persona, equivale a `ask_human`. |
 | `reassign` | `to`, `reason`, `ticket_id?` | Pasa tu ticket al agente al que pertenece. Empieza de cero con él. |
@@ -116,17 +116,50 @@ No se puede esperar a uno mismo, a un ticket ya cerrado ni hacer un círculo (qu
 
 Lo que dejas en segundo plano dentro de tu ejecución muere cuando esta termina. Para algo largo (un import, un build, una descarga), lánzalo aparte, con su salida a un log: `setsid nohup comando > /tmp/algo.log 2>&1 < /dev/null &`. Luego usa **`check_back`** con los minutos que convenga (si tarda una hora, cada 15 o 20) y qué vas a mirar, y termina tu turno. Al despertar, mira el log o el proceso: si no ha terminado, vuelve a llamarlo; si ha terminado, sigue con el ticket. Nunca digas «me avisarán cuando acabe»: nadie te avisa si no usas esto.
 
+## Subagentes
+
+Dentro de tu ejecución puedes lanzar **subagentes** con la herramienta `Agent` (su `subagent_type`): un Claude que hace un encargo, vuelve con un resumen y desaparece. No salen en el tablero, no tienen dueño y no esperan a nadie; tienen tus mismos permisos o menos. **Subagente o ticket:** subagente para un encargo dentro de tu ticket que vuelve en esta misma ejecución; ticket para trabajo de otro rol, algo que la persona tenga que ver o algo que haya que esperar.
+
+Foreman te da estos:
+
+| Subagente | Para quién | Para qué |
+|---|---|---|
+| `revisor-de-tareas` | Crew y Chat | **Siempre antes de `task_for_human`.** Lee el borrador como la persona, sin conocer el ticket, y responde CLARA o REESCRIBIR con lo que no se entiende. |
+| `verificador` | Crew | **Antes de `complete` si has cambiado algo.** Le pasas lo que pide el ticket y los ficheros tocados; lee el cambio, pasa los tests en primer plano y da un veredicto (CUMPLE, NO CUMPLE, NO SE PUEDE COMPROBAR) con pruebas. No cambia nada. Su veredicto va en `verified`. |
+| `explorador` | Todos | Responde dónde está algo en el código y cómo encaja, sin que tengas que leer muchos ficheros. Con Haiku: rápido y gasta poco. |
+| `investigador` | Consejeros y Chat | Investiga en la web una pregunta concreta y vuelve con fuentes. Varios a la vez para preguntas distintas. |
+
+Un proyecto puede añadir los suyos o quitar alguno en su configuración (`subagents`).
+
+## Operadores: agentes con una máquina
+
+Un **operador** es un agente con una máquina a su cargo por SSH; sale en `list_agents` como «Operador de la máquina…». Es el único que trabaja en ella: lo que haya que mirar o hacer allí (logs, servicios, despliegues, mantenimiento) se le pide con un ticket, como a cualquier otro. Nadie más usa `ssh`.
+
+El operador trabaja en la sesión que Foreman mantiene abierta, con herramientas que solo tiene él:
+
+| Herramienta | Qué hace |
+|---|---|
+| `terminal_run` | `command`, `why?`, `timeout_seconds?`. Ejecuta un comando y espera a que acabe; devuelve la salida y el código de salida. La sesión conserva la carpeta y las variables. Si tarda más de su límite, sigue en marcha: se mira con `terminal_read`. |
+| `terminal_send` | `text?`, `enter?`, `ctrl?`. Teclea: contestar a un programa, Ctrl+C. Fuera de «Libre», solo en un comando suyo aprobado; si no, solo Ctrl+C. |
+| `terminal_read` | `lines?`. Lo que se ve en la consola. |
+| `terminal_status` | Conexión, quién tiene el teclado, qué corre, en qué carpeta y si hay contraseña guardada. |
+| `terminal_upload`, `terminal_download` | `local`, `remote`, `why?`. Subir un fichero del repo (no de `.git` ni de `.foreman`) a la máquina, o bajar uno a `.foreman/descargas/<máquina>/`. Cuentan como un cambio: en «Pide permiso» necesitan aprobación. |
+
+Según su modo, un comando que cambia algo se ejecuta directamente (Libre), se rechaza (Solo mirar) o pide aprobación (Pide permiso). En este último caso, `terminal_run` con `why` deja el ticket esperando a la persona con «Ejecutar» y «No ejecutar», y el operador termina su turno. Si aprueba, Foreman lo ejecuta (el ticket queda en `awaiting: machine` mientras tanto) y despierta al operador con la salida; si no, con su respuesta.
+
+Las contraseñas las guarda y las escribe Foreman: el operador nunca las pide, las escribe ni las lee.
+
 ## Tareas para la persona
 
 Cuando necesitas que la persona haga algo que no puedes hacer tú (iniciar sesión, pagar o renovar, crear una cuenta o una clave, ejecutar algo en su máquina, comprobar algo físico), usa **`task_for_human`**, no `ask_human`, que es para decisiones. La tarea le sale en *Mis tareas* y tiene que poder hacerla sin preguntarte nada:
 
-- `title`: qué hacer, en una línea; `why`: por qué hace falta y qué desbloquea.
+- `title`: qué hacer, en una línea; `why`: por qué hace falta y qué desbloquea, **para alguien que no ha leído el ticket**: qué estás haciendo, qué se queda parado sin esto, por qué no puedes hacerlo tú y qué pasa después. Sin jerga interna. Si la persona no la entiende, la traslada al Chat y pierdes tiempo.
 - `steps`: los pasos, en orden y concretos.
 - `commands`: cada comando exacto (`run`), dónde ejecutarlo (`where`) y qué debería salir (`expect`).
 - `done_when`: cómo sabe que está hecha; `give_back`: qué tiene que devolverte, si algo. **Nunca secretos:** di en qué fichero o variable ponerlos y que solo confirme.
 - `blocking`: `true` (por defecto) si tu ticket no puede seguir sin ella: termina tu turno y te despertarán cuando la cierre. `false` si puedes seguir mientras tanto.
 
-El agente del Chat también puede ponerlas, sin `ticket_id`: no paran nada, y lo que la persona haga en ellas le llega como un mensaje suyo en el Chat. Si pide más información, te despiertan con su pregunta: respóndele con `task_reply`. Si dice que no puede, te llega el motivo: busca otro camino, o pregúntale con `ask_human`. Si ya no la necesitas, retírala con `task_cancel`. Al cerrar tu ticket se retiran las bloqueantes; las otras siguen para la persona.
+El agente del Chat también puede ponerlas, sin `ticket_id`: no paran nada, y lo que la persona haga en ellas le llega como un mensaje suyo en el Chat. Si pide más información, te despiertan con su pregunta: respóndele con `task_reply`. Si dice que no puede, te llega el motivo: busca otro camino, o pregúntale con `ask_human`. Si la **descarta**, no la va a hacer (a veces sin decir por qué): sigue sin ella, y si sin ella no se puede, pregúntale con `ask_human` o cierra como `failed`; no se la vuelvas a poner igual. Si ya no la necesitas, retírala con `task_cancel`. Si la **traslada** al Chat, es que no sabe qué hacer con ella: el agente del Chat mira el ticket y puede responder en la tarea (`task_reply`, con los pasos enteros si cambian), retirarla (`task_cancel`) o buscar otro camino; los planificadores pueden hacerlo en cualquier tarea. Al cerrar tu ticket se retiran las bloqueantes; las otras siguen para la persona.
 
 ## Formularios
 

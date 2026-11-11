@@ -1,47 +1,77 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { bucket } from './advisors.tsx';
+import { DictateButton } from './dictation.tsx';
 import { Markdown } from './markdown.tsx';
 import { FormAnswersView, FormFields, missingText, useForm, withoutJson } from './form.tsx';
-import { ago, api, BASE, Chip, clock, duration, PEOPLE, type ChatMessage, type State } from './shared.tsx';
+import { ago, api, BASE, Chip, clock, duration, PEOPLE, type ChatConversation, type ChatMessage, type ChatRun, type State } from './shared.tsx';
 
-/** The person's direct chat with the orchestrator, outside the tickets. */
-export function ChatView(props: { state: State; version: number }) {
+type View = { conversation: ChatConversation; messages: ChatMessage[]; running: ChatRun | null };
+
+const STARTERS = ['¿Cómo va el proyecto? Resúmeme lo que está en marcha y lo que espera algo de mí.', 'Quiero que el equipo haga esto: ', 'Revisa esta idea antes de ponerla en marcha: '];
+
+/**
+ * The person's direct chat with the orchestrator, in conversations: saved ones on the left (the
+ * pinned ones first), the open one on the right. `conversation`: 0 is a new one, and null (just
+ * opening the Chat) opens the latest.
+ */
+export function ChatView(props: { state: State; version: number; conversation: number | null; go: (conversation: number | null) => void }) {
   const { state } = props;
   const agent = state.chat.agent;
-  const running = state.chat.running;
-  const [messages, setMessages] = useState<ChatMessage[] | null>(null);
-  const [draft, setDraft] = useState(() => {
-    try {
-      return localStorage.getItem(`chat-draft${BASE}`) ?? '';
-    } catch {
-      return '';
-    }
-  });
+  const current = props.conversation || null;
+  const [list, setList] = useState<ChatConversation[] | null>(null);
+  const [view, setView] = useState<View | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const draftKey = `chat-draft${BASE}:${current ?? 'new'}`;
+  const [draft, setDraft] = useState('');
   const end = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
-    api<ChatMessage[]>('/api/chat').then(setMessages, (e) => setError(e.message));
+    api<ChatConversation[]>('/api/chat').then(setList, (e) => setError((e as Error).message));
   }, [props.version]);
+  // Opening the Chat opens its latest conversation (replacing the history entry, so Back still works).
+  useEffect(() => {
+    if (props.conversation === null && list?.length) {
+      const latest = [...list].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+      location.replace(location.hash.replace(/^#\/chat/, `#/chat/c/${latest.id}`) || `#/chat/c/${latest.id}`);
+    }
+  }, [props.conversation, list]);
+  useEffect(() => {
+    if (current == null) return setView(null);
+    api<View>(`/api/chat/c/${current}`).then(setView, (e) => setError((e as Error).message));
+  }, [props.version, current]);
   useEffect(() => {
     try {
-      localStorage.setItem(`chat-draft${BASE}`, draft);
+      setDraft(localStorage.getItem(draftKey) ?? '');
+    } catch {
+      setDraft('');
+    }
+    setError(null);
+    input.current?.focus();
+  }, [draftKey]);
+  useEffect(() => {
+    try {
+      if (draft) localStorage.setItem(draftKey, draft);
+      else localStorage.removeItem(draftKey);
     } catch {}
   }, [draft]);
-  useEffect(() => input.current?.focus(), []);
-  // Looking at the chat is reading it (not while the tab is in the background).
-  const unread = state.chat.unread ?? 0;
+  const shown = view && view.conversation.id === current ? view : null;
+  const running = shown?.running ?? null;
+  // Looking at a conversation is reading it (not while the tab is in the background).
+  const unread = !!shown?.conversation.unread;
   useEffect(() => {
-    const read = () => !document.hidden && unread > 0 && api('/api/chat/read', {}).catch(() => {});
+    if (!unread || !shown) return;
+    const read = () => !document.hidden && api(`/api/chat/c/${shown.conversation.id}/read`, {}).catch(() => {});
     read();
     document.addEventListener('visibilitychange', read);
     return () => document.removeEventListener('visibilitychange', read);
-  }, [unread]);
+  }, [unread, shown?.conversation.id]);
   // Stay at the bottom, like any messaging app.
-  useLayoutEffect(() => end.current?.scrollIntoView({ block: 'end' }), [messages?.length, running?.steps.length, !!running]);
+  useLayoutEffect(() => end.current?.scrollIntoView({ block: 'end' }), [shown?.messages.length, running?.steps.length, !!running, current]);
 
-  if (!agent) return <p class="empty">El chat habla con el primer planificador de agents.json, y no hay ninguno.</p>;
+  if (!agent) return <p class="empty">El chat habla con el primer planificador del proyecto, y no hay ninguno.</p>;
+  const who = PEOPLE.get(agent)?.name ?? agent;
 
   const send = async () => {
     const body = draft.trim();
@@ -49,8 +79,14 @@ export function ChatView(props: { state: State; version: number }) {
     setSending(true);
     setError(null);
     try {
-      setMessages(await api<ChatMessage[]>('/api/chat', { body }));
-      setDraft('');
+      if (current == null) {
+        const c = await api<ChatConversation>('/api/chat', { body });
+        setDraft('');
+        props.go(c.id);
+      } else {
+        setView(await api<View>(`/api/chat/c/${current}/send`, { body }));
+        setDraft('');
+      }
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -58,129 +94,193 @@ export function ChatView(props: { state: State; version: number }) {
       input.current?.focus();
     }
   };
-  const reset = async () => {
-    if (!confirm(`¿Empezar una conversación nueva? ${PEOPLE.get(agent)?.name ?? agent} olvidará lo hablado hasta ahora (el historial se queda aquí).`)) return;
-    setMessages(await api<ChatMessage[]>('/api/chat/reset', {}));
-  };
-  // Everything before the last «conversación nueva» belongs to old conversations.
-  const lastMark = messages ? messages.map((m) => m.author).lastIndexOf('system') : -1;
-  const clearOld = async () => {
-    if (!confirm(`¿Borrar las conversaciones antiguas? Se queda solo la conversación actual. No se puede deshacer.`)) return;
+  const act = async (c: ChatConversation, action: 'rename' | 'pin' | 'remove') => {
     try {
-      setMessages(await api<ChatMessage[]>('/api/chat/clear', {}));
+      if (action === 'rename') {
+        const title = prompt('Título de la conversación', c.title);
+        if (!title?.trim() || title.trim() === c.title) return;
+        await api(`/api/chat/c/${c.id}/rename`, { title });
+      } else if (action === 'pin') {
+        await api(`/api/chat/c/${c.id}/pin`, { pinned: !c.pinned });
+      } else {
+        if (!confirm(`¿Borrar la conversación «${c.title}»? No se puede deshacer. Los tickets y las tareas que salieron de ella se quedan.`)) return;
+        setList(await api<ChatConversation[]>(`/api/chat/c/${c.id}/remove`, {}));
+        if (c.id === current) props.go(null);
+        return;
+      }
+      setList(await api<ChatConversation[]>('/api/chat'));
     } catch (e) {
       setError((e as Error).message);
     }
   };
+
+  const groups: [string, ChatConversation[]][] = [];
+  for (const c of list ?? []) {
+    const b = c.pinned ? 'Fijadas' : bucket(c.updatedAt);
+    if (groups.at(-1)?.[0] !== b) groups.push([b, []]);
+    groups.at(-1)![1].push(c);
+  }
   // Messages sent while it is answering wait for the next turn.
-  const queued = running && messages ? messages.filter((m) => m.author === 'human' && Date.parse(m.at) > Date.parse(running.startedAt)) : [];
+  const queued = running && shown ? shown.messages.filter((m) => m.author === 'human' && Date.parse(m.at) > Date.parse(running.startedAt)) : [];
 
   return (
-    <main class="chat-view">
-      <div class="chat-bar">
-        <span>
-          Hablas con <Chip id={agent} />
-        </span>
-        <span class="meta">Recuerda la conversación. Lo que haya que hacer en el tablero, lo abre como tickets.</span>
-        {lastMark > 0 && (
-          <button onClick={clearOld} title="Borra los mensajes de antes de la última «Conversación nueva»">
-            Limpiar conversaciones antiguas
-          </button>
-        )}
-        <button onClick={reset} disabled={!messages?.length}>
-          Conversación nueva
+    <main class="advisor-view chat-convs-view" style={{ '--c': PEOPLE.get(agent)?.color } as any}>
+      <aside class="advisor-side">
+        <div class="advisor-who">
+          <Chip id={agent} />
+          <span class="meta">Recuerda cada conversación; lo del tablero lo abre como tickets.</span>
+        </div>
+        <button class={`advisor-new ${current == null ? 'active' : ''}`} onClick={() => props.go(0)}>
+          + Conversación nueva
         </button>
-      </div>
-
-      <section class="chat chat-log" aria-live="polite">
-        {!messages && !error && <p class="meta">Cargando…</p>}
-        {messages?.length === 0 && (
-          <p class="empty">Escríbele lo que quieras: preguntarle cómo va algo, pedirle que reparta un trabajo entre los agentes o que revise una idea.</p>
-        )}
-        {messages?.map((m) =>
-          m.author === 'system' ? (
-            <div class="chat-divider" key={m.id}>
-              <span>
-                {m.body} · {clock(m.at)}
-              </span>
-            </div>
-          ) : (
-            <div
-              class={`bubble ${m.author === 'human' ? 'right' : 'left'} ${m.error ? 'chat-error' : ''} ${queued.includes(m) ? 'queued' : ''}`}
-              style={{ '--c': PEOPLE.get(m.author)?.color } as any}
-              key={m.id}
-            >
-              <div class="bubble-head">
-                <Chip id={m.author} />
-                <span class="meta">
-                  {clock(m.at)} ({ago(m.at)}){queued.includes(m) ? ' · lo leerá al terminar' : ''}
-                </span>
-              </div>
-              {m.error ? <p class="meta">No ha podido responder: {m.body}</p> : <Markdown text={m.author === 'human' ? withoutJson(m.body) : m.body} />}
-              {m.form && (m.answers ? <FormAnswersView form={m.form} answers={m.answers} /> : <ChatForm message={m} onSent={setMessages} />)}
-              {m.steps.length > 0 && <Steps steps={m.steps} />}
-            </div>
-          ),
-        )}
-        {running && (
-          <div class="bubble left thinking" style={{ '--c': PEOPLE.get(agent)?.color } as any}>
-            <div class="bubble-head">
-              <Chip id={agent} />
-              <span class="meta">
-                <span class="dots" aria-hidden="true">
-                  <i />
-                  <i />
-                  <i />
-                </span>{' '}
-                {running.steps.length ? 'trabajando' : 'pensando'} · {duration(running.startedAt, null)}
-              </span>
-              <button class="link" onClick={() => api('/api/chat/cancel', {})}>
-                Cancelar
-              </button>
-            </div>
-            {running.steps.length > 0 && (
-              <ol class="chat-steps live" start={Math.max(1, running.steps.length - 4)}>
-                {running.steps.slice(-5).map((s, i) => (
-                  <li key={running.steps.length - 5 + i}>{s}</li>
+        <nav class="advisor-convs" aria-label="Conversaciones guardadas">
+          {list?.length === 0 && <p class="meta">Aún no hay conversaciones. Empieza una a la derecha.</p>}
+          {groups.map(([label, items]) => (
+            <section key={label}>
+              <h3>{label}</h3>
+              <ul>
+                {items.map((c) => (
+                  <li key={c.id} class={`${c.id === current ? 'active' : ''} ${c.pinned ? 'pinned' : ''}`}>
+                    <a href={`#/chat/c/${c.id}`} title={`${c.title}\nÚltimo mensaje ${ago(c.updatedAt)}`}>
+                      <span class="advisor-conv-title">{c.title}</span>
+                      {c.running ? <span class="spinner" aria-label="respondiendo" /> : c.unread ? <span class="advisor-unread" aria-label="respuesta sin leer" /> : null}
+                    </a>
+                    <span class="advisor-conv-actions">
+                      <button class="link" onClick={() => act(c, 'pin')} title={c.pinned ? 'Dejar de fijarla' : 'Fijarla arriba'} aria-label={c.pinned ? 'Dejar de fijarla' : 'Fijarla arriba'} aria-pressed={c.pinned}>
+                        <PinIcon on={c.pinned} />
+                      </button>
+                      <button class="link" onClick={() => act(c, 'rename')} title="Cambiar el título" aria-label="Cambiar el título">
+                        ✎
+                      </button>
+                      <button class="link" onClick={() => act(c, 'remove')} title="Borrar la conversación" aria-label="Borrar la conversación">
+                        ×
+                      </button>
+                    </span>
+                  </li>
                 ))}
-              </ol>
-            )}
-          </div>
-        )}
-        <div ref={end} />
-      </section>
+              </ul>
+            </section>
+          ))}
+        </nav>
+      </aside>
 
-      <form
-        class="chat-compose"
-        onSubmit={(e) => {
-          e.preventDefault();
-          send();
-        }}
-      >
-        {error && <p class="error">{error}</p>}
-        <textarea
-          ref={input}
-          rows={3}
-          value={draft}
-          placeholder={`Escribe a ${PEOPLE.get(agent)?.name ?? agent}… (Intro envía, Mayús+Intro salta de línea)`}
-          onInput={(e) => setDraft(e.currentTarget.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-              e.preventDefault();
-              send();
-            }
+      <section class="advisor-chat">
+        <div class="chat chat-log" aria-live="polite">
+          {current == null ? (
+            <div class="advisor-start">
+              <h2>Habla con {who}</h2>
+              <p class="meta">Una conversación nueva empieza de cero: no recuerda las otras. Lo que haya que hacer en el tablero, lo abre como tickets.</p>
+              <div class="advisor-starters">
+                {STARTERS.map((s) => (
+                  <button key={s} onClick={() => (setDraft(s), input.current?.focus())}>
+                    {s}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : !shown ? (
+            <p class="meta">{error ?? 'Cargando…'}</p>
+          ) : (
+            <>
+              <h2 class="advisor-title">{shown.conversation.title}</h2>
+              {shown.messages.map((m) => (
+                <div
+                  class={`bubble ${m.author === 'human' ? 'right' : 'left'} ${m.error ? 'chat-error' : ''} ${queued.includes(m) ? 'queued' : ''} ${m.via ? 'via-advisor' : ''}`}
+                  style={{ '--c': PEOPLE.get(m.via ?? m.author)?.color } as any}
+                  key={m.id}
+                >
+                  <div class="bubble-head">
+                    <Chip id={m.via ?? m.author} />
+                    {m.via && <span class="meta">consejero, con tu permiso</span>}
+                    <span class="meta">
+                      {clock(m.at)} ({ago(m.at)}){queued.includes(m) ? ' · lo leerá al terminar' : ''}
+                    </span>
+                  </div>
+                  {m.error ? <p class="meta">No ha podido responder: {m.body}</p> : <Markdown text={m.via ? m.body.replace(/^Mensaje del consejero[^\n]*\n+/, '') : m.author === 'human' ? withoutJson(m.body) : m.body} />}
+                  {m.form && (m.answers ? <FormAnswersView form={m.form} answers={m.answers} /> : <ChatForm message={m} onSent={setView} />)}
+                  {m.steps.length > 0 && <Steps steps={m.steps} />}
+                </div>
+              ))}
+              {running && (
+                <div class="bubble left thinking" style={{ '--c': PEOPLE.get(agent)?.color } as any}>
+                  <div class="bubble-head">
+                    <Chip id={agent} />
+                    <span class="meta">
+                      <span class="dots" aria-hidden="true">
+                        <i />
+                        <i />
+                        <i />
+                      </span>{' '}
+                      {running.steps.length ? 'trabajando' : 'pensando'} · {duration(running.startedAt, null)}
+                    </span>
+                    <button class="link" onClick={() => api(`/api/chat/c/${shown.conversation.id}/cancel`, {})}>
+                      Cancelar
+                    </button>
+                  </div>
+                  {running.steps.length > 0 && (
+                    <ol class="chat-steps live" start={Math.max(1, running.steps.length - 4)}>
+                      {running.steps.slice(-5).map((s, i) => (
+                        <li key={running.steps.length - 5 + i}>{s}</li>
+                      ))}
+                    </ol>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+          <div ref={end} />
+        </div>
+
+        <form
+          class="chat-compose"
+          onSubmit={(e) => {
+            e.preventDefault();
+            send();
           }}
-        />
-        <button class="primary" type="submit" disabled={!draft.trim() || sending}>
-          Enviar
-        </button>
-      </form>
+        >
+          {error && shown && <p class="error">{error}</p>}
+          <textarea
+            ref={input}
+            rows={3}
+            value={draft}
+            placeholder={`${current == null ? 'Empieza una conversación con' : 'Escribe a'} ${who}… (Intro envía, Mayús+Intro salta de línea)`}
+            onInput={(e) => setDraft(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                e.preventDefault();
+                send();
+              }
+            }}
+          />
+          <div class="advisor-send">
+            <DictateButton value={draft} onChange={setDraft} onError={(m) => setError(m)} disabled={sending} />
+            <button class="primary" type="submit" disabled={!draft.trim() || sending}>
+              Enviar
+            </button>
+          </div>
+        </form>
+      </section>
     </main>
   );
 }
 
+/** A pushpin: pinned conversations stay at the top. */
+function PinIcon(props: { on: boolean }) {
+  return (
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+      <path
+        d="M9.8 1.8 14.2 6.2l-1.4.5-2.6 2.6.3 3.1-1.3 1.3-2.6-2.6L3 14.7l-.7-.7 3.6-3.6-2.6-2.6 1.3-1.3 3.1.3 2.6-2.6z"
+        fill={props.on ? 'currentColor' : 'none'}
+        stroke="currentColor"
+        stroke-width="1.2"
+        stroke-linejoin="round"
+      />
+    </svg>
+  );
+}
+
 /** A form the Chat put on its answer: sent, it reaches the Chat as your message. */
-function ChatForm(props: { message: ChatMessage; onSent: (messages: ChatMessage[]) => void }) {
+function ChatForm(props: { message: ChatMessage; onSent: (view: View) => void }) {
   const m = props.message;
   const form = useForm(m.form, m.id);
   const [note, setNote] = useState('');
@@ -190,7 +290,7 @@ function ChatForm(props: { message: ChatMessage; onSent: (messages: ChatMessage[
     setBusy(true);
     setError('');
     try {
-      props.onSent(await api<ChatMessage[]>(`/api/chat/${m.id}/form`, { form: form.values, body: note }));
+      props.onSent(await api<View>(`/api/chat/form/${m.id}`, { form: form.values, body: note }));
     } catch (e) {
       setError((e as Error).message);
     } finally {

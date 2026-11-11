@@ -28,7 +28,7 @@ function finish(bus: Bus, id: number, summary: string, extra: Record<string, unk
 
 test('informes: lo que abre el Chat para un mensaje se junta, y está listo cuando todo se cierra y el Chat ha terminado', () => {
   const bus = setup();
-  const msg = bus.addChat({ agent: 'lead', author: 'human', body: 'Haz la búsqueda: API y caja en la web' });
+  const msg = bus.chat(bus.startChat({ agent: 'lead', body: 'Haz la búsqueda: API y caja en la web' }).id)[0].id;
   const chat = tools(bus, { agent: 'lead', chatMessageId: msg });
   const create = (to: string, title: string) => chat.find((x) => x.name === 'create_ticket')!.call({ to, title, why: 'La búsqueda', done_when: ['Hecho'] });
   create('dev', 'API de búsqueda');
@@ -83,7 +83,7 @@ test('informes: un ticket tuyo que se reparte en subtickets tiene el suyo; uno s
 
 test('informes: si Foreman se reinicia en mitad de una respuesta del Chat, su informe puede completarse', () => {
   const bus = setup();
-  const msg = bus.addChat({ agent: 'lead', author: 'human', body: 'Arregla el login' });
+  const msg = bus.chat(bus.startChat({ agent: 'lead', body: 'Arregla el login' }).id)[0].id;
   const t = bus.createTicket({ from: 'lead', to: 'dev', title: 'Login', why: 'x', doneWhen: ['x'], chatMessageId: msg });
   finish(bus, t.id, 'Arreglado');
   assert.equal(bus.reports()[0].status, 'open');
@@ -91,16 +91,15 @@ test('informes: si Foreman se reinicia en mitad de una respuesta del Chat, su in
   assert.equal(bus.reports()[0].status, 'ready');
 });
 
-test('chat: las respuestas del agente cuentan como sin leer hasta que la persona abre el chat', () => {
+test('chat: las respuestas del agente cuentan como sin leer hasta que la persona abre la conversación', () => {
   const bus = setup();
-  bus.addChat({ agent: 'lead', author: 'lead', body: 'Respuesta de antes' });
-  assert.equal(bus.chatUnread('lead'), 0, 'lo de antes de existir esto cuenta como leído');
-  bus.addChat({ agent: 'lead', author: 'human', body: 'Hola' });
-  bus.addChat({ agent: 'lead', author: 'system', body: 'Conversación nueva' });
-  assert.equal(bus.chatUnread('lead'), 0, 'lo tuyo y los avisos no cuentan');
-  bus.addChat({ agent: 'lead', author: 'lead', body: 'Hola, ¿qué hacemos?' });
-  bus.addChat({ agent: 'lead', author: 'lead', body: 'Error', error: true });
-  assert.equal(bus.chatUnread('lead'), 2);
-  bus.markChatRead('lead');
-  assert.equal(bus.chatUnread('lead'), 0);
+  const c = bus.startChat({ agent: 'lead', body: 'Hola' });
+  assert.equal(bus.chatUnread('lead'), 0, 'lo tuyo no cuenta');
+  bus.addChat({ conversationId: c.id, author: 'lead', body: 'Hola, ¿qué hacemos?' });
+  bus.addChat({ conversationId: c.id, author: 'lead', body: 'Error', error: true });
+  const other = bus.startChat({ agent: 'lead', body: 'Otra' });
+  bus.addChat({ conversationId: other.id, author: 'lead', body: 'Vale' });
+  assert.equal(bus.chatUnread('lead'), 2, 'cuenta conversaciones');
+  bus.markChatRead(c.id);
+  assert.equal(bus.chatUnread('lead'), 1);
 });

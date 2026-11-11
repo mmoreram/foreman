@@ -3,15 +3,21 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { dirname, join, relative, sep } from 'node:path';
 import { Bus, BusError, DECISION_MODES, DEPLOY_STEPS, MAX_CONCURRENCY, MAX_IMAGE_BYTES, MAX_IMAGES, type DecisionMode, type DeployTarget, type Priority, type Upload } from './bus.ts';
 import { agentMcpServers, HUMAN, loadConfig, type McpServer } from './config.ts';
-import { openEntry, registryPath, type Project } from './projects.ts';
+import { openEntry, PROJECT_NAME_LIMIT, registryPath, renameProject, type Project } from './projects.ts';
 import { Chat } from './chat.ts';
+import { advisorFolders, Advisors } from './advisors.ts';
 import { Dispatcher, explainTicket, probeQuota } from './dispatcher.ts';
 import { weeklyPace } from './loop.ts';
 import { listSpecs, readSpec } from './specs.ts';
 import { claudeMcpServers, mcpServerAt, setMcpServer, settingsView, testMcpServer } from './settings.ts';
 import { Setup } from './setup.ts';
+import { Machines } from './machines.ts';
 import { readTodo } from './todo.ts';
 import { runButton } from './buttons.ts';
+import { randomBytes } from 'node:crypto';
+
+/** The exit code that asks bin/foreman serve to start Foreman again. */
+const RESTART_CODE = 75;
 
 const MAX_BODY = 256 * 1024;
 /** How old the plan usage can get before the server asks for it again (only while the panel is open). */
@@ -73,7 +79,23 @@ type ProjectSummary = { id: string; name: string; waiting: number; tasks: number
  * One project: its bus, dispatcher and chat, and its part of the API. Each runs its own agents
  * in its own repo; the server only picks which one a request is for.
  */
-function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: boolean }, others: () => ProjectSummary[]) {
+/** Restarting Foreman (see serve): what every project's state says about it. */
+export type RestartInfo = {
+  /** Waiting for what runs to finish, then it restarts. */
+  pending: boolean;
+  /** How many runs (tickets, Chat, advisors) it is waiting for. */
+  waiting: number;
+  /** Started by bin/foreman serve, which starts it again: without that, it can't restart itself. */
+  supervised: boolean;
+  /** Changes on every start: the panel reloads when it sees a new one. */
+  boot: string;
+};
+
+function openProject(
+  project: Project,
+  opts: { mcpCommand: string[]; dispatch: boolean; restart?: () => RestartInfo; renamed?: () => void },
+  others: () => ProjectSummary[],
+) {
   const { config } = project;
   const bus = new Bus(config);
   const clients = new Set<ServerResponse>();
@@ -81,6 +103,29 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
   const changed = () => localVersion++;
   const dispatcher = new Dispatcher(bus, config, opts.mcpCommand, changed);
   const chat = new Chat(bus, config, opts.mcpCommand, changed);
+  const advisors = new Advisors(bus, config, opts.mcpCommand, changed);
+  // What an advisor asks the Chat for, once allowed: a new conversation, marked with its pawn.
+  advisors.toChat = (body, title, via) => chat.start(body, title, via).id;
+  // Operators' machines: their sessions, and the commands their MCP servers queue.
+  const machines = new Machines(bus, config, changed);
+  machines.start(false);
+  const conversationList = (advisor: string) => {
+    advisors.store.get(advisor);
+    return advisors.store.conversations(advisor).map((c) => ({ ...c, running: !!advisors.status(c.id) }));
+  };
+  const conversationView = (id: number) => ({
+    conversation: advisors.store.conversation(id),
+    messages: advisors.store.messages(id),
+    proposals: advisors.store.proposals(id).map((p) => ({ ...p, chatTitle: p.chatConversationId ? chatTitleOf(p.chatConversationId) : null })),
+    running: advisors.status(id),
+  });
+  const chatTitleOf = (id: number) => {
+    try {
+      return bus.chatConversation(id).title;
+    } catch {
+      return null;
+    }
+  };
   // With --no-dispatch nothing starts, not even from the panel's actions.
   const tick = () => opts.dispatch && dispatcher.tick();
 
@@ -155,7 +200,9 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
   watchFile(project.configPath, { interval: 1000 }, () => {
     try {
       const next = loadConfig(project.configPath);
-      Object.assign(config, { agents: next.agents, planners: next.planners, limits: next.limits, defaults: next.defaults, deployAgent: next.deployAgent, deployFixAgent: next.deployFixAgent, loopAgent: next.loopAgent, docsAgent: next.docsAgent, docsAudience: next.docsAudience, guide: next.guide, specs: next.specs, timezone: next.timezone, autopilot: next.autopilot, humanColor: next.humanColor, claudeBin: next.claudeBin });
+      Object.assign(config, { agents: next.agents, planners: next.planners, limits: next.limits, defaults: next.defaults, deployAgent: next.deployAgent, deployFixAgent: next.deployFixAgent, loopAgent: next.loopAgent, docsAgent: next.docsAgent, docsAudience: next.docsAudience, guide: next.guide, specs: next.specs, subagents: next.subagents, timezone: next.timezone, autopilot: next.autopilot, humanColor: next.humanColor, claudeBin: next.claudeBin });
+      // The operators live in the database, not in the file.
+      bus.syncMachineAgents();
       console.log(`foreman: ${project.id}: configuración recargada (${config.agents.map((a) => a.id).join(', ')})`);
       changed();
       tick();
@@ -166,8 +213,9 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
 
   const state = () => ({
     project: { id: project.id, name: project.name },
+    restart: opts.restart?.() ?? null,
     projects: others(),
-    agents: config.agents.map((a) => ({ id: a.id, name: a.name, description: a.description, owns: a.owns ?? [], color: a.color, decisions: bus.decisionMode(a.id), model: bus.agentModel(a.id), mcp: Object.keys(agentMcpServers(config, a)) })),
+    agents: config.agents.map((a) => ({ id: a.id, name: a.name, description: a.description, owns: a.owns ?? [], color: a.color, decisions: bus.decisionMode(a.id), model: bus.agentModel(a.id), mcp: a.machine ? [] : Object.keys(agentMcpServers(config, a)), machine: a.machine ?? null })),
     human: { id: HUMAN, name: 'Tú', color: config.humanColor },
     planners: config.planners,
     tickets: bus.tickets({ archived: false }),
@@ -186,11 +234,22 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
     tasks: bus.taskCounts(),
     reports: bus.reportCounts(),
     deploy: { agent: config.agents.some((a) => a.id === config.deployAgent) ? config.deployAgent : null, open: bus.openDeploy()?.id ?? null, steps: DEPLOY_STEPS },
-    chat: { agent: chat.agent()?.id ?? null, running: chat.status(), unread: chat.agent() ? bus.chatUnread(chat.agent()!.id) : 0 },
+    chat: { agent: chat.agent()?.id ?? null, running: chat.running().length, unread: chat.agent() ? bus.chatUnread(chat.agent()!.id) : 0 },
     autopilot: { enabled: config.autopilot, timezone: config.timezone, active: bus.schedules().filter((x) => x.status === 'active').length },
     loop: config.loopAgent ? { agent: config.loopAgent, status: bus.loop()?.status ?? null } : null,
     specs: { folders: config.specs.map((d) => relative(config.root, d).split(sep).join('/') || '.') },
     buttons: bus.buttons(),
+    advisors: advisors.store.list().map((a) => ({
+      id: a.id,
+      name: a.name,
+      color: a.color,
+      model: a.model,
+      chatMode: a.chatMode,
+      running: advisors.running().filter((r) => r.advisor === a.id).length,
+      unread: advisors.store.unreadCount(a.id),
+      proposals: advisors.store.pendingProposals(a.id),
+    })),
+    machines: machines.views(),
     blocked: opts.dispatch ? dispatcher.blocked : 'Dispatcher desactivado (--no-dispatch)',
   });
 
@@ -235,7 +294,7 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
     const title = (id: number) => tickets.find((t) => t.id === id)?.title ?? bus.ticketOrNull(id)?.title ?? '';
     const questions = bus.waitingQuestions();
     const since = Date.now() - 24 * 3600_000;
-    const chatting = chat.status();
+    const chatting = chat.running().sort((a, b) => a.startedAt.localeCompare(b.startedAt))[0];
     const next = bus.schedules().filter((x) => x.status === 'active' && x.nextRunAt).sort((a, b) => a.nextRunAt!.localeCompare(b.nextRunAt!))[0];
     return {
       id: project.id,
@@ -274,6 +333,19 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
   const handle = async (req: IncomingMessage, res: ServerResponse, url: URL, path: string, send: Send) => {
     if (req.method === 'GET') {
       if (path === '/api/state') return send(200, state());
+      if (path === '/api/machines') return send(200, machines.store.list().map((m) => ({ ...m, session: machines.views().find((v) => v.id === m.id)!.session })));
+      const ms = path.match(/^\/api\/machines\/([a-z0-9-]+)\/(stream|commands)$/);
+      if (ms) {
+        if (ms[2] === 'commands') return send(200, machines.store.recent(ms[1], Number(url.searchParams.get('limit')) || 30));
+        // The console, live: what it shows so far, then each piece as it comes.
+        const session = machines.session(ms[1]);
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
+        res.write(`retry: 2000\n\nevent: screen\ndata: ${JSON.stringify(session.screen())}\n\n`);
+        const off = session.listen((data) => res.write(`data: ${JSON.stringify(data)}\n\n`));
+        const ping = setInterval(() => res.write(': ping\n\n'), 25_000);
+        req.on('close', () => (off(), clearInterval(ping)));
+        return;
+      }
       const m = path.match(/^\/api\/tickets\/(\d+)$/);
       if (m) return send(200, detail(Number(m[1])));
       const img = path.match(/^\/api\/tickets\/(\d+)\/images\/(\d+)$/);
@@ -312,7 +384,27 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
         const n = (k: string) => Number(url.searchParams.get(k)) || undefined;
         return send(200, bus.history({ q: url.searchParams.get('q') ?? '', owner: url.searchParams.get('agent') ?? '', limit: n('limit'), offset: n('offset') }));
       }
-      if (path === '/api/chat') return send(200, chat.messages());
+      if (path === '/api/chat') return send(200, chat.conversations());
+      const cg = path.match(/^\/api\/chat\/c\/(\d+)$/);
+      if (cg) return send(200, chat.view(Number(cg[1])));
+      if (path === '/api/advisors') return send(200, advisors.store.list());
+      const ac = path.match(/^\/api\/advisors\/([a-z0-9-]+)\/conversations$/);
+      if (ac) return send(200, conversationList(ac[1]));
+      // The files it wrote, those still there; and one of them, whole.
+      const ad = path.match(/^\/api\/advisors\/([a-z0-9-]+)\/(documents|document)$/);
+      if (ad) {
+        const docs = advisors.store.documents(advisors.store.get(ad[1]).id);
+        if (ad[2] === 'documents')
+          return send(200, docs.flatMap((d) => {
+            const spec = readSpec(config, d.path, advisorFolders(config));
+            return spec ? [{ path: d.path, title: spec.title, conversationId: d.conversationId, updatedAt: d.updatedAt, modifiedAt: spec.modifiedAt, inSpecs: config.specs.length > 0 }] : [];
+          }));
+        const want = url.searchParams.get('path') ?? '';
+        const spec = docs.some((d) => d.path === want) ? readSpec(config, want, advisorFolders(config)) : null;
+        return spec ? send(200, spec) : send(404, { error: 'Ese documento ya no está, o no lo ha escrito este consejero.' });
+      }
+      const cv = path.match(/^\/api\/conversations\/(\d+)$/);
+      if (cv) return send(200, conversationView(Number(cv[1])));
       if (path === '/api/tasks') return send(200, taskList());
       if (path === '/api/reports') return send(200, bus.reports());
       if (path === '/api/deploys') return send(200, { preview: bus.deployPreview(), deploys: bus.deploys() });
@@ -368,6 +460,45 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
     if (req.method === 'POST') {
       if (!fromPanel(req)) return send(403, { error: 'falta la cabecera X-Foreman' });
       const body = await readJson(req, path === '/api/tickets' ? MAX_TICKET_BODY : MAX_BODY);
+      // Machines (operators): saved like the advisors; their session, from the console.
+      if (path === '/api/machines') {
+        const m = machines.store.save(body);
+        machines.refresh();
+        tick();
+        return send(200, m);
+      }
+      const mp = path.match(/^\/api\/machines\/([a-z0-9-]+)\/(remove|connect|disconnect|input|control|interrupt|password|forget-password|trust|install-tmux|install-key)$/);
+      if (mp) {
+        const [, id, what] = mp;
+        if (what === 'remove') {
+          machines.session(id).disconnect();
+          machines.store.remove(config, id);
+          machines.refresh();
+          return send(200, { removed: id });
+        }
+        const session = machines.session(id);
+        if (what === 'connect') session.connect();
+        if (what === 'disconnect') session.disconnect();
+        if (what === 'input') session.input(String(body.data ?? ''));
+        if (what === 'control') session.setControl(body.who === 'human' ? 'human' : 'agent');
+        if (what === 'interrupt') session.interrupt();
+        if (what === 'password') {
+          // From the console the person can also change who it enters as: often the machine wants a specific user.
+          const user = typeof body.user === 'string' ? body.user.trim() : null;
+          if (user !== null && user !== (session.machine.user ?? '')) {
+            const m = machines.store.get(id);
+            machines.store.save({ ...m, user });
+            machines.refresh();
+          }
+          session.setPassword(String(body.password ?? ''), !!body.remember);
+        }
+        if (what === 'forget-password') session.forgetPassword();
+        if (what === 'trust') session.trustHost();
+        if (what === 'install-tmux') await session.installTmux();
+        if (what === 'install-key') await session.installKey();
+        changed();
+        return send(200, machines.views().find((v) => v.id === id) ?? null);
+      }
       if (path === '/api/tickets') {
         const t = bus.createTicket({
           from: HUMAN,
@@ -391,34 +522,73 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
         tick();
         return send(201, t);
       }
-      if (path === '/api/chat') {
-        chat.send(text(body.body));
-        return send(201, chat.messages());
+      if (path === '/api/advisors') {
+        const a = advisors.store.save({ id: text(body.id) || undefined, name: body.name, role: body.role, color: body.color, model: body.model, chatMode: body.chatMode });
+        changed();
+        return send(200, a);
       }
-      if (path === '/api/chat/reset') {
-        chat.reset();
-        return send(200, chat.messages());
+      const adr = path.match(/^\/api\/advisors\/([a-z0-9-]+)\/remove$/);
+      if (adr) {
+        advisors.removeAdvisor(adr[1]);
+        return send(200, advisors.store.list());
       }
-      if (path === '/api/chat/clear') {
-        chat.clearOld();
-        return send(200, chat.messages());
+      const an = path.match(/^\/api\/advisors\/([a-z0-9-]+)\/conversations$/);
+      if (an) return send(201, advisors.start(an[1], text(body.body)));
+      // A proposal of an advisor to the Chat: «Enviar al Chat» (with her changes) or «Descartar».
+      const pr = path.match(/^\/api\/proposals\/(\d+)\/(approve|discard)$/);
+      if (pr) {
+        const id = Number(pr[1]);
+        if (pr[2] === 'approve') {
+          if (!chat.agent()) return send(400, { error: 'Este proyecto no tiene Chat (ningún planificador): no hay a quién enviarlo.' });
+          advisors.approve(id, body.message);
+        } else advisors.discard(id);
+        changed();
+        return send(200, conversationView(advisors.store.proposal(id).conversationId));
       }
-      const cf = path.match(/^\/api\/chat\/(\d+)\/form$/);
+      const ca = path.match(/^\/api\/conversations\/(\d+)\/(send|rename|remove|cancel|read)$/);
+      if (ca) {
+        const id = Number(ca[1]);
+        const advisor = advisors.store.conversation(id).advisor;
+        if (ca[2] === 'send') advisors.send(id, text(body.body));
+        if (ca[2] === 'rename') advisors.store.rename(id, body.title);
+        if (ca[2] === 'cancel') advisors.cancel(id);
+        if (ca[2] === 'read') advisors.store.markRead(id);
+        if (ca[2] === 'remove') {
+          advisors.removeConversation(id);
+          return send(200, conversationList(advisor));
+        }
+        changed();
+        return send(200, conversationView(id));
+      }
+      // The Chat, in conversations: a new one starts with its first message.
+      if (path === '/api/chat') return send(201, chat.start(text(body.body)));
+      const cf = path.match(/^\/api\/chat\/form\/(\d+)$/);
       if (cf) {
-        const agent = chat.agent();
-        if (!agent) throw new BusError('no hay agente planificador para el chat');
-        bus.answerChatForm({ agent: agent.id, messageId: Number(cf[1]), form: body.form, note: text(body.body) });
+        const m = bus.answerChatForm({ messageId: Number(cf[1]), form: body.form, note: text(body.body) });
         chat.poke();
-        return send(200, chat.messages());
+        return send(200, chat.view(m.conversationId));
       }
-      if (path === '/api/chat/read') {
-        const agent = chat.agent();
-        if (agent && bus.chatUnread(agent.id)) bus.markChatRead(agent.id);
-        return send(200, { ok: true });
-      }
-      if (path === '/api/chat/cancel') {
-        chat.cancel();
-        return send(202, { cancelling: true });
+      const cc = path.match(/^\/api\/chat\/c\/(\d+)\/(send|rename|pin|remove|cancel|read)$/);
+      if (cc) {
+        const id = Number(cc[1]);
+        if (cc[2] === 'send') chat.send(id, text(body.body));
+        if (cc[2] === 'rename') bus.renameChat(id, text(body.title));
+        if (cc[2] === 'pin') bus.pinChat(id, !!body.pinned);
+        if (cc[2] === 'cancel') {
+          chat.cancel(id);
+          return send(202, { cancelling: true });
+        }
+        if (cc[2] === 'read') {
+          bus.markChatRead(id);
+          changed();
+          return send(200, { ok: true });
+        }
+        if (cc[2] === 'remove') {
+          chat.remove(id);
+          return send(200, chat.conversations());
+        }
+        changed();
+        return send(200, chat.view(id));
       }
       const sa = path.match(/^\/api\/schedules\/(\d+)\/(pause|resume|run|delete)$/);
       if (sa) {
@@ -485,6 +655,16 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
         changed();
         return send(200, { agent: text(body.agent), mode });
       }
+      if (path === '/api/project/name') {
+        const wanted = text(body.name);
+        if (wanted.trim().length > PROJECT_NAME_LIMIT) throw new BusError(`el nombre, como mucho ${PROJECT_NAME_LIMIT} caracteres`);
+        const name = renameProject(project.configPath, wanted);
+        if (name === null) throw new BusError(`este proyecto no está en el registro de proyectos (se abrió con --config): cambia «name» en ${project.configPath}`);
+        project.name = name;
+        // The other projects show it in their switcher too.
+        opts.renamed?.();
+        return send(200, { name });
+      }
       if (path === '/api/concurrency') {
         bus.setConcurrency(Number(body.runs));
         changed();
@@ -538,11 +718,22 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
         changed();
         return send(200, bus.reports());
       }
-      const ta = path.match(/^\/api\/tasks\/(\d+)\/(done|cant|ask)$/);
+      const ta = path.match(/^\/api\/tasks\/(\d+)\/(done|cant|ask|dismiss|handover)$/);
       if (ta) {
         const taskId = Number(ta[1]);
         const msg = text(body.body).trim();
+        if (ta[2] === 'handover') {
+          // «Trasladar a…»: the person doesn't know what to do with it; the Chat looks into it.
+          const agent = chat.agent();
+          if (!agent) throw new BusError('no hay agente planificador para el chat');
+          // In a conversation of its own, not in the middle of another one.
+          const task = bus.task(taskId);
+          const c = chat.start(bus.handOverTask({ taskId, to: agent.id, body: msg }), `Tarea T${task.id}: ${task.title}`);
+          changed();
+          return send(200, { tasks: taskList(), conversation: c.id });
+        }
         if (ta[2] === 'ask') bus.askAboutTask({ taskId, body: msg });
+        else if (ta[2] === 'dismiss') bus.dismissTask({ taskId, body: msg });
         else bus.resolveTask({ taskId, outcome: ta[2] as 'done' | 'cant', body: msg, form: body.form });
         if (bus.task(taskId).ticketId === null) chat.poke();
         changed();
@@ -574,7 +765,11 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
 
   return {
     id: project.id,
-    name: project.name,
+    get name() {
+      return project.name;
+    },
+    /** Something every project's page shows changed (a project's name): they all refresh. */
+    touch: changed,
     handle,
     overview: () => overview(),
     quota: () => bus.quota(),
@@ -583,14 +778,33 @@ function openProject(project: Project, opts: { mcpCommand: string[]; dispatch: b
       name: project.name,
       waiting: bus.tickets({ status: 'waiting', archived: false }).length,
       tasks: bus.taskCounts().open,
-      running: dispatcher.runningRuns().length + (chat.status() ? 1 : 0),
+      running: dispatcher.runningRuns().length + chat.running().length + advisors.running().length,
     }),
     start() {
-      if (opts.dispatch) dispatcher.start();
+      if (!opts.dispatch) return;
+      machines.autoconnect();
+      dispatcher.start();
+      // What a restart cut: tickets resume (recoverOrphanRuns, in start), and so do answers.
+      chat.resume();
+      advisors.resume();
     },
+    /** How many runs are going: Foreman waits for them before it restarts. */
+    busy: () => dispatcher.runningRuns().length + chat.running().length + advisors.running().length + machines.busy(),
+    /** Foreman is about to restart: nothing new starts. Released: what was held goes on. */
+    hold(on: boolean) {
+      dispatcher.hold = chat.hold = advisors.hold = on;
+      if (!on) {
+        chat.poke();
+        advisors.resume();
+      }
+      changed();
+    },
+    changed: () => changed(),
     stop() {
       dispatcher.stop();
       chat.stop();
+      advisors.stop();
+      machines.stop();
     },
   };
 }
@@ -606,8 +820,17 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
   const summaries = (): ProjectSummary[] => open.map((p) => p.summary());
   const open: ReturnType<typeof openProject>[] = [];
   let listening = false;
+  // Restarting: bin/foreman serve runs it again when it exits with RESTART_CODE.
+  const boot = randomBytes(6).toString('hex');
+  const supervised = process.env.FOREMAN_SUPERVISED === '1';
+  let pendingRestart = false;
+  const restartInfo = (): RestartInfo => ({ pending: pendingRestart, waiting: pendingRestart ? open.reduce((n, p) => n + p.busy(), 0) : 0, supervised, boot });
   const add = (project: Project) => {
-    const p = openProject(project, { mcpCommand: project.mcpCommand, dispatch: opts.dispatch }, summaries);
+    const p = openProject(
+      project,
+      { mcpCommand: project.mcpCommand, dispatch: opts.dispatch, restart: restartInfo, renamed: () => (open.forEach((o) => o.touch()), setupVersion++) },
+      summaries,
+    );
     open.push(p);
     if (listening) {
       console.log(`foreman: ${p.name} en http://localhost:${port}/p/${p.id}/`);
@@ -690,12 +913,33 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
         if (path === '/') return send(200, readFileSync(join(opts.panelDir, 'index.html')), 'text/html; charset=utf-8');
         if (path === '/app.js') return send(200, readFileSync(join(opts.panelDir, 'dist/app.js')), 'text/javascript; charset=utf-8');
         if (path === '/style.css') return send(200, readFileSync(join(opts.panelDir, 'style.css')), 'text/css; charset=utf-8');
+        // The styles that come with the bundle (the console's terminal, xterm.js).
+        if (path === '/app.css') return send(200, existsSync(join(opts.panelDir, 'dist/app.css')) ? readFileSync(join(opts.panelDir, 'dist/app.css')) : '', 'text/css; charset=utf-8');
         const icon = ICONS[path];
         if (icon) return send(200, readFileSync(join(opts.panelDir, path.slice(1))), icon);
       }
       // The screen with every project.
       if (!scoped && req.method === 'GET' && path === '/api/overview')
         return send(200, { projects: open.map((p) => p.overview()), quota: open.map((p) => p.quota()).filter(Boolean).sort((a, b) => b!.at.localeCompare(a!.at))[0] ?? null });
+      // Restart Foreman: once what runs finishes («drain»), right now («now»), or not after all («cancel»).
+      if (req.method === 'POST' && path === '/api/restart') {
+        if (!fromPanel(req)) return send(403, { error: 'falta la cabecera X-Foreman' });
+        const when = text((await readJson(req)).when);
+        if (when === 'cancel') {
+          pendingRestart = false;
+          open.forEach((p) => p.hold(false));
+          return send(200, restartInfo());
+        }
+        if (!supervised) throw new BusError('este Foreman no se puede reiniciar solo: arráncalo con «bin/foreman serve» y la próxima vez podrá');
+        if (when === 'now') {
+          send(202, { restarting: true });
+          return void setTimeout(() => shutdown(RESTART_CODE), 100);
+        }
+        if (when !== 'drain') throw new BusError('when: drain, now o cancel');
+        pendingRestart = true;
+        open.forEach((p) => p.hold(true));
+        return send(202, restartInfo());
+      }
       if (scoped?.[2]) return await handleSetup(req, res, path, send);
       const project = scoped ? open.find((p) => p.id === scoped[1]) : open[0];
       if (!project) return send(404, { error: 'no existe ese proyecto' });
@@ -715,12 +959,18 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
     else console.log('foreman: dispatcher desactivado; los tickets no despertarán a nadie');
   });
 
-  const shutdown = () => {
+  const shutdown = (code = 0) => {
     open.forEach((p) => p.stop());
     setup.stop();
     server.close();
-    process.exit(0);
+    process.exit(code);
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => shutdown());
+  process.on('SIGTERM', () => shutdown());
+  // Waiting to restart: when nothing runs any more, it goes (and bin/foreman starts it again).
+  setInterval(() => {
+    if (!pendingRestart) return;
+    if (open.some((p) => p.busy())) return open.forEach((p) => p.changed());
+    shutdown(RESTART_CODE);
+  }, 1000).unref();
 }

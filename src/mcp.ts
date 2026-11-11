@@ -1,3 +1,4 @@
+import { ADVISOR_LIMITS, ADVISOR_TOOLS, AdvisorStore } from './advisors.ts';
 import { FORM_SCHEMA } from './forms.ts';
 import { BUTTON_LIMITS, type PanelButton } from './buttons.ts';
 import { createInterface } from 'node:readline';
@@ -6,6 +7,7 @@ import { formatLocal, nextOccurrence } from './schedule.ts';
 import { fromEnv, type Config } from './config.ts';
 import { ticketLine, ticketText } from './format.ts';
 import { misroutes, ownerOf } from './routing.ts';
+import { address, COMMAND_CONTROLS, isReadOnly, MACHINE_LIMITS, MachineStore, MODE_LABEL, type CommandStatus } from './machines.ts';
 
 type Args = Record<string, any>;
 type Tool = {
@@ -13,6 +15,8 @@ type Tool = {
   description: string;
   inputSchema: Record<string, unknown>;
   call: (args: Args) => string;
+  /** Instead of call, for a tool that waits (an operator's commands, done by `serve`). */
+  run?: (args: Args) => Promise<string>;
 };
 
 const str = (description: string) => ({ type: 'string', description });
@@ -35,7 +39,7 @@ const schema = (properties: Record<string, unknown>, required: string[] = []) =>
  * on others (wait_for, «after»). One started before they existed doesn't: it would leave the
  * ticket to the person and start an «after» ticket early, so they are left out until it restarts.
  */
-export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?: boolean; chatMessageId?: number }): Tool[] {
+export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?: boolean; chatMessageId?: number; advisor?: string; advisorConversation?: number }): Tool[] {
   const me = (a: Args): string => {
     const id = env.agent ?? a.as;
     if (!id) throw new BusError('falta «as»: di qué agente eres');
@@ -231,10 +235,18 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
     {
       name: 'reply',
       description:
-        'Escribe en un ticket: una nota de avance en el tuyo, o la respuesta a la pregunta de un subticket que abriste.',
+        'Escribe en un ticket: una nota de avance en el tuyo, o la respuesta a la pregunta de un subticket que abriste. ' +
+        'Si un ticket que abriste (o, como planificador, cualquiera) está parado porque su agente terminó sin cerrarlo ni pedir nada, tu mensaje le hace seguir, ' +
+        'como si respondiera la persona: dile qué hacer. Una pregunta que el agente le hizo a la persona (ask_human) solo la responde ella.',
       inputSchema: schema({ ...as, body: str('El mensaje.'), images, ticket_id: int('Por defecto, tu ticket actual.') }, ['body']),
       call: (a) => {
-        bus.comment({ author: me(a), ticketId: ticketId(a), body: a.body, images: a.images });
+        const id = ticketId(a);
+        const before = bus.ticket(id);
+        bus.comment({ author: me(a), ticketId: id, body: a.body, images: a.images });
+        const after = bus.ticket(id);
+        if (before.status === 'waiting' && after.status !== 'waiting') return `Enviado: el ticket #${id} sigue con tu mensaje.`;
+        if (after.status === 'waiting' && after.awaiting === 'human' && me(a) !== after.owner)
+          return `Enviado como nota. El ticket #${id} sigue esperando a la persona: su pregunta es para ella.`;
         return 'Enviado.';
       },
     },
@@ -274,7 +286,8 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
             description:
               'Pon a la persona una tarea que solo puede hacer ella: iniciar sesión en algo, pagar o renovar, crear una cuenta o una clave, ejecutar algo en su máquina, ' +
               'comprobar algo físico. No es para decisiones ni aprobaciones (eso es ask_human). Le sale en «Mis tareas», separada del ticket, con botones «Hecho», ' +
-              '«Necesito más información» y «No puedo hacerla». Escríbela para que la haga sin preguntarte nada: pasos numerados, cada comando exacto en «commands» ' +
+              '«Necesito más información», «No puedo hacerla», «Descartar» (no la hará: sigue sin ella y no se la vuelvas a poner igual) y «Trasladar» (se la pasa al Chat porque no la entiende). ' +
+                '¿La entendería sin haber leído tu ticket? Antes de ponerla, pásale el borrador al subagente «revisor-de-tareas». Escríbela para que la haga sin preguntarte nada: el contexto en «why», pasos numerados, cada comando exacto en «commands» ' +
               'con su carpeta y lo que debería salir, y cómo sabe que está hecha. Nunca le pidas que te pegue contraseñas, tokens ni claves: dile en qué fichero o ' +
               'variable ponerlos, y que solo confirme. Con blocking true (por defecto) tu ticket se para hasta que la cierre: termina tu turno y te despertaremos con su ' +
               'respuesta. Con blocking false sigues trabajando, y te llegará lo que diga cuando la cierre. Si te pregunta algo sobre ella, responde con task_reply.',
@@ -282,7 +295,10 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
               {
                 ...as,
                 title: str('Qué tiene que hacer, en una línea: «Inicia sesión en Firebase con tu cuenta».'),
-                why: str('Por qué hace falta y qué desbloquea: lo que no puedes hacer tú.'),
+                why: str(
+                  'Para alguien que no ha leído el ticket ni sabe en qué estás: qué estás haciendo (el proyecto y la parte), qué se queda parado sin esto, ' +
+                    'por qué no puedes hacerlo tú y qué pasa después. Dos o tres frases claras, sin jerga interna ni nombres de ficheros sin explicar.',
+                ),
                 steps: { type: 'array', items: { type: 'string' }, description: 'Los pasos, en orden, uno por elemento, concretos (qué abrir, qué pulsar, qué escribir). Puedes usar Markdown.' },
                 commands: {
                   type: 'array',
@@ -330,7 +346,7 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
                     'Para una sola pregunta, pregúntala sin formulario.',
                   inputSchema: schema({ ...as, form: FORM_SCHEMA }, ['form']),
                   call: (a: Args) => {
-                    const f = bus.setChatForm(me(a), a.form);
+                    const f = bus.setChatForm(env.chatMessageId!, a.form);
                     return `Formulario de ${f.fields.length} ${f.fields.length === 1 ? 'campo' : 'campos'} listo: saldrá debajo de tu respuesta. Termina tu turno; te llegarán sus respuestas como un mensaje.`;
                   },
                 } satisfies Tool,
@@ -395,7 +411,7 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
           ...as,
           summary: str('Resumen: qué se ha hecho, en pocas frases.'),
           files: { type: 'array', items: { type: 'string' }, description: 'Ficheros creados o cambiados.' },
-          verified: str('Comprobado: tests, typecheck, pruebas a mano y su resultado.'),
+          verified: str('Comprobado: tests, typecheck, pruebas a mano y su resultado. Si has cambiado algo, el veredicto del subagente «verificador».'),
           pending: str('Pendiente: lo que queda o lo que tiene que hacer otro (opcional).'),
           ...(docsAgent
             ? {
@@ -696,7 +712,164 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
       },
     );
   }
+  // An advisor reads how the work goes, and changes none of it: it can only propose to the Chat.
+  if (env.advisor) return [...list, proposeTool(bus, env.advisor, env.advisorConversation ?? null)].filter((t) => ADVISOR_TOOLS.includes(t.name));
+  const operator = env.agent ? bus.config.agents.find((a) => a.id === env.agent)?.machine : undefined;
+  if (operator) list.push(...terminalTools(bus, operator, env.ticketId ?? null));
   return list;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const FINAL: CommandStatus[] = ['done', 'failed', 'rejected'];
+
+/**
+ * An operator's tools: what it asks for goes into machine_commands, `serve` does it in the
+ * machine's session, and the tool waits for the result. Only an operator's own MCP server has
+ * them, and only for its machine.
+ */
+function terminalTools(bus: Bus, machineId: string, ticketId: number | null): Tool[] {
+  const store = new MachineStore(bus);
+  const wait = async (id: number, ms: number): Promise<string> => {
+    const until = Date.now() + ms;
+    for (;;) {
+      const c = store.command(id);
+      if (FINAL.includes(c.status)) {
+        if (c.status === 'failed') throw new BusError(c.error ?? 'falló');
+        return c.output ?? '';
+      }
+      if (Date.now() > until) return `Foreman no ha contestado a tiempo (comando ${id}, ${c.status}). ¿Está en marcha serve? Mira terminal_status.`;
+      await sleep(250);
+    }
+  };
+  const ask = (kind: 'status' | 'read' | 'send' | 'upload' | 'download', input: Record<string, any>, ms = 60_000) =>
+    wait(store.queue({ machine: machineId, ticketId, kind, input }), ms);
+  const noCall = () => {
+    throw new BusError('esta herramienta espera a la máquina: llámala de forma normal');
+  };
+  /** Moving a file changes something: refused in «Solo mirar», approved by the person in «Pide permiso». */
+  const transfer = async (kind: 'upload' | 'download', a: Args): Promise<string> => {
+    const m = store.get(machineId);
+    const local = String(a.local ?? '').trim();
+    const remote = String(a.remote ?? '').trim();
+    if (!local || !remote) throw new BusError('faltan local y remote');
+    if (COMMAND_CONTROLS.test(local + remote) || /[\r\n]/.test(local + remote)) throw new BusError('las rutas no pueden llevar saltos de línea ni caracteres de control');
+    const what = kind === 'upload' ? `subir ${local} (del repo) a ${remote} en ${m.name}` : `bajar ${remote} de ${m.name} a .foreman/descargas/${m.id}/${local}`;
+    if (m.mode === 'look') throw new BusError(`modo «${MODE_LABEL.look}»: no puedes pasar ficheros. Si hace falta, cuéntaselo a la persona con ask_human.`);
+    if (m.mode === 'ask') {
+      const why = String(a.why ?? '').trim();
+      if (!why) throw new BusError('pasar un fichero necesita la aprobación de la persona: pon «why» (por qué hace falta)');
+      if (!ticketId) throw new BusError('para pedir aprobación hace falta un ticket');
+      const id = store.queue({ machine: machineId, ticketId, kind, input: { local, remote }, why, status: 'pending' });
+      bus.askApproval({ agent: bus.config.agents.find((x) => x.machine === machineId)!.id, ticketId, commandId: id, question: `Quiero ${what}.\n\n${why}` });
+      return `Pendiente de aprobación (${id}). Termina tu turno ahora: te despertarán con el resultado o con su respuesta.`;
+    }
+    return ask(kind, { local, remote }, 330_000);
+  };
+  return [
+    {
+      name: 'terminal_run',
+      description:
+        'Ejecuta un comando en tu máquina, en la sesión que Foreman mantiene abierta (misma carpeta y variables que el anterior), y espera a que acabe: devuelve su salida y su código de salida. ' +
+        'Un comando que mira (ls, cat, tail, journalctl, systemctl status, df, ps…) va directo. Uno que cambia algo depende de tu modo: en «Pide permiso», pon «why» y termina tu turno, que la persona lo aprueba y te despiertan con el resultado.',
+      inputSchema: schema(
+        {
+          command: str('El comando, tal cual lo escribirías. Nada de programas interactivos (vim, less, top sin -b, tail -f).'),
+          why: str('Por qué hace falta, en una frase para la persona. Obligatorio para un comando que cambia algo en «Pide permiso».'),
+          timeout_seconds: int('Cuánto esperar a que acabe, de 5 a 600 (por defecto 120). Si tarda más, sigue en marcha y lo miras con terminal_read.'),
+        },
+        ['command'],
+      ),
+      call: noCall,
+      run: async (a) => {
+        const command = String(a.command ?? '').trim();
+        if (!command) throw new BusError('falta el comando');
+        if (command.length > MACHINE_LIMITS.command) throw new BusError(`el comando, como mucho ${MACHINE_LIMITS.command} caracteres`);
+        if (COMMAND_CONTROLS.test(command)) throw new BusError('el comando no puede llevar caracteres de control (\\r, escapes, Ctrl): para teclas, terminal_send');
+        const m = store.get(machineId);
+        const looks = isReadOnly(command, m.readOnly);
+        if (!looks && m.mode === 'look')
+          throw new BusError(`modo «${MODE_LABEL.look}»: solo comandos que miran, y este cambia algo (o encadena varios). Si hace falta, cuéntaselo a la persona con ask_human.`);
+        if (!looks && m.mode === 'ask') {
+          const why = String(a.why ?? '').trim();
+          if (!why) throw new BusError('este comando cambia algo: pon «why» (por qué hace falta) para que la persona lo apruebe');
+          if (!ticketId) throw new BusError('para pedir aprobación hace falta un ticket');
+          const id = store.queue({ machine: machineId, ticketId, kind: 'run', input: { command }, why, status: 'pending' });
+          bus.askApproval({
+            agent: bus.config.agents.find((x) => x.machine === machineId)!.id,
+            ticketId,
+            commandId: id,
+            question: `Quiero ejecutar en ${m.name} (${address(m)}):\n\n\`\`\`\n${command}\n\`\`\`\n\n${why}`,
+          });
+          return `Pendiente de aprobación (comando ${id}). Termina tu turno ahora: si la persona pulsa «Ejecutar», Foreman lo ejecuta y te despierta con la salida; si no, con su respuesta.`;
+        }
+        const timeout = Math.min(600, Math.max(5, Number(a.timeout_seconds) || 120));
+        return wait(store.queue({ machine: machineId, ticketId, kind: 'run', input: { command, timeout } }), (timeout + 30) * 1000);
+      },
+    },
+    {
+      name: 'terminal_send',
+      description:
+        'Teclea en la consola de tu máquina: texto (por defecto, con Enter) para contestar a un programa que pregunta algo, o una tecla con Ctrl (ctrl "c" para Ctrl+C, "d" para Ctrl+D). ' +
+        'Devuelve cómo queda la pantalla. En la línea de comandos, los comandos van con terminal_run.',
+      inputSchema: schema({ text: str('Lo que teclear, sin saltos de línea.'), enter: { type: 'boolean', description: 'Pulsar Enter después (por defecto, sí).' }, ctrl: str('Una letra: manda Ctrl+esa letra en vez de texto.') }),
+      call: noCall,
+      run: (a) => ask('send', { text: a.text, enter: a.enter, ctrl: a.ctrl }),
+    },
+    {
+      name: 'terminal_read',
+      description: 'Lo que se ve ahora en la consola de tu máquina, con las últimas líneas de antes.',
+      inputSchema: schema({ lines: int('Cuántas líneas, como mucho (por defecto 60).') }),
+      call: noCall,
+      run: (a) => ask('read', { lines: a.lines }),
+    },
+    {
+      name: 'terminal_status',
+      description: 'Cómo está la sesión con tu máquina: si está conectada, quién tiene el teclado, si hay algo tuyo en marcha, en qué carpeta y si hay contraseña guardada.',
+      inputSchema: schema({}),
+      call: noCall,
+      run: () => ask('status', {}),
+    },
+    {
+      name: 'terminal_upload',
+      description: 'Sube un fichero del repo a tu máquina (nada de .git ni de .foreman). Cambia algo en ella: en «Solo mirar» no se puede, y en «Pide permiso» pon «why» y termina tu turno, que la persona lo aprueba.',
+      inputSchema: schema({ local: str('Ruta del fichero en el repo, relativa a la raíz.'), remote: str('Ruta de destino en la máquina.'), why: str('Por qué, para la persona (en «Pide permiso»).') }, ['local', 'remote']),
+      call: noCall,
+      run: (a) => transfer('upload', a),
+    },
+    {
+      name: 'terminal_download',
+      description: 'Baja un fichero de tu máquina (por ejemplo, un log para un ticket). Siempre va a .foreman/descargas/<tu máquina>/ del repo, desde donde lo puedes leer con Read. En «Pide permiso» pon «why» y termina tu turno, que la persona lo aprueba.',
+      inputSchema: schema({ remote: str('Ruta del fichero en la máquina.'), local: str('Nombre con el que guardarlo dentro de .foreman/descargas/<tu máquina>/.'), why: str('Por qué, para la persona (en «Pide permiso»).') }, ['remote', 'local']),
+      call: noCall,
+      run: (a) => transfer('download', a),
+    },
+  ];
+}
+
+/** An advisor proposes to ask the Chat (the orchestrator) for something: the person approves it, or its permanent permission does. */
+function proposeTool(bus: Bus, advisor: string, conversationId: number | null): Tool {
+  return {
+    name: 'propose_to_chat',
+    description:
+      'Propón pedirle algo al Chat (el orquestador, que lo planifica y lo reparte en tickets): construir algo de una spec, investigar, cambiar el plan. ' +
+      'Con «Pide permiso», la persona lo ve como una tarjeta en esta conversación y decide (puede retocar el mensaje); con permiso permanente, sale al momento. ' +
+      'Cada propuesta abre una conversación nueva en el Chat.',
+    inputSchema: schema(
+      {
+        message: str(`Lo que le pides al Chat, claro y completo (como mucho ${ADVISOR_LIMITS.proposal} caracteres). Apunta a la spec si la hay.`),
+        why: str('Por qué hace falta, en una frase que la persona entienda.'),
+      },
+      ['message', 'why'],
+    ),
+    call: (a) => {
+      if (!conversationId) throw new BusError('no sé en qué conversación estás: Foreman no me lo ha dicho');
+      if (!bus.config.agents.some((x) => x.id === bus.config.planners[0])) throw new BusError('este proyecto no tiene Chat (ningún planificador): no hay a quién pedírselo');
+      const p = new AdvisorStore(bus).propose(advisor, conversationId, a.message, a.why);
+      return p.status === 'approved'
+        ? `Propuesta ${p.id}: con tu permiso permanente, sale ahora al Chat como una conversación nueva. Cuéntale a la persona qué has pedido.`
+        : `Propuesta ${p.id}: le sale a la persona como una tarjeta en esta conversación, con «Enviar al Chat» y «Descartar». Cuéntale en una frase qué propones y termina tu turno; cuando decida, Foreman te lo dice en el siguiente mensaje.`;
+    },
+  };
 }
 
 export function serveMcp(config: Config) {
@@ -706,6 +879,9 @@ export function serveMcp(config: Config) {
     ticketId: fromEnv('TICKET') ? Number(fromEnv('TICKET')) : undefined,
     // Set by the Chat: the message it is answering, whose report its tickets join.
     chatMessageId: process.env.FOREMAN_CHAT_MESSAGE ? Number(process.env.FOREMAN_CHAT_MESSAGE) : undefined,
+    // Set for an advisor's conversation (Consejeros): only the tools that read.
+    advisor: process.env.FOREMAN_ADVISOR || undefined,
+    advisorConversation: process.env.FOREMAN_CONVERSATION ? Number(process.env.FOREMAN_CONVERSATION) : undefined,
     // Only a dispatcher from before the rename passes AGENT_BUS_*, and it predates waits too.
     waits: !(process.env.AGENT_BUS_AGENT && !process.env.FOREMAN_AGENT),
   };
@@ -727,11 +903,12 @@ export function serveMcp(config: Config) {
       case 'tools/call': {
         const tool = list.find((t) => t.name === req.params?.name);
         if (!tool) return { content: [{ type: 'text', text: `Herramienta desconocida: ${req.params?.name}` }], isError: true };
+        const fail = (e: unknown) => ({ content: [{ type: 'text', text: e instanceof BusError ? e.message : `Error interno: ${(e as Error).message}` }], isError: true });
+        if (tool.run) return tool.run(req.params?.arguments ?? {}).then((text) => ({ content: [{ type: 'text', text }] }), fail);
         try {
           return { content: [{ type: 'text', text: tool.call(req.params?.arguments ?? {}) }] };
         } catch (e) {
-          const text = e instanceof BusError ? e.message : `Error interno: ${(e as Error).message}`;
-          return { content: [{ type: 'text', text }], isError: true };
+          return fail(e);
         }
       }
       default:
@@ -749,7 +926,9 @@ export function serveMcp(config: Config) {
     }
     if (req.id === undefined) return; // notification
     try {
-      send({ jsonrpc: '2.0', id: req.id, result: handle(req) });
+      const result = handle(req);
+      if (result instanceof Promise) result.then((r) => send({ jsonrpc: '2.0', id: req.id, result: r }));
+      else send({ jsonrpc: '2.0', id: req.id, result });
     } catch (e: any) {
       send({ jsonrpc: '2.0', id: req.id, error: { code: e.code ?? -32603, message: e.message } });
     }

@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readSync, closeSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { canMessage, HUMAN, type Config } from './config.ts';
+import { canMessage, HUMAN, type AgentConfig, type Config } from './config.ts';
 import {
   addDays, describeWhen, formatLocal, isDate, localDate, nextOccurrence, normalizeWhen, occurrencesBetween, ScheduleError, shortLocalDate, startOfLocalDay, zonedToUtc, type When,
 } from './schedule.ts';
@@ -17,7 +17,7 @@ import {
 export type Status = 'backlog' | 'doing' | 'waiting' | 'done';
 export type Outcome = 'done' | 'failed' | 'cancelled';
 /** What a `doing` ticket is waiting on while no agent runs it. `waiting` tickets always wait on the human. */
-export type Awaiting = 'children' | 'requester' | 'human' | 'tickets' | 'task' | 'timer';
+export type Awaiting = 'children' | 'requester' | 'human' | 'tickets' | 'task' | 'timer' | 'machine';
 /**
  * How an agent decides when there are options: «ask» asks the person every time; «safe» takes the
  * option it recommends except for anything irreversible or outward (the default, as it always
@@ -212,6 +212,8 @@ export type Message = {
   form: Form | null;
   /** On the answer to a form: what the person sent, checked. */
   answers: FormAnswers | null;
+  /** On a question that asks to run a command on a machine (an operator in «Pide permiso»): that command's id. */
+  approval: number | null;
   createdAt: string;
 };
 
@@ -404,7 +406,8 @@ export type AgentStats = {
  * their machine, check something physical), with a clear spec. Not a decision: those are ask_human.
  * «blocking» ones put the agent's ticket to sleep until the person closes them.
  */
-export type TaskStatus = 'open' | 'done' | 'cant' | 'cancelled';
+/** cancelled: the agent took it back; dismissed: the person discarded it. */
+export type TaskStatus = 'open' | 'done' | 'cant' | 'cancelled' | 'dismissed';
 export type TaskCommand = { run: string; where: string; expect: string };
 export type TaskSpec = {
   why: string;
@@ -424,6 +427,8 @@ export type HumanTask = TaskSpec & {
   ticketTitle: string;
   /** Set on tasks from the Chat: its agent, who gets the answer as a message. */
   chatAgent: string | null;
+  /** On tasks from the Chat: the message it was given for, whose conversation gets the answer. */
+  chatMessageId: number | null;
   agent: string;
   title: string;
   blocking: boolean;
@@ -488,8 +493,21 @@ export type Report = {
   tasks: HumanTask[];
 };
 
+/** A conversation with the Chat: its own Claude session, its own messages. */
+export type ChatConversation = {
+  id: number;
+  agent: string;
+  title: string;
+  pinned: boolean;
+  /** It has answers the person hasn't read. */
+  unread: boolean;
+  createdAt: string;
+  updatedAt: string;
+};
+
 export type ChatMessage = {
   id: number;
+  conversationId: number;
   agent: string;
   author: string;
   body: string;
@@ -499,6 +517,8 @@ export type ChatMessage = {
   /** A form the agent put on its answer (chat_form), and what the person sent on it. */
   form: Form | null;
   answers: FormAnswers | null;
+  /** Sent by an advisor (its id), with the person's permission. */
+  via: string | null;
 };
 
 export class BusError extends Error {}
@@ -599,6 +619,77 @@ CREATE TABLE IF NOT EXISTS chat (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chat_agent ON chat(agent, id);
+CREATE TABLE IF NOT EXISTS chat_conversations (
+  id INTEGER PRIMARY KEY,
+  agent TEXT NOT NULL,
+  title TEXT NOT NULL,
+  session_id TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  -- The last of the person's messages given to the agent, and the last the person has read.
+  seen_id INTEGER NOT NULL DEFAULT 0,
+  read_id INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_conversations_agent ON chat_conversations(agent, updated_at);
+CREATE TABLE IF NOT EXISTS advisor_documents (
+  advisor TEXT NOT NULL,
+  path TEXT NOT NULL,
+  conversation_id INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (advisor, path)
+);
+CREATE TABLE IF NOT EXISTS advisors (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL,
+  color TEXT NOT NULL,
+  model TEXT NOT NULL,
+  -- Asking the Chat for things: 'ask' (each one with the person's permission) or 'free'.
+  chat_mode TEXT NOT NULL DEFAULT 'ask',
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS advisor_conversations (
+  id INTEGER PRIMARY KEY,
+  advisor TEXT NOT NULL,
+  title TEXT NOT NULL,
+  session_id TEXT,
+  seen_id INTEGER NOT NULL DEFAULT 0,
+  read_id INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS advisor_conversations_advisor ON advisor_conversations(advisor, updated_at);
+CREATE TABLE IF NOT EXISTS advisor_messages (
+  id INTEGER PRIMARY KEY,
+  conversation_id INTEGER NOT NULL REFERENCES advisor_conversations(id),
+  author TEXT NOT NULL,
+  body TEXT NOT NULL,
+  steps TEXT,
+  error INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS advisor_messages_conversation ON advisor_messages(conversation_id, id);
+-- What an advisor proposes to ask the Chat (advisors.ts): pending until the person decides,
+-- or approved by its permanent permission; sent opens a Chat conversation.
+CREATE TABLE IF NOT EXISTS advisor_proposals (
+  id INTEGER PRIMARY KEY,
+  advisor TEXT NOT NULL,
+  conversation_id INTEGER NOT NULL,
+  message TEXT NOT NULL,
+  why TEXT NOT NULL,
+  status TEXT NOT NULL,
+  auto INTEGER NOT NULL DEFAULT 0,
+  -- The person changed the message before sending it.
+  edited INTEGER NOT NULL DEFAULT 0,
+  chat_conversation_id INTEGER,
+  error TEXT,
+  told INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS advisor_proposals_conversation ON advisor_proposals(conversation_id, id);
 CREATE TABLE IF NOT EXISTS schedules (
   id INTEGER PRIMARY KEY,
   template TEXT NOT NULL,
@@ -665,6 +756,41 @@ CREATE TABLE IF NOT EXISTS reports (
   seen_at TEXT
 );
 CREATE INDEX IF NOT EXISTS reports_chat ON reports(chat_message_id);
+CREATE TABLE IF NOT EXISTS machines (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  color TEXT NOT NULL,
+  host TEXT NOT NULL,
+  user TEXT,
+  role TEXT NOT NULL,
+  model TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'ask',
+  tmux INTEGER NOT NULL DEFAULT 1,
+  read_only TEXT NOT NULL DEFAULT '[]',
+  autostart INTEGER NOT NULL DEFAULT 1,
+  -- The advisors may run read-only queries on it (apart from the operator's console).
+  advisors_look INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS machine_commands (
+  id INTEGER PRIMARY KEY,
+  machine TEXT NOT NULL,
+  ticket_id INTEGER,
+  -- Who asked, when it isn't the operator: an advisor's id.
+  actor TEXT,
+  kind TEXT NOT NULL,
+  input TEXT NOT NULL,
+  why TEXT,
+  status TEXT NOT NULL,
+  output TEXT,
+  exit_code INTEGER,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS machine_commands_status ON machine_commands(status, id);
+CREATE INDEX IF NOT EXISTS machine_commands_machine ON machine_commands(machine, id);
 CREATE TABLE IF NOT EXISTS loop_turns (
   id INTEGER PRIMARY KEY,
   ticket_id INTEGER,
@@ -723,6 +849,7 @@ function toTask(r: Record<string, any>): HumanTask {
     ticketId: r.ticket_id == null ? null : Number(r.ticket_id),
     ticketTitle: r.ticket_title ?? '',
     chatAgent: r.chat_agent ?? null,
+    chatMessageId: r.chat_message_id == null ? null : Number(r.chat_message_id),
     agent: r.agent,
     title: r.title,
     // Tasks from before forms have none in their spec.
@@ -765,6 +892,35 @@ function normalizeTask(input: NewTask): { title: string; spec: TaskSpec } {
   return { title, spec: { why, steps, commands, doneWhen, giveBack: text(input.giveBack), form } };
 }
 
+/** The error of a run cut by a Foreman restart, which its ticket resumes. */
+const INTERRUPTED = 'interrumpida por un reinicio de Foreman';
+
+/** A Chat conversation's title from its first message: its first line, short. */
+function chatTitle(body: string): string {
+  const line = body.trim().split('\n')[0].replace(/^#+\s*/, '').trim() || 'Conversación';
+  return line.length > 60 ? `${line.slice(0, 57).trimEnd()}…` : line;
+}
+
+function toChatConversation(r: Record<string, any>): ChatConversation {
+  return { id: Number(r.id), agent: String(r.agent), title: String(r.title), pinned: !!r.pinned, unread: !!r.unread, createdAt: String(r.created_at), updatedAt: String(r.updated_at) };
+}
+
+function toChatMessage(r: Record<string, any>): ChatMessage {
+  return {
+    id: Number(r.id),
+    conversationId: Number(r.conversation_id),
+    agent: String(r.agent),
+    author: String(r.author),
+    body: String(r.body),
+    steps: r.steps ? JSON.parse(String(r.steps)) : [],
+    error: !!r.error,
+    at: String(r.created_at),
+    form: r.form ? JSON.parse(String(r.form)) : null,
+    answers: r.answers ? JSON.parse(String(r.answers)) : null,
+    via: r.via ? String(r.via) : null,
+  };
+}
+
 function toMessage(r: Record<string, any>): Message {
   return {
     id: r.id,
@@ -777,6 +933,7 @@ function toMessage(r: Record<string, any>): Message {
     images: r.attachments ? JSON.parse(r.attachments) : [],
     form: r.kind === 'question' && r.meta ? (JSON.parse(r.meta).form ?? null) : null,
     answers: r.kind === 'answer' && r.meta ? (JSON.parse(r.meta).answers ?? null) : null,
+    approval: r.kind === 'question' && r.meta ? (JSON.parse(r.meta).approval ?? null) : null,
     createdAt: r.created_at,
   };
 }
@@ -885,6 +1042,33 @@ export class Bus {
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
     this.migrate();
+    this.syncMachineAgents();
+  }
+
+  /**
+   * Operators (machines.ts) are agents of the crew, kept in the database: they go into
+   * config.agents, after the foreman.json's, so tickets, routing and the panel treat them as
+   * any other. Called again when they change and when the config is reloaded. One whose id an
+   * agent of the foreman.json took meanwhile is left out.
+   */
+  syncMachineAgents() {
+    const own = this.config.agents.filter((a) => !a.machine);
+    const taken = new Set(own.map((a) => a.id));
+    const rows = this.db.prepare('SELECT * FROM machines ORDER BY created_at, id').all();
+    const machines: AgentConfig[] = rows
+      .filter((r) => !taken.has(String(r.id)))
+      .map((r) => ({
+        id: String(r.id),
+        name: String(r.name),
+        description: `Operador de la máquina ${r.name} (${r.user ? `${r.user}@${r.host}` : r.host}), por SSH: es el único que trabaja en ella. Pídele lo que haya que hacer o mirar allí (logs, servicios, despliegues, mantenimiento).`,
+        cwd: this.config.root,
+        prompt: String(r.role),
+        color: String(r.color),
+        canMessage: ['*'],
+        model: String(r.model),
+        machine: String(r.id),
+      }));
+    this.config.agents = [...own, ...machines];
   }
 
   /** Columns added after a database was created. */
@@ -919,6 +1103,140 @@ export class Bus {
     const chatColumns = new Set(this.db.prepare('PRAGMA table_info(chat)').all().map((c) => c.name));
     if (!chatColumns.has('form')) this.db.exec('ALTER TABLE chat ADD COLUMN form TEXT');
     if (!chatColumns.has('answers')) this.db.exec('ALTER TABLE chat ADD COLUMN answers TEXT');
+    // A message an advisor sent to the Chat: its id (the author stays the person, who allowed it).
+    if (!chatColumns.has('via')) this.db.exec('ALTER TABLE chat ADD COLUMN via TEXT');
+    const advisorColumns = new Set(this.db.prepare('PRAGMA table_info(advisors)').all().map((c) => String(c.name)));
+    if (!advisorColumns.has('chat_mode')) this.db.exec("ALTER TABLE advisors ADD COLUMN chat_mode TEXT NOT NULL DEFAULT 'ask'");
+    if (!chatColumns.has('conversation_id')) this.migrateChatConversations();
+    else this.adoptLooseChat();
+    // The machine's user, in its own field: «root@vps» becomes user «root» and host «vps».
+    const machineColumns = new Set(this.db.prepare('PRAGMA table_info(machines)').all().map((c) => String(c.name)));
+    if (!machineColumns.has('advisors_look')) this.db.exec('ALTER TABLE machines ADD COLUMN advisors_look INTEGER NOT NULL DEFAULT 0');
+    const commandColumns = new Set(this.db.prepare('PRAGMA table_info(machine_commands)').all().map((c) => String(c.name)));
+    if (!commandColumns.has('actor')) this.db.exec('ALTER TABLE machine_commands ADD COLUMN actor TEXT');
+    if (!machineColumns.has('user')) {
+      this.db.exec('ALTER TABLE machines ADD COLUMN user TEXT');
+      for (const r of this.db.prepare("SELECT id, host FROM machines WHERE host LIKE '%@%'").all()) {
+        const host = String(r.host);
+        const at = host.lastIndexOf('@');
+        this.db.prepare('UPDATE machines SET user = ?, host = ? WHERE id = ?').run(host.slice(0, at), host.slice(at + 1), r.id);
+      }
+    }
+  }
+
+  /**
+   * Chat messages with no conversation: written by a Foreman still running the code from before
+   * conversations, after something newer (an MCP server it started) had already migrated the
+   * database. They continue that Foreman's thread: up to its next «Conversación nueva» they go on
+   * in the agent's latest conversation, after it in new ones, and its session goes to the last.
+   * Forms that thread's MCP server left under a message (chat_form) go on the answer after it.
+   */
+  private adoptLooseChat() {
+    const rows = this.db.prepare('SELECT id, agent, author, body, created_at FROM chat WHERE conversation_id IS NULL ORDER BY agent, id').all();
+    if (!rows.length) return;
+    this.tx(() => {
+      const byAgent = new Map<string, Record<string, any>[]>();
+      for (const r of rows) byAgent.set(String(r.agent), [...(byAgent.get(String(r.agent)) ?? []), r]);
+      for (const [agent, list] of byAgent) {
+        const latest = this.db.prepare('SELECT id FROM chat_conversations WHERE agent = ? ORDER BY id DESC LIMIT 1').get(agent)?.id;
+        const segments: Record<string, any>[][] = [[]];
+        for (const r of list) {
+          if (r.author === 'system' && segments.at(-1)!.some((m) => m.author !== 'system')) segments.push([]);
+          segments.at(-1)!.push(r);
+        }
+        const session = this.setting(`chatSession:${agent}`);
+        const seen = Number(this.setting(`chatSeen:${agent}`) ?? Infinity);
+        const read = Number(this.setting(`chatRead:${agent}`) ?? Infinity);
+        segments.forEach((seg, i) => {
+          const real = seg.filter((m) => m.author !== 'system');
+          if (!real.length) return;
+          const last = i === segments.length - 1;
+          const max = Number(real.at(-1)!.id);
+          let id: number;
+          // The first part continues the conversation it was in, unless it starts with a marker.
+          if (i === 0 && latest != null && seg[0].author !== 'system') id = Number(latest);
+          else {
+            const first = real.find((m) => m.author === HUMAN) ?? real[0];
+            id = Number(
+              this.db
+                .prepare('INSERT INTO chat_conversations (agent, title, created_at, updated_at) VALUES (?, ?, ?, ?)')
+                .run(agent, chatTitle(String(first.body)), String(real[0].created_at), String(real.at(-1)!.created_at)).lastInsertRowid,
+            );
+          }
+          for (const m of seg) this.db.prepare('UPDATE chat SET conversation_id = ? WHERE id = ?').run(id, Number(m.id));
+          this.db
+            .prepare('UPDATE chat_conversations SET updated_at = MAX(updated_at, ?), seen_id = MAX(seen_id, ?), read_id = MAX(read_id, ?) WHERE id = ?')
+            .run(String(real.at(-1)!.created_at), last ? Math.min(seen, max) : max, Math.min(read, max), id);
+          if (last && session) this.db.prepare('UPDATE chat_conversations SET session_id = ? WHERE id = ?').run(session, id);
+        });
+        this.db.prepare('DELETE FROM chat WHERE agent = ? AND conversation_id IS NULL').run(agent);
+      }
+      // Lost forms: on the first answer after the message they were made for, if it has none.
+      for (const f of this.db.prepare("SELECT key, value FROM settings WHERE key LIKE 'chatForm:%'").all()) {
+        const msgId = Number(String(f.key).slice('chatForm:'.length));
+        const m = Number.isInteger(msgId) ? this.chatMessage(msgId) : null;
+        if (!m) continue;
+        const answer = this.db
+          .prepare('SELECT id FROM chat WHERE conversation_id = ? AND id > ? AND author = ? AND form IS NULL AND error = 0 ORDER BY id LIMIT 1')
+          .get(m.conversationId, m.id, m.agent);
+        if (!answer) continue;
+        this.db.prepare('UPDATE chat SET form = ? WHERE id = ?').run(String(f.value), Number(answer.id));
+        this.db.prepare('DELETE FROM settings WHERE key = ?').run(String(f.key));
+      }
+    });
+  }
+
+  /**
+   * The Chat used to be one thread per agent, cut by «Conversación nueva» markers. Now each
+   * conversation is its own, with its own session: the thread is split at those markers, nothing
+   * is deleted (the markers stay, hidden). The conversation after the last marker keeps the
+   * session; the older ones are read-only memories (writing in one starts a fresh session). A copy
+   * of the database is kept beside it first.
+   */
+  private migrateChatConversations() {
+    const rows = this.db.prepare('SELECT id, agent, author, body, created_at FROM chat ORDER BY agent, id').all();
+    if (rows.length && this.config.db !== ':memory:') {
+      const copy = `${this.config.db}.antes-de-conversaciones`;
+      if (!existsSync(copy)) this.db.exec(`VACUUM INTO '${copy.replaceAll("'", "''")}'`);
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec('ALTER TABLE chat ADD COLUMN conversation_id INTEGER');
+      const byAgent = new Map<string, Record<string, any>[]>();
+      for (const r of rows) byAgent.set(String(r.agent), [...(byAgent.get(String(r.agent)) ?? []), r]);
+      const insert = this.db.prepare('INSERT INTO chat_conversations (agent, title, session_id, seen_id, read_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+      const assign = this.db.prepare('UPDATE chat SET conversation_id = ? WHERE id = ?');
+      for (const [agent, list] of byAgent) {
+        // Segments: what comes before each marker, with the marker going to the next one.
+        const segments: Record<string, any>[][] = [[]];
+        for (const r of list) {
+          if (r.author === 'system' && segments.at(-1)!.some((m) => m.author !== 'system')) segments.push([]);
+          segments.at(-1)!.push(r);
+        }
+        const seen = Number(this.setting(`chatSeen:${agent}`) ?? Infinity);
+        const read = Number(this.setting(`chatRead:${agent}`) ?? Infinity);
+        const session = this.setting(`chatSession:${agent}`);
+        segments.forEach((seg, i) => {
+          const real = seg.filter((m) => m.author !== 'system');
+          if (!real.length) return;
+          const last = i === segments.length - 1;
+          const max = Number(real.at(-1)!.id);
+          const first = real.find((m) => m.author === HUMAN) ?? real[0];
+          const id = Number(
+            insert.run(agent, chatTitle(String(first.body)), last ? session : null, last ? Math.min(seen, max) : max, Math.min(read, max), String(real[0].created_at), String(real.at(-1)!.created_at)).lastInsertRowid,
+          );
+          for (const m of seg) assign.run(id, Number(m.id));
+        });
+        // A trailing marker with nothing after it: it belongs to no conversation, and goes.
+        this.db.prepare('DELETE FROM chat WHERE agent = ? AND conversation_id IS NULL').run(agent);
+        for (const k of ['chatSeen', 'chatRead', 'chatSession', 'chatForm']) this.db.prepare('DELETE FROM settings WHERE key = ?').run(`${k}:${agent}`);
+      }
+      this.db.exec('CREATE INDEX IF NOT EXISTS chat_conversation ON chat(conversation_id, id)');
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
   }
 
   /**
@@ -1404,110 +1722,176 @@ export class Bus {
     this.setSetting('agentModels', JSON.stringify({ ...this.agentModels(), [agent]: model }));
   }
 
-  /** The chat with an agent, oldest first: the last `limit` messages. */
-  chat(agent: string, limit = 300): ChatMessage[] {
+  // ── The Chat: conversations with the first planner ───────────────────
+
+  /** Its conversations: pinned first, then by their last message. */
+  chatConversations(agent: string): ChatConversation[] {
     return this.db
-      .prepare('SELECT * FROM (SELECT * FROM chat WHERE agent = ? ORDER BY id DESC LIMIT ?) ORDER BY id')
-      .all(agent, limit)
-      .map((r) => ({
-        id: Number(r.id),
-        agent: String(r.agent),
-        author: String(r.author),
-        body: String(r.body),
-        steps: r.steps ? JSON.parse(String(r.steps)) : [],
-        error: !!r.error,
-        at: String(r.created_at),
-        form: r.form ? JSON.parse(String(r.form)) : null,
-        answers: r.answers ? JSON.parse(String(r.answers)) : null,
-      }));
+      .prepare(
+        `SELECT c.*, EXISTS (SELECT 1 FROM chat m WHERE m.conversation_id = c.id AND m.id > c.read_id AND m.author NOT IN (?, 'system')) AS unread
+         FROM chat_conversations c WHERE c.agent = ? ORDER BY c.pinned DESC, c.updated_at DESC, c.id DESC`,
+      )
+      .all(HUMAN, agent)
+      .map(toChatConversation);
   }
 
-  addChat(input: { agent: string; author: string; body: string; steps?: string[]; error?: boolean; form?: Form | null }): number {
-    if (!input.body.trim()) throw new BusError('el mensaje está vacío');
+  chatConversation(id: number): ChatConversation {
     const r = this.db
-      .prepare('INSERT INTO chat (agent, author, body, steps, error, form, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(input.agent, input.author, input.body, input.steps?.length ? JSON.stringify(input.steps) : null, input.error ? 1 : 0, input.form ? JSON.stringify(input.form) : null, now());
+      .prepare(`SELECT c.*, EXISTS (SELECT 1 FROM chat m WHERE m.conversation_id = c.id AND m.id > c.read_id AND m.author NOT IN (?, 'system')) AS unread FROM chat_conversations c WHERE c.id = ?`)
+      .get(HUMAN, id);
+    if (!r) throw new BusError(`no existe la conversación ${id}`);
+    return toChatConversation(r);
+  }
+
+  /** A new conversation, with the person's first message. Returns it. */
+  startChat(input: { agent: string; body: string; title?: string; via?: string }): ChatConversation {
+    const body = input.body?.trim();
+    if (!body) throw new BusError('el mensaje está vacío');
+    return this.tx(() => {
+      const at = now();
+      const id = Number(
+        this.db
+          .prepare('INSERT INTO chat_conversations (agent, title, created_at, updated_at) VALUES (?, ?, ?, ?)')
+          .run(input.agent, chatTitle(input.title ?? body), at, at).lastInsertRowid,
+      );
+      this.addChat({ conversationId: id, author: HUMAN, body, via: input.via });
+      return this.chatConversation(id);
+    });
+  }
+
+  /** A conversation's messages, oldest first: the last `limit`. */
+  chat(conversationId: number, limit = 300): ChatMessage[] {
+    return this.db
+      .prepare("SELECT * FROM (SELECT * FROM chat WHERE conversation_id = ? AND author != 'system' ORDER BY id DESC LIMIT ?) ORDER BY id")
+      .all(conversationId, limit)
+      .map(toChatMessage);
+  }
+
+  /** One message, wherever it is. */
+  chatMessage(id: number): ChatMessage | null {
+    const r = this.db.prepare('SELECT * FROM chat WHERE id = ?').get(id);
+    return r ? toChatMessage(r) : null;
+  }
+
+  addChat(input: { conversationId: number; author: string; body: string; steps?: string[]; error?: boolean; form?: Form | null; via?: string | null }): number {
+    if (!input.body.trim()) throw new BusError('el mensaje está vacío');
+    const c = this.chatConversation(input.conversationId);
+    const at = now();
+    const r = this.db
+      .prepare('INSERT INTO chat (agent, conversation_id, author, body, steps, error, form, via, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(c.agent, c.id, input.author, input.body, input.steps?.length ? JSON.stringify(input.steps) : null, input.error ? 1 : 0, input.form ? JSON.stringify(input.form) : null, input.via ?? null, at);
+    this.db.prepare('UPDATE chat_conversations SET updated_at = ? WHERE id = ?').run(at, c.id);
     return Number(r.lastInsertRowid);
   }
 
-  /**
-   * The Chat puts a form on the answer it is writing (chat_form). Its MCP server runs in another
-   * process, so it waits here until the answer is saved (takeChatForm). One per answer: a second
-   * replaces the first.
-   */
-  setChatForm(agent: string, form: unknown): Form {
-    const f = normalizeForm(form);
-    this.setSetting(`chatForm:${agent}`, JSON.stringify(f));
-    return f;
+  renameChat(id: number, title: string) {
+    this.chatConversation(id);
+    const t = title?.trim();
+    if (!t) throw new BusError('el título está vacío');
+    if (t.length > 80) throw new BusError('el título va en 80 caracteres como mucho');
+    this.db.prepare('UPDATE chat_conversations SET title = ? WHERE id = ?').run(t, id);
   }
 
-  takeChatForm(agent: string): Form | null {
-    const raw = this.setting(`chatForm:${agent}`);
-    if (raw === null) return null;
-    this.db.prepare('DELETE FROM settings WHERE key = ?').run(`chatForm:${agent}`);
-    return JSON.parse(raw);
+  /** Pinned ones stay at the top of the list. */
+  pinChat(id: number, pinned: boolean) {
+    this.chatConversation(id);
+    this.db.prepare('UPDATE chat_conversations SET pinned = ? WHERE id = ?').run(pinned ? 1 : 0, id);
   }
 
-  /** The person sends a Chat form: it is kept on that answer, and reaches the Chat as their message. */
-  answerChatForm(input: { agent: string; messageId: number; form: unknown; note?: string }): ChatMessage {
-    return this.tx(() => {
-      const m = this.chat(input.agent, 1000).find((x) => x.id === input.messageId);
-      if (!m?.form) throw new BusError('ese mensaje del Chat no tiene formulario');
-      if (m.answers) throw new BusError('ya enviaste ese formulario');
-      const answers = checkAnswers(m.form, input.form);
-      this.db.prepare('UPDATE chat SET answers = ? WHERE id = ?').run(JSON.stringify(answers), m.id);
-      this.addChat({ agent: input.agent, author: HUMAN, body: formatAnswers(m.form, answers, input.note ?? '') });
-      return { ...m, answers };
+  /** Deletes a conversation and its messages. Its tickets, tasks and reports stay. */
+  removeChat(id: number) {
+    this.chatConversation(id);
+    this.tx(() => {
+      this.db.prepare('DELETE FROM chat WHERE conversation_id = ?').run(id);
+      this.db.prepare('DELETE FROM chat_conversations WHERE id = ?').run(id);
     });
   }
 
   /**
-   * Deletes the conversations before the current one (everything before the last
-   * «conversación nueva»). Returns how many messages it deleted.
+   * The Chat puts a form on the answer it is writing (chat_form). Its MCP server runs in another
+   * process, so it waits here, under the message being answered, until the answer is saved
+   * (takeChatForm). One per answer: a second replaces the first.
    */
-  clearOldChat(agent: string): number {
-    const mark = this.db.prepare("SELECT MAX(id) AS id FROM chat WHERE agent = ? AND author = 'system'").get(agent)?.id;
-    if (mark == null) return 0;
-    return Number(this.db.prepare('DELETE FROM chat WHERE agent = ? AND id < ?').run(agent, Number(mark)).changes);
+  setChatForm(chatMessageId: number, form: unknown): Form {
+    const f = normalizeForm(form);
+    this.setSetting(`chatForm:${chatMessageId}`, JSON.stringify(f));
+    return f;
   }
 
-  /** The person's chat messages the agent hasn't been given yet. */
-  chatUnseen(agent: string): ChatMessage[] {
-    const seen = Number(this.setting(`chatSeen:${agent}`) ?? 0);
-    return this.chat(agent, 50).filter((m) => m.author === HUMAN && m.id > seen);
+  takeChatForm(chatMessageId: number): Form | null {
+    const raw = this.setting(`chatForm:${chatMessageId}`);
+    if (raw === null) return null;
+    this.db.prepare('DELETE FROM settings WHERE key = ?').run(`chatForm:${chatMessageId}`);
+    return JSON.parse(raw);
   }
 
-  markChatSeen(agent: string, id: number) {
-    this.setSetting(`chatSeen:${agent}`, String(id));
+  /** The person sends a Chat form: it is kept on that answer, and reaches its conversation as their message. */
+  answerChatForm(input: { messageId: number; form: unknown; note?: string }): ChatMessage {
+    return this.tx(() => {
+      const m = this.chatMessage(input.messageId);
+      if (!m?.form) throw new BusError('ese mensaje del Chat no tiene formulario');
+      if (m.answers) throw new BusError('ya enviaste ese formulario');
+      const answers = checkAnswers(m.form, input.form);
+      this.db.prepare('UPDATE chat SET answers = ? WHERE id = ?').run(JSON.stringify(answers), m.id);
+      this.addChat({ conversationId: m.conversationId, author: HUMAN, body: formatAnswers(m.form, answers, input.note ?? '') });
+      return { ...m, answers };
+    });
+  }
+
+  /** The person's messages in a conversation the agent hasn't been given yet. */
+  chatUnseen(conversationId: number): ChatMessage[] {
+    const seen = Number(this.db.prepare('SELECT seen_id FROM chat_conversations WHERE id = ?').get(conversationId)?.seen_id ?? 0);
+    return this.chat(conversationId, 50).filter((m) => m.author === HUMAN && m.id > seen);
+  }
+
+  markChatSeen(conversationId: number, id: number) {
+    this.db.prepare('UPDATE chat_conversations SET seen_id = MAX(seen_id, ?) WHERE id = ?').run(id, conversationId);
+  }
+
+  /** The agent's conversations with something of the person's it hasn't been given yet. */
+  chatPending(agent: string): number[] {
+    return this.db
+      .prepare('SELECT c.id FROM chat_conversations c WHERE c.agent = ? AND EXISTS (SELECT 1 FROM chat m WHERE m.conversation_id = c.id AND m.author = ? AND m.id > c.seen_id) ORDER BY c.id')
+      .all(agent, HUMAN)
+      .map((r) => Number(r.id));
   }
 
   /**
-   * How many of the agent's chat answers the person hasn't read. The first time (before this
-   * existed) everything counts as read.
+   * Conversations whose answer was cut by a restart: the person's last messages were given to the
+   * agent and nothing came back. They are marked as not given, so the Chat answers them again.
+   * Returns how many.
    */
-  chatUnread(agent: string): number {
-    const read = this.setting(`chatRead:${agent}`);
-    if (read === null) {
-      this.markChatRead(agent);
-      return 0;
+  chatReopenInterrupted(agent: string): number {
+    let n = 0;
+    for (const c of this.db.prepare('SELECT id, seen_id FROM chat_conversations WHERE agent = ?').all(agent)) {
+      const last = this.db.prepare("SELECT id, author FROM chat WHERE conversation_id = ? AND author != 'system' ORDER BY id DESC LIMIT 1").get(Number(c.id));
+      if (!last || last.author !== HUMAN || Number(last.id) > Number(c.seen_id)) continue;
+      const answered = Number(this.db.prepare("SELECT MAX(id) AS id FROM chat WHERE conversation_id = ? AND author NOT IN (?, 'system')").get(Number(c.id), HUMAN)?.id ?? 0);
+      this.db.prepare('UPDATE chat_conversations SET seen_id = ? WHERE id = ?').run(answered, Number(c.id));
+      n++;
     }
-    return Number(this.db.prepare("SELECT COUNT(*) AS n FROM chat WHERE agent = ? AND id > ? AND author NOT IN (?, 'system')").get(agent, Number(read), HUMAN)?.n ?? 0);
+    return n;
   }
 
-  /** The person has read the chat up to now. */
-  markChatRead(agent: string) {
-    const last = Number(this.db.prepare('SELECT MAX(id) AS id FROM chat WHERE agent = ?').get(agent)?.id ?? 0);
-    this.setSetting(`chatRead:${agent}`, String(last));
+  /** How many conversations have answers the person hasn't read. */
+  chatUnread(agent: string): number {
+    return this.chatConversations(agent).filter((c) => c.unread).length;
   }
 
-  /** The Claude session the chat resumes, so the agent remembers the conversation. */
-  chatSession(agent: string): string | null {
-    return this.setting(`chatSession:${agent}`);
+  /** The person has read a conversation up to now. */
+  markChatRead(conversationId: number) {
+    const last = Number(this.db.prepare('SELECT MAX(id) AS id FROM chat WHERE conversation_id = ?').get(conversationId)?.id ?? 0);
+    this.db.prepare('UPDATE chat_conversations SET read_id = MAX(read_id, ?) WHERE id = ?').run(last, conversationId);
   }
 
-  setChatSession(agent: string, sessionId: string | null) {
-    if (sessionId) this.setSetting(`chatSession:${agent}`, sessionId);
-    else this.db.prepare('DELETE FROM settings WHERE key = ?').run(`chatSession:${agent}`);
+  /** The Claude session a conversation resumes, so the agent remembers it. */
+  chatSession(conversationId: number): string | null {
+    const v = this.db.prepare('SELECT session_id FROM chat_conversations WHERE id = ?').get(conversationId)?.session_id;
+    return v == null ? null : String(v);
+  }
+
+  setChatSession(conversationId: number, sessionId: string | null) {
+    this.db.prepare('UPDATE chat_conversations SET session_id = ? WHERE id = ?').run(sessionId, conversationId);
   }
 
   private setting(key: string): string | null {
@@ -2445,12 +2829,21 @@ export class Bus {
   comment(input: { author: string; ticketId: number; body: string; images?: string[] }): Message[] {
     return this.tx(() => {
       const t = this.ticket(input.ticketId);
-      if (input.author !== HUMAN && input.author !== t.owner && input.author !== t.from)
+      const planner = this.config.planners.includes(input.author);
+      if (input.author !== HUMAN && input.author !== t.owner && input.author !== t.from && !planner)
         throw new BusError(`solo «${t.owner}» y «${t.from}» pueden escribir en el ticket #${t.id}`);
-      const answering = t.awaiting === 'requester' && input.author === t.from;
+      // A ticket stuck because its agent stopped without closing or asking (the system's «Responde
+      // para que siga»): its requester or a planner can send it on, as the person would. A question
+      // the agent asked the person (ask_human) stays hers.
+      const unsticks =
+        input.author !== HUMAN && input.author !== t.owner && (planner || input.author === t.from) &&
+        t.status === 'waiting' && t.awaiting === 'human' && this.messages(t.id).reverse().find((m) => m.kind === 'question')?.author === 'system';
+      const answering = unsticks || (t.awaiting === 'requester' && input.author === t.from);
       const images = input.images?.length ? this.copyRepoImages(t.id, input.images) : undefined;
       this.addMessage(t.id, input.author, answering ? 'answer' : 'note', input.body, undefined, undefined, images);
-      if (input.author !== t.owner) this.wake(t);
+      // Not resetting runs_since_human: agents sending each other on can't loop for ever.
+      if (unsticks) this.update(t.id, t.sessionId ? { status: 'doing', wake: 1, awaiting: null, check_backs: 0 } : { status: 'backlog', wake: 0, awaiting: null, check_backs: 0 });
+      else if (input.author !== t.owner) this.wake(t);
       return this.messages(t.id);
     });
   }
@@ -2465,6 +2858,28 @@ export class Bus {
       const images = input.images?.length ? this.copyRepoImages(t.id, input.images) : undefined;
       this.addMessage(t.id, input.agent, 'question', input.question, form ? undefined : input.options, form ? { form } : undefined, images);
       this.update(t.id, { status: 'waiting', awaiting: 'human', wake: 0 });
+    });
+  }
+
+  /**
+   * An operator in «Pide permiso» asks to run a command: a question with «Ejecutar» and «No
+   * ejecutar», tied to the command, which waits as «pending» until the person answers (see answer).
+   */
+  askApproval(input: { agent: string; ticketId: number; commandId: number; question: string }) {
+    this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      this.assertOwner(t, input.agent);
+      this.addMessage(t.id, input.agent, 'question', input.question, ['Ejecutar', 'No ejecutar'], { approval: input.commandId });
+      this.update(t.id, { status: 'waiting', awaiting: 'human', wake: 0 });
+    });
+  }
+
+  /** A command the person approved has finished: what it printed goes on the ticket, and its operator wakes. */
+  machineCommandDone(ticketId: number, body: string) {
+    this.tx(() => {
+      const t = this.ticket(ticketId);
+      this.addMessage(t.id, 'system', 'note', body);
+      if (t.status === 'doing' && t.awaiting === 'machine') this.update(t.id, { wake: 1, awaiting: null });
     });
   }
 
@@ -3049,7 +3464,10 @@ export class Bus {
 
   /** What the person did on a Chat task reaches the Chat as their message, and it answers. */
   private tellChat(task: HumanTask, body: string) {
-    this.addChat({ agent: task.chatAgent!, author: HUMAN, body });
+    // In the conversation it came from; if that one was deleted, in a new one.
+    const from = task.chatMessageId ? this.chatMessage(task.chatMessageId) : null;
+    if (from) this.addChat({ conversationId: from.conversationId, author: HUMAN, body });
+    else this.startChat({ agent: task.chatAgent!, body, title: `Tarea T${task.id}: ${task.title}` });
   }
 
   /** «Necesito más información»: the question goes to the task's chat and wakes whoever gave it. */
@@ -3072,12 +3490,56 @@ export class Bus {
     });
   }
 
+  /**
+   * The person hands an open task to the Chat («Trasladar a…»): they don't know what to do with it.
+   * Notes it in the task's thread and returns what to send to the Chat as their message: the task
+   * whole, where it came from, and what to look into. The task stays open; the Chat can answer in
+   * it (task_reply), take it back (task_cancel) or sort it out on the board.
+   */
+  handOverTask(input: { taskId: number; to: string; body?: string }): string {
+    return this.tx(() => {
+      const t = this.task(input.taskId);
+      if (t.status !== 'open') throw new BusError(`la tarea T${t.id} ya está cerrada`);
+      const note = input.body?.trim() ?? '';
+      const to = this.config.agents.find((a) => a.id === input.to)?.name ?? input.to;
+      const from = this.config.agents.find((a) => a.id === t.agent)?.name ?? t.agent;
+      this.addTaskMessage(t.id, HUMAN, 'note', `Se la he pasado a ${to} para que mire qué hay que hacer.${note ? `\n\n${note}` : ''}`);
+      const ticket = t.ticketId === null ? null : this.ticket(t.ticketId);
+      const where = ticket
+        ? `el ticket #${ticket.id} «${ticket.title}» (ahora ${({ backlog: 'en cola', doing: 'en curso', waiting: 'esperando una respuesta', done: 'cerrado' } as Record<string, string>)[ticket.status] ?? ticket.status})`
+        : 'el Chat';
+      const lines = [
+        `Te paso la tarea T${t.id} «${t.title}», que me puso ${from} desde ${where}${t.blocking ? ' y que lo tiene parado' : ''}. No sé bien qué hacer con ella.`,
+        ...(note ? ['', note] : []),
+        '',
+        'Mira en qué está el ticket y dime, en claro:',
+        '- si sigue haciendo falta; si no, retírala con task_cancel;',
+        '- si la puede hacer un agente en vez de mí; si es así, organízalo;',
+        '- y si de verdad me toca a mí, qué tengo que hacer y por qué, sin dar nada por sabido. Si hace falta, reescríbela con task_reply (con los pasos enteros) para que me quede en la tarea.',
+        '',
+        `**La tarea T${t.id}**`,
+        '',
+        `Por qué: ${t.why}`,
+        '',
+        'Pasos:',
+        ...t.steps.map((x, i) => `${i + 1}. ${x}`),
+        ...t.commands.map((c) => `\nComando${c.where ? ` (en ${c.where})` : ''}:\n\`\`\`\n${c.run}\n\`\`\``),
+        '',
+        `Está hecha cuando: ${t.doneWhen}`,
+        ...(t.giveBack ? [`Hay que devolverle: ${t.giveBack}`] : []),
+        ...this.taskMessages(t.id).filter((m) => m.kind === 'question' || m.kind === 'answer').map((m) => `\n${m.author === HUMAN ? 'Yo' : (this.config.agents.find((a) => a.id === m.author)?.name ?? m.author)}: ${m.body}`),
+      ];
+      return lines.join('\n');
+    });
+  }
+
   /** The agent answers in a task's chat (whoever gave it, or the ticket's owner now). */
   replyToTask(input: { agent: string; taskId: number; body: string }): HumanTask {
     return this.tx(() => {
       const task = this.task(input.taskId);
       const owner = task.ticketId === null ? task.agent : this.ticket(task.ticketId).owner;
-      if (input.agent !== task.agent && input.agent !== owner) throw new BusError(`la tarea T${task.id} es de «${task.agent}», no tuya`);
+      // A planner may too: the person hands tasks to the Chat («Trasladar a…»).
+      if (input.agent !== task.agent && input.agent !== owner && !this.config.planners.includes(input.agent)) throw new BusError(`la tarea T${task.id} es de «${task.agent}», no tuya`);
       const body = input.body?.trim();
       if (!body) throw new BusError('el mensaje está vacío');
       this.addTaskMessage(task.id, input.agent, 'answer', body);
@@ -3091,7 +3553,8 @@ export class Bus {
     return this.tx(() => {
       const task = this.task(input.taskId);
       const owner = task.ticketId === null ? task.agent : this.ticket(task.ticketId).owner;
-      if (input.agent !== task.agent && input.agent !== owner) throw new BusError(`la tarea T${task.id} es de «${task.agent}», no tuya`);
+      // A planner may too: the person hands tasks to the Chat («Trasladar a…»).
+      if (input.agent !== task.agent && input.agent !== owner && !this.config.planners.includes(input.agent)) throw new BusError(`la tarea T${task.id} es de «${task.agent}», no tuya`);
       if (task.status !== 'open') throw new BusError(`la tarea T${task.id} ya está cerrada`);
       const reason = input.reason?.trim();
       if (!reason) throw new BusError('falta «reason»: por qué ya no hace falta');
@@ -3152,6 +3615,34 @@ export class Bus {
     });
   }
 
+  /**
+   * The person discards a task: they won't do it, and needn't say why. Its agent hears it on its
+   * ticket; a ticket waiting on it goes on without it, like when it's done. The Chat isn't told:
+   * that would start a run just to hear «vale».
+   */
+  dismissTask(input: { taskId: number; body?: string }): HumanTask {
+    return this.tx(() => {
+      const task = this.task(input.taskId);
+      if (task.status !== 'open') throw new BusError(`la tarea T${task.id} ya está cerrada`);
+      const body = input.body?.trim() ?? '';
+      this.db.prepare("UPDATE human_tasks SET status = 'dismissed', resolution = ?, asking = 0, resolved_at = ?, updated_at = ? WHERE id = ?").run(body || null, now(), now(), task.id);
+      this.addTaskMessage(task.id, HUMAN, 'answer', `Descartada.${body ? `\n\n${body}` : ''}`);
+      if (task.ticketId === null) return this.task(task.id);
+      const t = this.ticket(task.ticketId);
+      if (t.status === 'done') return this.task(task.id);
+      this.addMessage(
+        t.id,
+        HUMAN,
+        'answer',
+        `He descartado la tarea T${task.id} «${task.title}»: no la voy a hacer.${body ? `\n\n${body}` : ''}\n\nSigue sin ella. Si sin ella no se puede, pregúntame con ask_human o cierra el ticket como failed; no me la vuelvas a poner igual.`,
+      );
+      this.update(t.id, { runs_since_human: 0 });
+      if (task.blocking && t.status === 'doing' && t.awaiting === 'task' && !this.blockingTasks(t.id))
+        this.update(t.id, t.waitFor.length ? { awaiting: 'tickets' } : this.openChildren(t.id) ? { awaiting: 'children' } : { wake: 1, awaiting: null });
+      return this.task(task.id);
+    });
+  }
+
   // ── Human-only writes ────────────────────────────────────────────────
 
   /** With `form`, the answers to the form of the question it waits on; `body` is then an optional note. */
@@ -3159,6 +3650,21 @@ export class Bus {
     this.tx(() => {
       const t = this.ticket(input.ticketId);
       if (t.status !== 'waiting') throw new BusError(`el ticket #${t.id} no está esperando respuesta`);
+      // An operator asked to run a command: «Ejecutar» runs it, and the ticket waits for it to
+      // finish (Foreman wakes the operator with what it printed). Anything else turns it down.
+      const asked = this.messages(t.id).reverse().find((m) => m.kind === 'question');
+      if (asked?.approval && input.form === undefined) {
+        const command = this.db.prepare("SELECT id, status FROM machine_commands WHERE id = ?").get(asked.approval);
+        if (command?.status === 'pending') {
+          const yes = /^\s*ejecutar\b/i.test(input.body);
+          this.db.prepare('UPDATE machine_commands SET status = ? WHERE id = ?').run(yes ? 'approved' : 'rejected', asked.approval);
+          if (yes) {
+            this.addMessage(t.id, HUMAN, 'answer', input.body.trim() || 'Ejecutar');
+            this.update(t.id, { status: 'doing', awaiting: 'machine', wake: 0, runs_since_human: 0, check_backs: 0 });
+            return;
+          }
+        }
+      }
       if (input.form !== undefined) {
         const question = this.messages(t.id).reverse().find((m) => m.kind === 'question');
         if (!question?.form) throw new BusError(`el ticket #${t.id} no espera un formulario`);
@@ -3300,7 +3806,7 @@ export class Bus {
       // The agent should leave the ticket closed, waiting on someone, or with new input to read.
       // If it just stopped, the human decides what happens next.
       const t = this.ticket(run.ticketId);
-      if (t.status !== 'doing' || t.wake || t.awaiting === 'requester') return;
+      if (t.status !== 'doing' || t.wake || t.awaiting === 'requester' || t.awaiting === 'machine') return;
       if (this.openChildren(t.id) > 0) return this.update(t.id, { awaiting: 'children' });
       if (t.waitFor.length) return this.update(t.id, { awaiting: 'tickets' });
       if (this.blockingTasks(t.id)) return this.update(t.id, { awaiting: 'task' });
@@ -3450,10 +3956,39 @@ export class Bus {
     this.db.prepare('UPDATE tickets SET session_id = NULL WHERE id = ?').run(ticketId);
   }
 
-  /** Runs left `running` by a dispatcher that died. Their tickets go back to the human. */
+  /** The session of a run in progress, as soon as Claude Code says it (see recoverOrphanRuns). */
+  noteRunSession(runId: number, sessionId: string) {
+    this.db.prepare("UPDATE runs SET session_id = ? WHERE id = ? AND status = 'running'").run(sessionId, runId);
+  }
+
+  /**
+   * Runs left `running` by a Foreman that stopped (a restart). Claude Code keeps a session's
+   * transcript as it goes, so the ticket wakes in the same session and carries on, told to check
+   * what was cut half-way. Back to the person instead: a deploy (resuming one by itself would be
+   * risky), a ticket with no session to resume, or one whose last run was cut like this too (so a
+   * run that brings Foreman down can't loop).
+   */
   recoverOrphanRuns() {
     for (const r of this.db.prepare("SELECT * FROM runs WHERE status = 'running'").all().map(toRun)) {
-      this.finishRun(r.id, { status: 'error', error: 'el dispatcher se detuvo durante la ejecución' });
+      const t = this.ticketOrNull(r.ticketId);
+      const session = r.sessionId ?? t?.sessionId ?? null;
+      const before = this.db.prepare("SELECT error FROM runs WHERE ticket_id = ? AND id < ? AND status != 'running' ORDER BY id DESC LIMIT 1").get(r.ticketId, r.id);
+      const again = String(before?.error ?? '') === INTERRUPTED;
+      if (!t || t.deploy || !session || t.status !== 'doing' || t.owner !== r.agent || again) {
+        this.finishRun(r.id, { status: 'error', sessionId: session, error: again ? `${INTERRUPTED} otra vez` : 'el dispatcher se detuvo durante la ejecución' });
+        continue;
+      }
+      this.tx(() => {
+        this.db.prepare("UPDATE runs SET status = 'cancelled', ended_at = ?, session_id = ?, error = ? WHERE id = ?").run(now(), session, INTERRUPTED, r.id);
+        this.addMessage(
+          t.id,
+          'system',
+          'note',
+          'Foreman se reinició en mitad de tu ejecución. Sigue donde lo dejaste, en la misma sesión. Lo último que hacías puede haberse cortado a medias ' +
+            '(un comando, una edición, algo que lanzaste): compruébalo antes de seguir.',
+        );
+        this.update(t.id, { session_id: session, wake: 1, awaiting: null });
+      });
     }
   }
 }

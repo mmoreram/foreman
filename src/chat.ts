@@ -1,11 +1,11 @@
+import { sshBans } from './machines.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createWriteStream, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { BusError, type Bus, type ChatMessage } from './bus.ts';
+import { BusError, type Bus, type ChatConversation, type ChatMessage } from './bus.ts';
 import { HUMAN, type AgentConfig, type Config } from './config.ts';
 import { describeTool, killTree, mcpSetup, runEnv, runError, todoRule } from './dispatcher.ts';
-
-export type ChatStatus = { agent: string; startedAt: string; steps: string[] } | null;
+import { SUBAGENT_STEP, subagentArgs } from './subagents.ts';
 
 const CHAT_PROTOCOL = `
 ## Cómo trabajas aquí: el chat del panel
@@ -18,7 +18,10 @@ Ahora no estás en un ticket: la persona te escribe directamente desde Foreman B
 - Aquí no uses complete, ask_human ni ask_requester: si necesitas una decisión o un dato de la persona, pregúntaselo en tu respuesta y termina el turno.
 - Si necesitas varios datos de la persona a la vez, o que elija entre opciones conocidas (fechas, cantidades, una de varias alternativas, los datos para dar de alta algo), añade un formulario a tu respuesta con chat_form: le sale debajo y te llega con las respuestas campo a campo. Para una sola pregunta, pregúntala sin más. Nunca pidas secretos en un formulario.
 - Si necesitas que la persona haga algo ella misma (iniciar sesión, ejecutar un comando en su máquina, crear una clave, pagar), ponle una tarea con task_for_human, sin ticket_id: le sale en Mis tareas con los pasos y los comandos exactos. Díselo en tu respuesta. Cuando la cierre (o te pida más información, o no pueda), te llega como un mensaje suyo aquí: si pide información, respóndele con task_reply. Nunca le pidas que te pegue secretos.
-- Si te pide un botón en la barra de arriba del panel para hacer algo con un clic (recargar el servidor local, regenerar algo), ponlo con set_button (mira antes list_buttons). Prueba tú el comando antes de proponerlo, y dile que le sale en la barra sin aprobar: lo aprueba ella viendo el comando exacto. Si te dice que un botón falla, list_buttons te da el final de su salida.
+- Subagentes (herramienta Agent): antes de cada task_for_human, pásale el borrador al «revisor-de-tareas» y arréglala si dice REESCRIBIR. Para preguntas sobre el código, el «explorador»; para investigar en la web, el «investigador» (varios a la vez si son preguntas distintas). Así no llenas esta conversación.
+- Si te traslada una tarea de otro agente («Te paso la tarea T…»), no sabe qué hacer con ella: mira el ticket (get_ticket) y díselo claro. Puedes responder en la tarea con task_reply (con los pasos enteros si cambian) o retirarla con task_cancel si ya no hace falta.
+- Si un ticket está parado porque su agente terminó sin cerrarlo ni pedir nada, tu reply en ese ticket le hace seguir, como si respondiera la persona: dile qué hacer. Lo que un agente le preguntó a la persona con ask_human solo lo responde ella.
+- Si te pide un botón en la barra de arriba del panel para hacer algo con un clic (recargar el servidor local, regenerar algo), ponlo con set_button (mira antes list_buttons). Prueba tú el comando antes de proponerlo, y dile que le sale en el menú Comandos de la barra, sin aprobar: lo aprueba ella viendo el comando exacto. Si te dice que un botón falla, list_buttons te da el final de su salida.
 - Antes de cualquier cosa irreversible o hacia fuera (deploy, publicar, borrar datos, git push), pregunta. Nunca despliegas.
 - Otros agentes trabajan en el mismo repositorio a la vez: toca solo lo que te pidan.
 `;
@@ -26,15 +29,17 @@ Ahora no estás en un ticket: la persona te escribe directamente desde Foreman B
 /** How many steps of a reply are kept to show under it. */
 const MAX_STEPS = 200;
 
+/** A conversation answering right now. */
+export type ChatRun = { conversationId: number; agent: string; startedAt: string; steps: string[] };
+
 /**
- * The person's direct chat with the orchestrator. Each message (or several sent while the agent
- * was busy) is one headless Claude Code turn that resumes the chat's session, so the agent keeps
- * the conversation. It runs beside the dispatcher: the person is waiting, so neither the pause
- * nor the concurrency limit hold it.
+ * The person's direct chat with the orchestrator, in conversations. Each message (or several
+ * sent while it was busy) is one headless Claude Code turn that resumes its conversation's
+ * session, so the agent remembers it. Different conversations answer at the same time. It runs
+ * beside the dispatcher: the person is waiting, so neither the pause nor the run limit hold it.
  */
 export class Chat {
-  private child: ChildProcess | null = null;
-  private current: ChatStatus = null;
+  private runs = new Map<number, { child: ChildProcess; run: ChatRun }>();
   private stopped = false;
 
   private bus: Bus;
@@ -57,72 +62,96 @@ export class Chat {
     return this.config.agents.find((a) => a.id === id) ?? null;
   }
 
-  status(): ChatStatus {
-    return this.current;
-  }
-
-  messages(): ChatMessage[] {
-    const agent = this.agent();
-    return agent ? this.bus.chat(agent.id) : [];
-  }
-
-  /** Something reached the Chat from outside it (a task the person closed): answer it. */
-  poke() {
-    this.onChange();
-    this.pump();
-  }
-
-  send(body: string) {
+  private need(): AgentConfig {
     const agent = this.agent();
     if (!agent) throw new BusError('no hay agente planificador para el chat');
-    this.bus.addChat({ agent: agent.id, author: HUMAN, body: body.trim() });
-    this.onChange();
-    this.pump();
+    return agent;
   }
 
-  /** Forgets the session: the next message starts a conversation from scratch. */
-  reset() {
+  running(): ChatRun[] {
+    return [...this.runs.values()].map((r) => r.run);
+  }
+
+  status(conversationId: number): ChatRun | null {
+    return this.runs.get(conversationId)?.run ?? null;
+  }
+
+  conversations(): (ChatConversation & { running: boolean })[] {
     const agent = this.agent();
-    if (!agent) return;
-    this.cancel();
-    this.bus.setChatSession(agent.id, null);
-    const last = this.bus.chat(agent.id, 1)[0];
-    if (last) this.bus.markChatSeen(agent.id, last.id);
-    this.bus.addChat({ agent: agent.id, author: 'system', body: 'Conversación nueva' });
-    this.onChange();
+    return agent ? this.bus.chatConversations(agent.id).map((c) => ({ ...c, running: this.runs.has(c.id) })) : [];
   }
 
-  /** Deletes the conversations before the current one. */
-  clearOld(): number {
+  /** A conversation, its messages and whether it is answering. */
+  view(conversationId: number) {
+    return { conversation: this.bus.chatConversation(conversationId), messages: this.bus.chat(conversationId), running: this.status(conversationId) };
+  }
+
+  /** Something reached the Chat from outside (a task the person closed, a form): answer it. */
+  poke() {
+    this.onChange();
     const agent = this.agent();
-    if (!agent) return 0;
-    const n = this.bus.clearOldChat(agent.id);
-    this.onChange();
-    return n;
+    if (agent) for (const id of this.bus.chatPending(agent.id)) this.pump(id);
   }
 
-  cancel() {
-    if (this.child) killTree(this.child);
+  /** A new conversation, starting with this message. */
+  start(body: string, title?: string, via?: string): ChatConversation {
+    const c = this.bus.startChat({ agent: this.need().id, body, title, via });
+    this.onChange();
+    this.pump(c.id);
+    return c;
+  }
+
+  send(conversationId: number, body: string) {
+    this.bus.addChat({ conversationId, author: HUMAN, body: body.trim() });
+    this.onChange();
+    this.pump(conversationId);
+  }
+
+  cancel(conversationId: number) {
+    const r = this.runs.get(conversationId);
+    if (r) killTree(r.child);
+  }
+
+  remove(conversationId: number) {
+    this.cancel(conversationId);
+    this.bus.removeChat(conversationId);
+    this.onChange();
   }
 
   stop() {
     this.stopped = true;
-    this.cancel();
+    for (const r of this.runs.values()) killTree(r.child);
   }
 
-  private pump() {
-    if (this.child || this.stopped) return;
+  /** Holding: no new answers start (Foreman is about to restart); what's sent waits. */
+  hold = false;
+
+  /** At start: answers again what a restart cut, and whatever was left waiting. */
+  resume() {
     const agent = this.agent();
     if (!agent) return;
-    const unseen = this.bus.chatUnseen(agent.id);
-    if (!unseen.length) return;
-    this.bus.markChatSeen(agent.id, unseen[unseen.length - 1].id);
-    this.run(agent, unseen);
+    this.bus.chatReopenInterrupted(agent.id);
+    this.poke();
   }
 
-  private run(agent: AgentConfig, unseen: ChatMessage[]) {
+  private pump(conversationId: number) {
+    if (this.runs.has(conversationId) || this.stopped || this.hold) return;
+    const agent = this.agent();
+    if (!agent) return;
+    let unseen: ChatMessage[];
+    try {
+      unseen = this.bus.chatUnseen(conversationId);
+    } catch {
+      return;
+    }
+    if (!unseen.length) return;
+    this.bus.markChatSeen(conversationId, unseen[unseen.length - 1].id);
+    this.run(agent, conversationId, unseen);
+  }
+
+  private run(agent: AgentConfig, conversationId: number, unseen: ChatMessage[]) {
     const { defaults, limits } = this.config;
-    const session = this.bus.chatSession(agent.id);
+    const session = this.bus.chatSession(conversationId);
     // The tickets it opens for these messages go into the report of the last one.
     const chatMessage = unseen[unseen.length - 1].id;
     const mcp = mcpSetup(this.config, agent, this.mcpCommand, { FOREMAN_AGENT: agent.id, FOREMAN_CHAT_MESSAGE: String(chatMessage) });
@@ -132,13 +161,15 @@ export class Chat {
       ...(defaults.disallowedTools ?? []),
       ...(agent.disallowedTools ?? []),
       tool('complete'), tool('ask_human'), tool('ask_requester'),
+      // In a project with machines, only their operators get to them.
+      ...(this.config.agents.some((a) => a.machine) ? sshBans() : []),
     ];
     const model = this.bus.agentModel(agent.id);
     const args = [
       '-p',
       '--output-format', 'stream-json',
       '--verbose',
-      '--name', `foreman chat ${agent.id}`,
+      '--name', `foreman chat ${agent.id} ${conversationId}`,
       '--append-system-prompt', `# Tu rol: ${agent.name} (agente «${agent.id}»)\n\n${agent.prompt}\n${CHAT_PROTOCOL}\n- ${todoRule(this.config)}\n`,
       '--mcp-config', mcp.mcpConfig,
       '--strict-mcp-config',
@@ -147,16 +178,15 @@ export class Chat {
       '--max-budget-usd', String(limits.maxBudgetPerRunUsd),
       '--allowedTools', ...allowed,
       '--disallowedTools', ...disallowed,
+      ...subagentArgs(this.config, 'chat'),
       '--model', model,
       ...(session ? ['--resume', session] : []),
     ];
-    // A form left by an answer that never got saved isn't this one's.
-    this.bus.takeChatForm(agent.id);
     const startedAt = new Date().toISOString();
-    const logPath = join(dirname(this.config.db), 'logs', `chat-${agent.id}-${startedAt.replace(/[:.]/g, '-')}.log`);
+    const logPath = join(dirname(this.config.db), 'logs', `chat-${agent.id}-${conversationId}-${startedAt.replace(/[:.]/g, '-')}.log`);
     mkdirSync(dirname(logPath), { recursive: true });
     const log = createWriteStream(logPath);
-    log.write(`# chat · ${agent.id} · ${startedAt}\n\n`);
+    log.write(`# chat · ${agent.id} · conversación ${conversationId} · ${startedAt}\n\n`);
 
     const child = spawn(this.config.claudeBin, args, {
       cwd: agent.cwd,
@@ -169,11 +199,10 @@ export class Chat {
     // A claude that exits before reading its prompt must not take the server down with it.
     child.stdin!.on('error', () => {});
     child.stdin!.end(prompt);
-    this.child = child;
     const steps: string[] = [];
     // Paths relative to the repo, as the person thinks of them.
     const root = this.config.root.endsWith('/') ? this.config.root : `${this.config.root}/`;
-    this.current = { agent: agent.id, startedAt, steps };
+    this.runs.set(conversationId, { child, run: { conversationId, agent: agent.id, startedAt, steps } });
     this.onChange();
 
     let out: any = null;
@@ -198,7 +227,7 @@ export class Chat {
       if (event.type === 'rate_limit_event') this.bus.setQuota(event.rate_limit_info);
       for (const part of event.type === 'assistant' && Array.isArray(event.message?.content) ? event.message.content : []) {
         if (part.type !== 'tool_use' || steps.length >= MAX_STEPS) continue;
-        steps.push(describeTool(part.name, part.input).replaceAll(root, ''));
+        steps.push((event.parent_tool_use_id ? SUBAGENT_STEP : '') + describeTool(part.name, part.input).replaceAll(root, ''));
         this.onChange();
       }
     };
@@ -226,26 +255,33 @@ export class Chat {
       if (settled) killTree(child, 'SIGKILL');
       log.end();
       onLine(pending);
-      this.child = null;
-      this.current = null;
+      this.runs.delete(conversationId);
       this.bus.endChatTurn(chatMessage);
+      const form = this.bus.takeChatForm(chatMessage);
+      // Deleted while it answered: nothing to save it in.
+      let exists = true;
+      try {
+        this.bus.chatConversation(conversationId);
+      } catch {
+        exists = false;
+      }
       const ok = !cut && (code === 0 || settled) && out && !out.is_error && typeof out.result === 'string';
-      // A resumed session that fails may be gone: the next message starts afresh. A cut one is
-      // fine, its transcript is saved as it goes.
       const killed = !spawnError && code === null;
-      if (ok || killed || !session) {
-        if (sessionId) this.bus.setChatSession(agent.id, sessionId);
-      } else this.bus.setChatSession(agent.id, null);
-      const form = this.bus.takeChatForm(agent.id);
-      const error = cut ?? spawnError?.message ?? (killed ? 'Respuesta cancelada.' : runError(out?.result || stderr.trim().slice(-1000) || `código de salida ${code}`));
-      if (!this.stopped)
+      if (exists && !this.stopped) {
+        // A resumed session that fails may be gone: the next message starts afresh. A cut one is
+        // fine, its transcript is saved as it goes.
+        if (ok || killed || !session) {
+          if (sessionId) this.bus.setChatSession(conversationId, sessionId);
+        } else this.bus.setChatSession(conversationId, null);
+        const error = cut ?? spawnError?.message ?? (killed ? 'Respuesta cancelada.' : runError(out?.result || stderr.trim().slice(-1000) || `código de salida ${code}`));
         this.bus.addChat(
           ok && out.result.trim()
-            ? { agent: agent.id, author: agent.id, body: out.result, steps, form }
-            : { agent: agent.id, author: agent.id, body: ok ? '(sin respuesta)' : error, steps, error: !ok },
+            ? { conversationId, author: agent.id, body: out.result, steps, form }
+            : { conversationId, author: agent.id, body: ok ? '(sin respuesta)' : error, steps, error: !ok },
         );
+      }
       this.onChange();
-      this.pump();
+      if (exists) this.pump(conversationId);
     };
     child.on('error', (e) => finish(null, e));
     child.on('close', (code) => finish(code));

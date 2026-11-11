@@ -6,6 +6,8 @@ import { DEPLOY_FIX_STEPS, DEPLOY_STEPS, DEPLOY_TARGETS, type Bus, type Decision
 import { agentMcpServers, type AgentConfig, type Config } from './config.ts';
 import { messageText, ticketText } from './format.ts';
 import { LOOP_CHECK_MS } from './loop.ts';
+import { SUBAGENT_STEP, subagentArgs } from './subagents.ts';
+import { MachineStore, OPERATOR_BANS, OPERATOR_TOOLS, operatorProtocol, readSecret, sshBans } from './machines.ts';
 
 /** The bus's contract for agents, the same for every project. */
 const CONTRACT = resolve(dirname(fileURLToPath(import.meta.url)), '../docs/contract.md');
@@ -49,6 +51,10 @@ Reglas:
 4. ${DECISION_RULE[mode]} Para que apruebe algo que se ve (una imagen, un diseño, un post), adjúntalo con «images» y da las opciones con «options».
 5. Otros agentes trabajan en el mismo repositorio. Toca solo lo que el ticket necesita.
 6. La memoria del proyecto puede estar escrita desde el punto de vista de otro agente. Tu rol es el que se describe aquí.
+7. Subagentes (herramienta Agent, con su subagent_type): encargos que vuelven en esta misma ejecución, sin salir al tablero. Para trabajo de otro rol, algo que la persona tenga que ver o algo que haya que esperar, sigue siendo un ticket.
+   - Antes de cada task_for_human, pásale el borrador entero al «revisor-de-tareas». Si dice REESCRIBIR, arréglala con lo que diga y entonces ponla.
+   - Antes de complete, si has cambiado algo, pásale al «verificador» lo que pide el ticket y los ficheros que has tocado. Si dice NO CUMPLE, arréglalo y vuelve a pasárselo; si no puedes, cierra contándolo. Pon su veredicto en «verified».
+   - Para orientarte en una parte del código que no conoces, pregúntale al «explorador» en vez de leer muchos ficheros.
 `;
 }
 
@@ -87,12 +93,32 @@ const DECISION_RULE: Record<DecisionMode, string> = {
     'Pregunta con ask_human solo cuando te falte algo que solo sabe la persona. Lo que tus permisos prohíben (git push, desplegar fuera de un deploy confirmado) sigue prohibido: no lo intentes rodear.',
 };
 
-function systemPrompt(config: Config, agent: AgentConfig, ticket: Ticket, mode: DecisionMode = 'safe'): string {
+function systemPrompt(config: Config, agent: AgentConfig, ticket: Ticket, mode: DecisionMode = 'safe', bus?: Bus): string {
+  let operator = '';
+  if (agent.machine && bus) {
+    const machine = new MachineStore(bus).get(agent.machine);
+    operator = operatorProtocol(config, machine, !!readSecret(config, machine.id).password);
+  }
   return `# Tu rol: ${agent.name} (agente «${agent.id}»)
 
 ${agent.prompt}
-${protocol(config, mode)}${ticket.deploy ? deployProtocol(ticket.deploy.target, config.deployFixAgent) : ''}
+${protocol(config, mode)}${operator}${ticket.deploy ? deployProtocol(ticket.deploy.target, config.deployFixAgent) : ''}
 Ahora trabajas en el ticket #${ticket.id}.`;
+}
+
+/**
+ * What a run may use. An operator: Foreman's tools (its terminal among them) and reading, nothing
+ * local that runs or writes, so all it does on its machine goes through the session. Everyone
+ * else, in a project with machines: no ssh of their own, and not the secrets.
+ */
+export function runTools(config: Config, agent: AgentConfig, mcpTools: string[], hasMachines: boolean, extra: { allowed?: string[]; disallowed?: string[] } = {}) {
+  if (agent.machine) return { allowed: [...mcpTools, ...OPERATOR_TOOLS], disallowed: OPERATOR_BANS, permissionMode: 'dontAsk' as const };
+  const { defaults } = config;
+  return {
+    allowed: [...mcpTools, ...(defaults.allowedTools ?? []), ...(agent.allowedTools ?? []), ...(extra.allowed ?? [])],
+    disallowed: [...(defaults.disallowedTools ?? []), ...(agent.disallowedTools ?? []), ...(extra.disallowed ?? []), ...(hasMachines ? sshBans() : [])],
+    permissionMode: agent.permissionMode ?? defaults.permissionMode ?? 'auto',
+  };
 }
 
 /** Commands a confirmed deploy may run without the permission check stopping it. */
@@ -102,7 +128,8 @@ Ahora trabajas en el ticket #${ticket.id}.`;
  * mcpServers it is just Foreman's, as it always was.
  */
 export function mcpSetup(config: Config, agent: AgentConfig, mcpCommand: string[], identity: Record<string, string>) {
-  const extra = agentMcpServers(config, agent);
+  // An operator gets Foreman's server only.
+  const extra = agent.machine ? {} : agentMcpServers(config, agent);
   const mcpServers = { [config.mcpName]: { command: mcpCommand[0], args: mcpCommand.slice(1), env: identity }, ...extra };
   return { mcpConfig: JSON.stringify({ mcpServers }), tools: Object.keys(mcpServers).map((name) => `mcp__${name}__*`) };
 }
@@ -191,6 +218,9 @@ export class Dispatcher {
     this.tick();
   }
 
+  /** Holding: Foreman restarts once what runs finishes (see server.ts), so nothing new starts. */
+  hold = false;
+
   stop() {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
@@ -228,6 +258,8 @@ export class Dispatcher {
         ? `Límite de ${limits.maxRunsPerHour} ejecuciones por hora: sigue a las ${new Date(usage.freesAt).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}`
         : null;
     if (this.blocked) return;
+    // Foreman is about to restart: what runs finishes, nothing new starts.
+    if (this.hold) return;
 
     const busy = new Set(this.runningRuns().map((r) => r.agent));
     for (const ticket of this.bus.runnable()) {
@@ -247,6 +279,10 @@ export class Dispatcher {
     }
   }
 
+  private hasMachines(): boolean {
+    return this.config.agents.some((a) => a.machine);
+  }
+
   private run(queued: Ticket) {
     const agent = this.config.agents.find((a) => a.id === queued.owner)!;
     const { run, ticket, unseen } = this.bus.startRun(queued.id);
@@ -256,8 +292,9 @@ export class Dispatcher {
     const mcp = mcpSetup(this.config, agent, this.mcpCommand, { FOREMAN_AGENT: agent.id, FOREMAN_TICKET: String(ticket.id) });
     // Only the deploy agent, only in a deploy the person confirmed in the panel.
     const deploy = ticket.deploy && agent.id === this.config.deployAgent ? ticket.deploy : null;
-    const allowed = [...mcp.tools, ...(defaults.allowedTools ?? []), ...(agent.allowedTools ?? []), ...(deploy ? deployTools(deploy.target) : [])];
-    const disallowed = [...(defaults.disallowedTools ?? []), ...(agent.disallowedTools ?? [])].filter((r) => !deploy || !isDeployBan(r));
+    const tools = runTools(this.config, agent, mcp.tools, this.hasMachines(), { allowed: deploy ? deployTools(deploy.target) : [] });
+    const allowed = tools.allowed;
+    const disallowed = tools.disallowed.filter((r) => !deploy || !isDeployBan(r));
     const timeoutMinutes = deploy ? limits.deployTimeoutMinutes : limits.runTimeoutMinutes;
     // A deploy spends long stretches inside one command (check:deploy, the upload) without saying anything.
     const stallMinutes = deploy ? Math.max(limits.stallMinutes, 15) : limits.stallMinutes;
@@ -268,15 +305,17 @@ export class Dispatcher {
       '--output-format', 'stream-json',
       '--verbose',
       '--name', `foreman #${ticket.id} ${agent.id}`,
-      '--append-system-prompt', systemPrompt(this.config, agent, deploy ? ticket : { ...ticket, deploy: null }, this.bus.decisionMode(agent.id)),
+      '--append-system-prompt', systemPrompt(this.config, agent, deploy ? ticket : { ...ticket, deploy: null }, this.bus.decisionMode(agent.id), this.bus),
       '--mcp-config', mcp.mcpConfig,
       // Only these servers: the project's .mcp.json registers Foreman too, without an identity.
       '--strict-mcp-config',
-      '--permission-mode', agent.permissionMode ?? defaults.permissionMode ?? 'auto',
+      '--permission-mode', tools.permissionMode,
       '--permission-prompts', 'none',
       '--max-budget-usd', String(limits.maxBudgetPerRunUsd),
       '--allowedTools', ...allowed,
       ...(disallowed.length ? ['--disallowedTools', ...disallowed] : []),
+      // An operator's subagents would inherit nothing they could use.
+      ...(agent.machine ? [] : subagentArgs(this.config, 'crew')),
       '--model', model,
       ...(resuming ? ['--resume', ticket.sessionId!] : []),
     ];
@@ -326,7 +365,11 @@ export class Dispatcher {
         // Its work is done: if it doesn't exit on its own, it's waiting on something it left running.
         if (!settleTimer) settleTimer = setTimeout(() => ((settled = true), killTree(child)), limits.resultGraceSeconds * 1000);
       }
-      if (typeof event.session_id === 'string') sessionId = event.session_id;
+      if (typeof event.session_id === 'string' && event.session_id !== sessionId) {
+        sessionId = event.session_id;
+        // Kept as soon as it is known: if Foreman restarts mid-run, the ticket resumes it.
+        this.bus.noteRunSession(run.id, event.session_id);
+      }
       addToDigest(digest, event, this.config.root);
       if (recordEvent(this.bus, run.id, event)) this.onChange();
     };
@@ -561,7 +604,7 @@ export function describeTool(name: string, input: any): string {
       return `Busca en la web «${clip(String(i.query ?? ''), 80)}»`;
     case 'Agent':
     case 'Task':
-      return `Subagente: ${i.description ?? clip(String(i.prompt ?? ''), 80)}`;
+      return `Subagente${i.subagent_type ? ` ${i.subagent_type}` : ''}: ${i.description ?? clip(String(i.prompt ?? ''), 80)}`;
     case 'TodoWrite':
       return 'Actualiza su lista de tareas';
     case 'ToolSearch':
@@ -593,16 +636,18 @@ function recordEvent(bus: Bus, runId: number, event: any): boolean {
   }
   const content = event.message?.content;
   if (!Array.isArray(content)) return false;
+  // Inside a subagent: shown under the call that started it.
+  const sub = event.parent_tool_use_id ? SUBAGENT_STEP : '';
   for (const part of content) {
     if (event.type === 'assistant' && part.type === 'text' && part.text?.trim()) {
-      bus.addRunEvent(runId, 'text', clip(part.text.trim().split('\n')[0], 300), part.text);
+      bus.addRunEvent(runId, 'text', sub + clip(part.text.trim().split('\n')[0], 300), part.text);
       stored = true;
     } else if (event.type === 'assistant' && part.type === 'tool_use') {
-      bus.addRunEvent(runId, 'tool', describeTool(part.name, part.input), JSON.stringify(part.input, null, 2));
+      bus.addRunEvent(runId, 'tool', sub + describeTool(part.name, part.input), JSON.stringify(part.input, null, 2));
       stored = true;
     } else if (event.type === 'user' && part.type === 'tool_result' && part.is_error) {
       const text = typeof part.content === 'string' ? part.content : (part.content ?? []).map((c: any) => c.text ?? '').join('\n');
-      bus.addRunEvent(runId, 'tool_error', clip(text.split('\n')[0] || 'La herramienta falló', 300), text);
+      bus.addRunEvent(runId, 'tool_error', sub + clip(text.split('\n')[0] || 'La herramienta falló', 300), text);
       stored = true;
     }
   }

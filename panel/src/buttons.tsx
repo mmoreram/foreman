@@ -1,21 +1,23 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { api, Chip, duration, type PanelButton, type State } from './shared.tsx';
+import { api, Chip, duration, useDropdown, type PanelButton, type State } from './shared.tsx';
 
 /**
- * Buttons a planner put on the top bar (set_button): each runs one command on this machine. One
- * still to approve shows dashed and opens what it would run; an approved one runs on click.
+ * Commands a planner put on the top bar (set_button), each running one command on this machine,
+ * all under one «Comandos ▾» so they don't crowd the bar. One still to approve shows dashed and
+ * opens what it would run; an approved one runs on click. The button itself says when one is
+ * running, failed last time, or waits for your review.
  */
 export function BarButtons(props: { state: State }) {
   const buttons = props.state.buttons ?? [];
+  const menu = useDropdown('.commands-menu, .commands-button', 320);
   const [reviewing, setReviewing] = useState<string | null>(null);
   const [shown, setShown] = useState<{ id: string; left: number; top: number } | null>(null);
   const [error, setError] = useState('');
-  const refs = useRef(new Map<string, HTMLElement>());
   // Runs pressed from this tab: their result opens when they finish.
   const pressed = useRef(new Map<string, string>());
 
   const show = (id: string) => {
-    const r = refs.current.get(id)?.getBoundingClientRect();
+    const r = menu.button.current?.getBoundingClientRect();
     if (r) setShown({ id, left: Math.max(8, Math.min(r.left, window.innerWidth - 428)), top: r.bottom + 6 });
   };
   useEffect(() => {
@@ -36,7 +38,7 @@ export function BarButtons(props: { state: State }) {
   }, [current?.lastRun?.finishedAt]);
   useEffect(() => {
     if (!shown) return;
-    const close = (e: MouseEvent) => !(e.target as Element).closest?.('.bar-result, .bar-button') && setShown(null);
+    const close = (e: MouseEvent) => !(e.target as Element).closest?.('.bar-result, .commands-button, .commands-menu') && setShown(null);
     const esc = (e: KeyboardEvent) => e.key === 'Escape' && setShown(null);
     document.addEventListener('mousedown', close);
     document.addEventListener('keydown', esc);
@@ -58,54 +60,98 @@ export function BarButtons(props: { state: State }) {
       if (run) pressed.current.set(b.id, run.startedAt);
     } catch (e) {
       setError(`${b.label}: ${(e as Error).message}`);
+      show(b.id);
     }
   };
 
+  const isRunning = (b: PanelButton) => !!b.lastRun && !b.lastRun.finishedAt;
+  const isFailed = (b: PanelButton) => !!b.lastRun?.finishedAt && !b.lastRun.ok;
+  const running = buttons.filter(isRunning);
+  const failed = buttons.some((b) => !isRunning(b) && isFailed(b));
+  const proposed = buttons.some((b) => b.status === 'proposed');
   const review = reviewing ? buttons.find((b) => b.id === reviewing) : null;
+  const summary = [
+    running.length ? `En marcha: ${running.map((b) => b.label).join(', ')}` : '',
+    failed ? 'Alguno falló la última vez' : '',
+    proposed ? 'Hay alguno propuesto por revisar' : '',
+  ].filter(Boolean);
   return (
     <>
-      {buttons.map((b) => {
-        const running = !!b.lastRun && !b.lastRun.finishedAt;
-        const failed = b.lastRun?.finishedAt && !b.lastRun.ok;
-        if (b.status === 'proposed')
-          return (
-            <button class="bar-button proposed" key={b.id} onClick={() => setReviewing(b.id)} title={`${b.help}\n\nPropuesto por ${b.by}: revísalo antes de usarlo.`}>
-              {b.label}
-              <span class="bar-button-note">revisar</span>
+      <button
+        ref={menu.button}
+        class={`commands-button ${failed || error ? 'failed' : ''}`}
+        aria-expanded={menu.open}
+        aria-haspopup="menu"
+        title={`Comandos del proyecto, los pone un planificador.${summary.length ? `\n${summary.join('\n')}` : ''}`}
+        onClick={menu.toggle}
+      >
+        {running.length ? <span class="spinner" aria-label="un comando en marcha" /> : <PromptIcon />}
+        <span class="commands-label">Comandos</span>
+        {(failed || error) && !running.length ? (
+          <span class="bar-button-fail" aria-label="alguno falló la última vez">
+            !
+          </span>
+        ) : proposed ? (
+          <span class="dot" aria-label="alguno por revisar" />
+        ) : null}
+        <span aria-hidden="true">▾</span>
+      </button>
+      {menu.open && (
+        <div class="more-menu commands-menu" role="menu" style={menu.style}>
+          {buttons.map((b) => {
+            const on = isRunning(b);
+            const bad = !on && isFailed(b);
+            return (
+              <button
+                role="menuitem"
+                class={`command ${b.status === 'proposed' ? 'proposed' : ''} ${bad ? 'failed' : ''}`}
+                key={b.id}
+                disabled={on}
+                onClick={() => {
+                  menu.setOpen(false);
+                  if (b.status === 'proposed') setReviewing(b.id);
+                  else if (bad && shown?.id !== b.id) show(b.id);
+                  else press(b);
+                }}
+                title={b.status === 'proposed' ? `Propuesto por ${b.by}: revísalo antes de usarlo.` : `$ ${b.command}`}
+              >
+                <span class="command-name">
+                  {on && <span class="spinner" aria-hidden="true" />}
+                  {b.label}
+                  {b.status === 'proposed' && <span class="bar-button-note">revisar</span>}
+                  {bad && <span class="bar-button-note fail">falló: ver por qué</span>}
+                  {on && <span class="bar-button-note">en marcha · {duration(b.lastRun!.startedAt, null)}</span>}
+                </span>
+                <span class="command-help">{b.help}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {error && shown && !current?.lastRun?.finishedAt && (
+        <div class="bar-result failed" role="status" style={{ left: `${shown.left}px`, top: `${shown.top}px` }}>
+          <div class="bar-result-head">
+            <strong>✗ {error}</strong>
+            <button class="link" onClick={() => (setError(''), setShown(null))} aria-label="Cerrar">
+              ×
             </button>
-          );
-        return (
-          <button
-            class={`bar-button ${failed ? 'failed' : ''}`}
-            key={b.id}
-            ref={(el) => {
-              if (el) refs.current.set(b.id, el);
-              else refs.current.delete(b.id);
-            }}
-            disabled={running}
-            onClick={() => (failed && shown?.id !== b.id ? show(b.id) : press(b))}
-            title={running ? `En marcha desde hace ${duration(b.lastRun!.startedAt, null)}` : `${b.help}\n\n$ ${b.command}${failed ? '\n\nFalló la última vez: pulsa para ver por qué.' : ''}`}
-          >
-            {running && <span class="spinner" aria-hidden="true" />}
-            {b.label}
-            {failed && !running && (
-              <span class="bar-button-fail" aria-label="falló la última vez">
-                !
-              </span>
-            )}
-          </button>
-        );
-      })}
-      {error && (
-        <span class="badge warn" title={error}>
-          {error}
-        </span>
+          </div>
+        </div>
       )}
       {current?.lastRun?.finishedAt && shown && (
         <ButtonResult button={current} at={shown} close={() => setShown(null)} again={() => press(current)} />
       )}
       {review && <ButtonReview button={review} close={() => setReviewing(null)} />}
     </>
+  );
+}
+
+/** A terminal prompt: what the commands run on. */
+function PromptIcon() {
+  return (
+    <svg class="commands-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+      <path d="M3 4.5l3.5 3.5L3 11.5M8 12h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
   );
 }
 
@@ -167,7 +213,7 @@ function ButtonReview(props: { button: PanelButton; close: () => void }) {
       <form class="button-review" onSubmit={(e) => (e.preventDefault(), act('approve'))}>
         <h2>Botón «{b.label}»</h2>
         <p>
-          <Chip id={b.by} /> propone este botón para la barra de arriba: {b.help}
+          <Chip id={b.by} /> propone este comando para el menú Comandos de la barra de arriba: {b.help}
         </p>
         <p class="meta">Cada vez que lo pulses, Foreman ejecutará este comando en tu máquina, con tu usuario, en {b.cwd === '.' ? 'la raíz del proyecto' : <code>{b.cwd}</code>}:</p>
         <pre class="button-command">{b.command}</pre>
@@ -196,7 +242,7 @@ export function ButtonsSettings(props: { state: State }) {
   const buttons = props.state.buttons ?? [];
   const [error, setError] = useState('');
   const remove = async (b: PanelButton) => {
-    if (!confirm(`¿Quitar el botón «${b.label}» de la barra?`)) return;
+    if (!confirm(`¿Quitar el comando «${b.label}»?`)) return;
     try {
       await api(`/api/buttons/${b.id}/remove`, {});
     } catch (e) {
@@ -205,7 +251,7 @@ export function ButtonsSettings(props: { state: State }) {
   };
   return (
     <section class="settings-card">
-      <h2>Botones de la barra</h2>
+      <h2>Comandos</h2>
       <p class="meta">Los propone un planificador cuando se lo pides (por ejemplo, «pon un botón para recargar el servidor»). Cada uno ejecuta un comando en tu máquina, y no funciona hasta que lo apruebas.</p>
       {!buttons.length && <p class="meta">Ninguno todavía.</p>}
       {buttons.map((b) => (

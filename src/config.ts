@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
+import { parseSubagents, type ProjectSubagent } from './subagents.ts';
 
 export type AgentConfig = {
   id: string;
@@ -26,6 +27,11 @@ export type AgentConfig = {
    * disallowedTools still wins. An agent's add to those in `defaults`, and win on the same name.
    */
   mcpServers?: Record<string, McpServer>;
+  /**
+   * Set on an operator (machines.ts): the machine it works on. Operators live in the database,
+   * not in the foreman.json; Bus.syncMachineAgents puts them here.
+   */
+  machine?: string;
 };
 
 /** One MCP server, in the shape of .mcp.json. */
@@ -150,6 +156,8 @@ export type Config = {
   defaults: Pick<AgentConfig, 'permissionMode' | 'allowedTools' | 'disallowedTools' | 'model' | 'mcpServers'>;
   limits: Limits;
   agents: AgentConfig[];
+  /** The project's subagents, on top of Foreman's (see subagents.ts); false takes one of Foreman's out. */
+  subagents: Record<string, ProjectSubagent | false>;
 };
 
 const DEFAULT_LIMITS: Limits = {
@@ -261,6 +269,7 @@ export function configFrom(raw: any, file: string): Config {
     defaults: raw.defaults ?? {},
     limits,
     agents,
+    subagents: parseSubagents(raw.subagents),
   };
 }
 

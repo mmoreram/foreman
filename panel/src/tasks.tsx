@@ -4,7 +4,7 @@ import { answerNote, FormAnswersView, FormFields, missingText, useForm } from '.
 import { Markdown } from './markdown.tsx';
 import { ago, api, Chip, PEOPLE, plain, SidePanel, type HumanTask, type State } from './shared.tsx';
 
-const STATUS: Record<HumanTask['status'], string> = { open: 'Abierta', done: 'Hecha', cant: 'No pude hacerla', cancelled: 'Retirada' };
+const STATUS: Record<HumanTask['status'], string> = { open: 'Abierta', done: 'Hecha', cant: 'No pude hacerla', cancelled: 'Retirada', dismissed: 'Descartada' };
 const name = (id: string) => PEOPLE.get(id)?.name ?? id;
 
 /**
@@ -40,7 +40,7 @@ export function TasksView(props: { state: State; version: number; open: (id: num
       </main>
       {current && (
         <SidePanel title={`T${current.id} ${current.title}`} close={() => props.select(null)}>
-          <TaskDetail task={current} onChange={setTasks} open={props.open} />
+          <TaskDetail task={current} chatAgent={props.state.chat.agent} onChange={setTasks} open={props.open} />
         </SidePanel>
       )}
     </>
@@ -91,7 +91,7 @@ function TaskRow(props: { task: HumanTask; active: boolean; onClick: () => void 
   );
 }
 
-function TaskDetail(props: { task: HumanTask; onChange: (tasks: HumanTask[]) => void; open: (id: number) => void }) {
+function TaskDetail(props: { task: HumanTask; chatAgent: string | null; onChange: (tasks: HumanTask[]) => void; open: (id: number) => void }) {
   const t = props.task;
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
@@ -99,12 +99,17 @@ function TaskDetail(props: { task: HumanTask; onChange: (tasks: HumanTask[]) => 
   useEffect(() => (setDraft(''), setError('')), [t.id]);
   const isOpen = t.status === 'open';
   const form = useForm(t.form, t.id);
-  const act = async (action: 'done' | 'cant' | 'ask') => {
+  const act = async (action: 'done' | 'cant' | 'ask' | 'dismiss' | 'handover') => {
     setBusy(true);
     setError('');
     try {
-      props.onChange(await api<HumanTask[]>(`/api/tasks/${t.id}/${action}`, action === 'done' && t.form ? { body: draft, form: form.values } : { body: draft }));
+      const out = await api<HumanTask[] | { tasks: HumanTask[]; conversation: number }>(`/api/tasks/${t.id}/${action}`, action === 'done' && t.form ? { body: draft, form: form.values } : { body: draft });
       setDraft('');
+      // Handed over: the answer comes in a conversation of its own in the Chat.
+      if (!Array.isArray(out)) {
+        props.onChange(out.tasks);
+        location.hash = `#/chat/c/${out.conversation}`;
+      } else props.onChange(out);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -177,7 +182,7 @@ function TaskDetail(props: { task: HumanTask; onChange: (tasks: HumanTask[]) => 
         )}
         {!isOpen && t.resolution && (t.answers ? answerNote(t.resolution) : true) && (
           <p class="meta">
-            {t.status === 'cancelled' ? 'Motivo' : t.answers ? 'Tu nota' : 'Tu respuesta'}: {t.answers ? answerNote(t.resolution) : t.resolution}
+            {t.status === 'cancelled' ? 'Motivo' : t.status === 'dismissed' ? 'Tu nota' : t.answers ? 'Tu nota' : 'Tu respuesta'}: {t.answers ? answerNote(t.resolution) : t.resolution}
           </p>
         )}
       </section>
@@ -212,6 +217,29 @@ function TaskDetail(props: { task: HumanTask; onChange: (tasks: HumanTask[]) => 
             <button class="danger" disabled={busy || !text} onClick={() => act('cant')} title={text ? `${name(t.agent)} buscará otro camino` : 'Escribe por qué no puedes'}>
               No puedo hacerla
             </button>
+            <button
+              class="link"
+              disabled={busy}
+              onClick={() => act('dismiss')}
+              title={
+                t.ticketId === null
+                  ? 'No la vas a hacer: se cierra sin más'
+                  : `No la vas a hacer: ${name(t.agent)} se entera${t.blocking ? ' y su ticket sigue sin ella' : ''}. Lo que escribas va como nota`
+              }
+            >
+              Descartar
+            </button>
+            {/* Not on the Chat's own tasks: «Necesito más información» already goes to it. */}
+            {props.chatAgent && props.chatAgent !== t.agent && (
+              <button
+                class="link"
+                disabled={busy}
+                onClick={() => act('handover')}
+                title={`No sabes qué hacer con ella: ${name(props.chatAgent)} mira en qué está el ticket y te dice si sigue haciendo falta, si la puede hacer un agente o qué tienes que hacer exactamente. La tarea sigue abierta. Lo que escribas va con ella`}
+              >
+                Trasladar a {name(props.chatAgent)}
+              </button>
+            )}
             <DictateButton value={draft} onChange={setDraft} onError={setError} disabled={busy} />
           </div>
         </div>

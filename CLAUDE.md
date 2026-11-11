@@ -11,20 +11,25 @@ Hasta el 2026-11-01 vivía en `/var/www/tinysearch/tools/agent-bus`; se movió a
 - `src/`: servidor y lógica (TypeScript con type stripping de Node, sin build).
   - `bus.ts`: SQLite, reglas, programaciones e imágenes.
   - `dispatcher.ts`: lanza `claude -p` por ticket y contiene el protocolo que leen los agentes.
-  - `chat.ts`: el chat con el primer planificador.
+  - `chat.ts`: el chat con el primer planificador, en conversaciones (`chat_conversations`), cada una con su sesión; varias responden a la vez.
+  - `advisors.ts`: los consejeros (Consejeros), agentes fuera del tablero con conversaciones guardadas; leen, escriben en las specs y proponen cosas al Chat (`advisor_proposals`: con permiso o, en modo «Libre», solas; ver `specs/consejeros-y-chat.md`). Sus tablas están en el `SCHEMA` de `bus.ts`.
   - `mcp.ts`: las herramientas `mcp__foreman__*` (`mcp__agent-bus__*` en los proyectos con `agent-bus.json`).
   - `schedule.ts`: fechas y zonas horarias del autopilot.
   - `loop.ts`: tipos y cuentas del presupuesto del loop (el resto del loop está en `bus.ts`).
   - `projects.ts`: registro de proyectos.
-  - `buttons.ts`: los botones de la barra de arriba que pone un planificador (`set_button`) y que se ejecutan al pulsarlos, una vez aprobados.
+  - `buttons.ts`: los comandos (menú Comandos de la barra de arriba) que pone un planificador (`set_button`) y que se ejecutan al pulsarlos, una vez aprobados.
   - `setup.ts`: «Nuevo proyecto», el asistente que mira una carpeta, propone el equipo y crea el `foreman.json`.
+  - `subagents.ts`: los subagentes que Foreman da a cada ejecución (`--agents`): revisor de tareas, verificador, explorador e investigador, más los del `foreman.json`.
+  - `machines.ts`: las máquinas de los operadores (agentes con una máquina por SSH; ver `specs/operadores-ssh.md`). Contiene la sesión que abre `serve` con el `ssh` del sistema (tmux, reconexión y contraseña con `bin/foreman-askpass`), la cola `machine_commands` por la que el MCP de un operador le pide comandos a `serve`, los modos y los secretos (`~/.config/foreman/secrets`). Los operadores entran en `config.agents` con `Bus.syncMachineAgents`.
   - `specs.ts`: las especificaciones (`.md` de las carpetas de `specs`) que enseña la pestaña Specs.
   - `server.ts`: HTTP y SSE, un handler por proyecto bajo `/p/<id>/`.
 - `panel/`: Preact. esbuild lo compila al arrancar `serve` en `panel/dist/`.
   - `overview.tsx`: la pantalla de la raíz (`/`), con todos los proyectos; lee `/api/overview` cada 3 s.
+  - `machines.tsx`: las máquinas en el panel: el botón redondo de la barra, el panel lateral que abre (`/m/<id>` al final de cualquier vista, con la lista de máquinas si hay más de una), la consola (xterm) y su tarjeta en Configuración.
+  - `advisors.tsx`: la vista de un consejero (`#/advisor/<id>` abre la última conversación, `/c/<n>` una concreta y `/nueva` una nueva; `/d/<ruta>` abre al lado uno de sus documentos, que `advisors.ts` apunta en `advisor_documents` cuando los escribe), su pestaña con el peón y su tarjeta en Configuración.
 - `docs/contract.md`: el contrato común para los agentes. Cada proyecto añade lo suyo en su guía (`guide` en su `foreman.json`).
 - `specs/`: diseños registrados (autopilot e imágenes, pedido por Instabuilder; el loop; instalar y crear proyectos desde el panel).
-- `test/`: `node --test` con un `claude` simulado (`test/fake-claude.mjs`).
+- `test/`: `node --test` con un `claude` simulado (`test/fake-claude.mjs`) y un `ssh` simulado (`test/fake-ssh.py`, que hace de máquina este mismo ordenador con un pseudo-terminal).
 
 ## Proyectos que lo usan
 
@@ -43,7 +48,7 @@ Los dos son de antes del nombre: siguen con `agent-bus.json`, `.agent-bus/`, `bi
   /var/www/queue-panel/bin/foreman serve
   ```
   Sin `--config` sirve los proyectos registrados (Tinysearch primero, en el 4477). El comando viejo, `bin/agent-bus serve --config /var/www/tinysearch/agent-bus.json`, sigue valiendo.
-  Nunca lo pares ni lo reinicies tú.
+  Nunca lo pares ni lo reinicies tú. Se reinicia desde el panel (Configuración → Reiniciar Foreman): `bin/foreman serve` lo vuelve a arrancar al salir con 75, y al arrancar retoma lo cortado (`recoverOrphanRuns`, `chat.resume`, `advisors.resume`).
 - **Un cambio en el esquema** se hace con una migración en `Bus.migrate()`: las bases de datos de los proyectos son reales.
 
 ## Cómo trabaja la persona conmigo

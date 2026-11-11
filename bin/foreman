@@ -26,4 +26,14 @@ fi
 if [[ "${1:-}" == "test" ]]; then
   exec "$node_bin" --disable-warning=ExperimentalWarning --test "$here"/test/*.test.ts
 fi
+# serve runs under a watch: when Foreman exits with 75 (restart, from the panel), it starts it again.
+if [[ "${1:-}" == "serve" ]]; then
+  export FOREMAN_SUPERVISED=1
+  while true; do
+    code=0
+    "$node_bin" --disable-warning=ExperimentalWarning "$here/src/cli.ts" "$@" || code=$?
+    [[ $code -eq 75 ]] || exit "$code"
+    echo "foreman: reiniciando…" >&2
+  done
+fi
 exec "$node_bin" --disable-warning=ExperimentalWarning "$here/src/cli.ts" "$@"

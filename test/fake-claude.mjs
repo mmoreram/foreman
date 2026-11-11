@@ -2,7 +2,7 @@
 // Stands in for `claude -p` in tests: talks to the Foreman MCP server it was given,
 // like a real agent would, following a script picked by agent id.
 import { spawn } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
 // «claude auth status»: logged in, unless the test says otherwise.
@@ -31,6 +31,7 @@ if (process.env.FAKE_CLAUDE_LOG) {
     compactAt: process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE ?? null,
     resume: args.includes('--resume') ? flag('--resume') : null,
     model: args.includes('--model') ? flag('--model') : null,
+    subagents: args.includes('--agents') ? JSON.parse(flag('--agents')) : null,
     allowed: list('--allowedTools'),
     disallowed: list('--disallowedTools'),
     system: args.includes('--append-system-prompt') ? flag('--append-system-prompt') : '',
@@ -106,7 +107,16 @@ await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clien
 
 const agent = AGENT;
 let result = 'ok';
-if (!TICKET) {
+if (process.env.FOREMAN_ADVISOR) {
+  // An advisor's conversation: says what it heard and which of Foreman's tools it has.
+  const names = (await rpc('tools/list', {})).result.tools.map((t) => t.name);
+  result = `Consejo: ${prompt} | herramientas: ${names.join(',')}`;
+  // «propón»: proposes to ask the Chat for something, as an advisor does with propose_to_chat.
+  if (prompt.includes('propón')) {
+    const r = await call('propose_to_chat', { message: 'Construye la página de precios de specs/precios.md', why: 'Lo hemos decidido en esta conversación' });
+    result += `\n${r.isError ? 'ERROR ' : ''}${r.content[0].text}`;
+  }
+} else if (!TICKET) {
   // The panel's chat: no ticket, answers in text, may open tickets as a planner.
   const opened = prompt.includes('abre') ? (await call('create_ticket', { to: 'b', title: 'Desde el chat', why: 'Lo pide la persona' })).content[0].text : '';
   result = `Recibido: ${prompt}${opened ? `\n${opened}` : ''}`;
@@ -136,16 +146,28 @@ mcp.kill();
 
 const ticket = TICKET;
 // stream-json, as `claude -p --output-format stream-json --verbose` prints it.
-console.log(JSON.stringify({ type: 'system', subtype: 'init', model: 'fake' }));
+const SESSION = process.env.FOREMAN_ADVISOR ? `sess-adv-${process.env.FOREMAN_CONVERSATION}` : `sess-${agent}-${ticket ?? 'chat'}`;
+// Like Claude Code, it says its session first.
+console.log(JSON.stringify({ type: 'system', subtype: 'init', model: 'fake', session_id: SESSION }));
+// «lento»: takes a while, to test what happens to a run in progress.
+if (prompt.includes('lento')) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_CLAUDE_SLOW_MS ?? 8000)));
 console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Voy a ello' }, { type: 'tool_use', name: 'Read', input: { file_path: 'PLAN.md' } }] } }));
 console.log(JSON.stringify({ type: 'assistant', message: { content: [
   { type: 'tool_use', name: 'Edit', input: { file_path: `${process.cwd()}/src/${agent}.ts` } },
   { type: 'tool_use', name: 'Bash', input: { command: 'npm test' } },
   { type: 'tool_use', name: `mcp__${serverName}__complete`, input: { summary: 'x' } },
 ] } }));
+console.log(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', content: 'ok' }] } }));
+// A subagent's step comes with the call that started it.
+console.log(JSON.stringify({ type: 'assistant', parent_tool_use_id: 'toolu_sub', message: { content: [{ type: 'tool_use', name: 'Grep', input: { pattern: 'precio' } }] } }));
+// An advisor asked for a spec writes one (relative path, as Claude Code may send it).
+if (process.env.FOREMAN_ADVISOR && prompt.includes('spec')) {
+  writeFileSync(`${process.cwd()}/specs/precios.md`, `# Precios\n\n${prompt}\n`);
+  console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Write', input: { file_path: 'specs/precios.md', content: '…' } }] } }));
+}
 const windows = { five_hour: { utilization: 0.42, resetsAt: 1793238000, status: 'allowed' }, seven_day: { utilization: 0.08, resetsAt: 1793775600, status: 'allowed' } };
 console.log(JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: windows } }));
-console.log(JSON.stringify({ type: 'result', is_error: false, result, session_id: `sess-${agent}-${ticket ?? 'chat'}`, total_cost_usd: 0.01 }));
+console.log(JSON.stringify({ type: 'result', is_error: false, result, session_id: SESSION, total_cost_usd: 0.01 }));
 
 // Done, but it doesn't exit: like Claude Code waiting on a command its agent left in the
 // background. The loop writes its pid so the test can check it went too.
