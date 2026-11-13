@@ -1,4 +1,6 @@
 import { sshBans } from './machines.ts';
+import { brainsNote } from './brains.ts';
+import { LAN_TOOLS, lanNote } from './lan.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createWriteStream, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
@@ -7,6 +9,7 @@ import { BusError, MODELS, type Bus } from './bus.ts';
 import { HUMAN, type Config } from './config.ts';
 import { describeTool, killTree, runEnv, runError } from './dispatcher.ts';
 import { SUBAGENT_STEP, subagentArgs } from './subagents.ts';
+import { UsageMeter } from './usage.ts';
 
 /**
  * Advisors (Consejeros): agents that don't work the board. The person talks to them in saved
@@ -25,6 +28,8 @@ export type Advisor = {
   model: string;
   /** Asking the Chat for things: each one with the person's permission («ask»), or on its own («free»). */
   chatMode: ChatMode;
+  /** It may read the local network (lan.ts): ping, devices, ports, names. */
+  lan: boolean;
   createdAt: string;
 };
 
@@ -80,7 +85,7 @@ export const ADVISOR_LIMITS = {
 };
 
 /** Foreman's tools an advisor gets: to read how the work goes, never to change it. */
-export const ADVISOR_TOOLS = ['list_agents', 'who_owns', 'get_ticket', 'list_tickets', 'propose_to_chat', 'web_fetch', 'machines_list', 'machine_look', 'machine_log', 'machine_query'];
+export const ADVISOR_TOOLS = ['list_agents', 'who_owns', 'get_ticket', 'list_tickets', 'propose_to_chat', 'web_fetch', 'machines_list', 'machine_look', 'machine_log', 'machine_query', 'brain_list', 'brain_search', 'brain_read', ...LAN_TOOLS];
 
 const now = () => new Date().toISOString();
 const COLOR = /^#[0-9a-f]{6}$/i;
@@ -120,7 +125,7 @@ export class AdvisorStore {
       .all()
       .map((r) => ({
         id: String(r.id), name: String(r.name), role: String(r.role), color: String(r.color), model: String(r.model),
-        chatMode: r.chat_mode === 'free' ? 'free' : 'ask', createdAt: String(r.created_at),
+        chatMode: r.chat_mode === 'free' ? 'free' : 'ask', lan: !!r.lan, createdAt: String(r.created_at),
       }));
   }
 
@@ -131,7 +136,7 @@ export class AdvisorStore {
   }
 
   /** Creates one (no id) or changes it. */
-  save(input: { id?: string; name?: unknown; role?: unknown; color?: unknown; model?: unknown; chatMode?: unknown }): Advisor {
+  save(input: { id?: string; name?: unknown; role?: unknown; color?: unknown; model?: unknown; chatMode?: unknown; lan?: unknown }): Advisor {
     const name = typeof input.name === 'string' ? input.name.trim() : '';
     if (!name) throw new BusError('ponle un nombre');
     if (name.length > ADVISOR_LIMITS.name) throw new BusError(`el nombre, como mucho ${ADVISOR_LIMITS.name} caracteres: sale en la barra de arriba`);
@@ -145,7 +150,8 @@ export class AdvisorStore {
     if (input.id) {
       const before = this.get(input.id);
       const chatMode = (input.chatMode as ChatMode | undefined) ?? before.chatMode;
-      this.db.prepare('UPDATE advisors SET name = ?, role = ?, color = ?, model = ?, chat_mode = ? WHERE id = ?').run(name, role, color, model, chatMode, input.id);
+      const lan = typeof input.lan === 'boolean' ? input.lan : before.lan;
+      this.db.prepare('UPDATE advisors SET name = ?, role = ?, color = ?, model = ?, chat_mode = ?, lan = ? WHERE id = ?').run(name, role, color, model, chatMode, lan ? 1 : 0, input.id);
       return this.get(input.id);
     }
     if (this.list().length >= ADVISOR_LIMITS.advisors) throw new BusError(`como mucho ${ADVISOR_LIMITS.advisors} consejeros por proyecto`);
@@ -154,7 +160,7 @@ export class AdvisorStore {
     const base = slug(name);
     let id = base;
     for (let i = 2; taken.has(id); i++) id = `${base}-${i}`;
-    this.db.prepare('INSERT INTO advisors (id, name, role, color, model, chat_mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, name, role, color, model, input.chatMode === 'free' ? 'free' : 'ask', now());
+    this.db.prepare('INSERT INTO advisors (id, name, role, color, model, chat_mode, lan, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, name, role, color, model, input.chatMode === 'free' ? 'free' : 'ask', input.lan === true ? 1 : 0, now());
     return this.get(id);
   }
 
@@ -568,7 +574,7 @@ ${
 - Importante: en cuanto miras una máquina (machine_look, machine_log o machine_query), esta conversación se queda sin web para siempre, para que nada de la máquina pueda salir fuera, y tus propuestas al Chat pasan a necesitar el permiso de la persona. Si vas a investigar en la web, hazlo antes, o pídele que abra otra conversación para eso.`
       : ''
   }- Nunca pidas contraseñas, tokens ni claves.
-`;
+${advisor?.lan ? lanNote((t) => `mcp__${config.mcpName}__${t}`) : ''}`;
 }
 
 /** The PreToolUse hook that keeps the web from a conversation that saw a machine (even mid-turn, and in its subagents). */
@@ -721,7 +727,7 @@ export class Advisors {
       '--output-format', 'stream-json',
       '--verbose',
       '--name', `foreman consejero ${advisor.id}`,
-      '--append-system-prompt', `# Tu papel: ${advisor.name} (consejero «${advisor.id}»)\n\n${advisor.role}\n${advisorProtocol(config, advisor)}`,
+      '--append-system-prompt', `# Tu papel: ${advisor.name} (consejero «${advisor.id}»)\n\n${advisor.role}\n${advisorProtocol(config, advisor)}${brainsNote(config)}`,
       '--mcp-config', mcpConfig,
       '--strict-mcp-config',
       '--permission-mode', 'dontAsk',
@@ -770,6 +776,8 @@ export class Advisors {
     let sessionId: string | null = null;
     let stderr = '';
     let pending = '';
+    const meter = new UsageMeter();
+    this.bus.tapMeter(meter, { source: 'advisor', agent: advisor.id, where: 'Consejero', href: `#/advisor/${advisor.id}/c/${conversation.id}`, steps: true }, describeTool);
     let cut: string | null = null;
     let settleTimer: NodeJS.Timeout | null = null;
     let settled = false;
@@ -781,6 +789,7 @@ export class Advisors {
       } catch {
         return;
       }
+      meter.feed(event);
       if (event.type === 'result') {
         out = event;
         if (!settleTimer) settleTimer = setTimeout(() => ((settled = true), killTree(child)), limits.resultGraceSeconds * 1000);
@@ -820,6 +829,7 @@ export class Advisors {
       if (settled) killTree(child, 'SIGKILL');
       log.end();
       onLine(pending);
+      this.bus.recordUsage({ source: 'advisor', agent: advisor.id, ref: String(conversation.id) }, meter);
       this.runs.delete(conversation.id);
       const ok = !cut && (code === 0 || settled) && out && !out.is_error && typeof out.result === 'string';
       const killed = !spawnError && code === null;

@@ -96,18 +96,57 @@ test('tareas: «No puedo hacerla» pide el motivo y siempre despierta al agente,
   assert.match(bus.messages(t.id).at(-1)!.body, /No puedo hacer la tarea T\d+ «Crea la clave de la API»: No tengo acceso[\s\S]*otro camino/);
 });
 
-test('tareas: una que no bloquea deja seguir al agente, y un ticket cerrado se reabre si la persona pregunta', () => {
+test('tareas: una que no bloquea deja seguir al agente; con su ticket cerrado, queda huérfana y lo que hagas va al Chat', () => {
   const bus = setup();
   const { t, run } = working(bus);
   const task = bus.createTask({ agent: 'dev', ticketId: t.id, ...LOGIN, title: 'Renueva el dominio', blocking: false });
   assert.equal(bus.ticket(t.id).awaiting, null);
+  assert.equal(bus.task(task.id).orphan, null);
   bus.complete({ agent: 'dev', ticketId: t.id, summary: 'Web publicada' });
   bus.finishRun(run.id, { status: 'ok' });
   assert.equal(bus.task(task.id).status, 'open', 'cerrar el ticket no retira las que no bloquean');
+  assert.equal(bus.task(task.id).orphan, 'closed');
+  assert.match(bus.taskMessages(task.id).at(-1)!.body, /El ticket #\d+ se ha cerrado\. Esta tarea sigue abierta[\s\S]*se lo cuento al Chat/);
 
+  // A question goes to the Chat, with whose it was; the closed ticket stays closed.
   bus.askAboutTask({ taskId: task.id, body: '¿Hasta cuándo?' });
-  const w = bus.ticket(t.id);
-  assert.deepEqual([w.status, w.outcome], ['backlog', null], 'sin sesión, vuelve al backlog para que responda');
+  assert.deepEqual([bus.ticket(t.id).status, bus.ticket(t.id).outcome], ['done', 'done'], 'no se reabre');
+  const [c] = bus.chatConversations('lead');
+  assert.match(c.title, /^Tarea T\d+: Renueva el dominio/);
+  assert.match(bus.chat(c.id)[0].body, /era del ticket #\d+ «Publicar la web» \(de dev\), que ya está cerrado[\s\S]*¿Hasta cuándo\?/);
+  // The Chat may answer in it, and what comes next goes to the same conversation.
+  bus.replyToTask({ agent: 'lead', taskId: task.id, body: 'Hasta el viernes' });
+  bus.resolveTask({ taskId: task.id, outcome: 'done', body: 'Renovado dos años' });
+  assert.equal(bus.chatConversations('lead').length, 1);
+  assert.match(bus.chat(c.id).at(-1)!.body, /He hecho la tarea T\d+ «Renueva el dominio»\.\n\nRenovado dos años/);
+  assert.match(bus.messages(t.id).at(-1)!.body, /hecha después de cerrarse el ticket: se lo he contado al Chat/, 'y el ticket guarda constancia');
+  assert.equal(bus.ticket(t.id).status, 'done');
+});
+
+test('tareas: huérfana porque su agente ya no existe; descartada, se cierra sin más; sin Chat, como antes', () => {
+  const bus = setup();
+  const { t } = working(bus);
+  const task = bus.createTask({ agent: 'dev', ticketId: t.id, ...LOGIN, title: 'Paga el hosting', blocking: false });
+  bus.config.agents = bus.config.agents.filter((a) => a.id !== 'dev');
+  assert.equal(bus.task(task.id).orphan, 'no-agent');
+  bus.resolveTask({ taskId: task.id, outcome: 'cant', body: 'La tarjeta ha caducado' });
+  const [c] = bus.chatConversations('lead');
+  assert.match(bus.chat(c.id)[0].body, /cuyo agente ya no existe[\s\S]*No puedo hacer la tarea T\d+ «Paga el hosting»: La tarjeta ha caducado/);
+
+  const other = bus.createTask({ agent: 'dev', ticketId: t.id, ...LOGIN, title: 'Otra', blocking: false });
+  bus.dismissTask({ taskId: other.id });
+  assert.equal(bus.task(other.id).status, 'dismissed');
+  assert.equal(bus.chatConversations('lead').length, 1, 'descartar no molesta al Chat');
+
+  // Without a Chat (no planner), it goes to its ticket as before.
+  bus.config.agents.push({ ...bus.config.agents[0], id: 'dev', name: 'dev' });
+  bus.config.planners = [];
+  const { t: t2, run } = working(bus);
+  const lone = bus.createTask({ agent: 'dev', ticketId: t2.id, ...LOGIN, title: 'Sola', blocking: false });
+  bus.complete({ agent: 'dev', ticketId: t2.id, summary: 'Hecho' });
+  bus.finishRun(run.id, { status: 'ok' });
+  bus.askAboutTask({ taskId: lone.id, body: '¿Seguro?' });
+  assert.equal(bus.ticket(t2.id).status, 'backlog', 'sin Chat, se reabre para que responda su agente');
 });
 
 test('tareas: cerrar el ticket retira las bloqueantes; el agente puede retirarlas; desde MCP', () => {
@@ -283,4 +322,53 @@ test('reply: quien abrió un ticket parado (o un planificador) le hace seguir; l
   assert.match(call('lead', { ticket_id: t.id, body: 'Sí, despliega.' }), /sigue esperando a la persona/);
   w = bus.ticket(t.id);
   assert.deepEqual([w.status, w.awaiting], ['waiting', 'human'], 'una aprobación no la da otro agente');
+});
+
+test('tareas: el agente da a elegir con botones; lo que elige la persona le llega como respuesta y le despierta', () => {
+  const bus = setup();
+  const { t, run } = working(bus);
+  const task = bus.createTask({ agent: 'dev', ticketId: t.id, ...LOGIN });
+  bus.finishRun(run.id, { status: 'ok' });
+  assert.throws(() => bus.replyToTask({ agent: 'dev', taskId: task.id, body: 'x', options: ['Solo una'] }), /de 2 a 6/);
+  bus.replyToTask({ agent: 'dev', taskId: task.id, body: 'Hay dos caminos: tu dominio o una página de Google Sites.', options: ['Mi dominio', 'Google Sites'] });
+  const m = bus.taskMessages(task.id).at(-1)!;
+  assert.deepEqual([m.options, m.chosen], [['Mi dominio', 'Google Sites'], null]);
+  assert.throws(() => bus.chooseTaskOption({ taskId: task.id, messageId: m.id, option: 'Otra' }), /no está entre/);
+  bus.chooseTaskOption({ taskId: task.id, messageId: m.id, option: 'Google Sites' });
+  assert.equal(bus.taskMessages(task.id).find((x) => x.id === m.id)!.chosen, 'Google Sites');
+  assert.match(bus.messages(t.id).at(-1)!.body, /elijo: \*\*Google Sites\*\*/);
+  assert.equal(bus.ticket(t.id).wake, true, 'despierta a su agente');
+  assert.equal(bus.task(task.id).status, 'open', 'la tarea sigue: elegir no es hacerla');
+  assert.throws(() => bus.chooseTaskOption({ taskId: task.id, messageId: m.id, option: 'Mi dominio' }), /ya elegiste/);
+});
+
+test('cosas que revisar: «Descartar» la esconde mientras diga lo mismo de los mismos tickets', () => {
+  const bus = setup();
+  const waitingFor = (title: string) => {
+    const t = ticket(bus, { from: 'human', to: 'dev', title });
+    bus.db.prepare("UPDATE tickets SET status = 'waiting', awaiting = 'human', updated_at = ? WHERE id = ?").run(new Date(Date.now() - 5 * 86_400_000).toISOString(), t.id);
+    return t;
+  };
+  const a = waitingFor('Uno');
+  const alert = bus.alerts().find((x) => x.ticketIds.includes(a.id))!;
+  assert.match(alert.key!, /^[0-9a-f]{16}$/);
+  bus.dismissAlert(alert.key!);
+  assert.ok(!bus.alerts().some((x) => x.ticketIds.includes(a.id)), 'descartada');
+  bus.db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ?').run(new Date(Date.now() - 9 * 86_400_000).toISOString(), a.id);
+  assert.ok(!bus.alerts().some((x) => x.ticketIds.includes(a.id)), 'que pasen más días no la trae de vuelta');
+  const b = waitingFor('Dos');
+  assert.ok(bus.alerts().some((x) => x.ticketIds.includes(b.id)), 'otro ticket es otro aviso');
+  assert.throws(() => bus.dismissAlert('nada'), /no existe/);
+});
+
+test('revisión: un ticket cerrado se le pasa al Chat, y queda constancia en él', () => {
+  const bus = setup();
+  const { t, run } = working(bus);
+  assert.throws(() => bus.noteReview(t.id, 1, ''), /no está cerrado/);
+  bus.complete({ agent: 'dev', ticketId: t.id, summary: 'Hecho' });
+  bus.finishRun(run.id, { status: 'ok' });
+  const c = bus.startChat({ agent: 'lead', body: `Revisa #${t.id}` });
+  bus.noteReview(t.id, c.id, 'Mira si el buscador sigue fallando con acentos');
+  assert.match(bus.messages(t.id).at(-1)!.body, new RegExp(`\\(#/chat/c/${c.id}\\)[\\s\\S]*acentos`));
+  assert.equal(bus.ticket(t.id).status, 'done', 'no se reabre: decide el Chat');
 });

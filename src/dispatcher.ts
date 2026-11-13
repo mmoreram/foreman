@@ -7,7 +7,10 @@ import { agentMcpServers, type AgentConfig, type Config } from './config.ts';
 import { messageText, ticketText } from './format.ts';
 import { LOOP_CHECK_MS } from './loop.ts';
 import { SUBAGENT_STEP, subagentArgs } from './subagents.ts';
-import { MachineStore, OPERATOR_BANS, OPERATOR_TOOLS, operatorProtocol, readSecret, sshBans } from './machines.ts';
+import { brainsNote } from './brains.ts';
+import { lanNote } from './lan.ts';
+import { UsageMeter } from './usage.ts';
+import { machinesNote, MachineStore, OPERATOR_BANS, OPERATOR_TOOLS, operatorProtocol, readSecret, sshBans } from './machines.ts';
 
 /** The bus's contract for agents, the same for every project. */
 const CONTRACT = resolve(dirname(fileURLToPath(import.meta.url)), '../docs/contract.md');
@@ -21,6 +24,27 @@ export type RunningRun = { runId: number; ticketId: number; agent: string; start
 export function todoRule(config: Config): string {
   const file = relative(config.root, config.todoFile).split(sep).join('/');
   return `La lista de tareas del proyecto (la que la persona ve en la pestaña TODO) es ${file}, relativa a la raíz del repo (ruta completa: ${config.todoFile}). Si te piden apuntar, mover o tachar tareas, hazlo en ese fichero y nunca crees otro TODO en otra carpeta: el panel no lo vería. Si no existe, créalo ahí. Formato, siempre: cada tarea es UNA línea «- [ ] Texto de la tarea» (guion, espacio, corchetes con un espacio dentro, espacio y el texto), y «- [x] Texto de la tarea» cuando está hecha; las tareas van bajo una sección «## Título» (lo que haya antes del primer «## » no sale en el panel). Nada de sub-listas debajo de una tarea, ni «* », ni números, ni casillas sin texto: el panel no las ve. Si una tarea necesita detalle, ponlo en la misma línea o divídela en varias. No cambies el texto de una tarea ya pedida: el ticket la encuentra por él.`;
+}
+
+/** For an agent with Foreman's browser (browser.ts). */
+function browserNote(config: Config): string {
+  return `
+## Tu navegador
+
+Tienes mcp__${config.mcpName}__browse: abre una página en un Chrome sin ventana, hace pasos (clic, escribir, teclas, esperar) y te devuelve el texto, los controles, los errores de la consola y las peticiones que fallan, y deja una captura en el ticket. Úsalo para probar el producto como lo usaría una persona, no para leer documentación.
+- Si la web es local y no está en marcha, arráncala aparte (\`setsid nohup … > /tmp/web.log 2>&1 < /dev/null &\`), espera a que responda y acuérdate de pararla al acabar (solo su PID).
+- Cada llamada empieza sin sesión: si hay que entrar, pon el inicio de sesión en los pasos de la misma llamada.
+- Prueba también en móvil (width 390) cuando lo que toques se vea.
+- Al cerrar, pon en «verified» qué has probado y qué ha salido, paso a paso: las capturas ya están en el ticket.
+`;
+}
+
+/** Rule 7's line about the project's checks, when it has any. */
+function checksRule(config: Config): string {
+  if (!config.checks.length) return '';
+  const list = config.checks.map((c) => `«${c.name}» (\`${c.run}\`${c.paths ? `, si tocas ${c.paths.join(', ')}` : ''}${c.agents ? `, solo para ${c.agents.join(', ')}` : ''})`).join(', ');
+  return `
+   - Comprobaciones del proyecto: cuando cierras como done después de cambiar ficheros, Foreman pasa ${list} antes de dejarte cerrar. Pon en «files» todo lo que has tocado. Si alguna falla, complete te devuelve su salida y el ticket sigue abierto: arréglalo y vuelve a cerrarlo. Pásalas tú antes, así no te pillan por sorpresa.`;
 }
 
 function protocol(config: Config, mode: DecisionMode): string {
@@ -54,7 +78,8 @@ Reglas:
 7. Subagentes (herramienta Agent, con su subagent_type): encargos que vuelven en esta misma ejecución, sin salir al tablero. Para trabajo de otro rol, algo que la persona tenga que ver o algo que haya que esperar, sigue siendo un ticket.
    - Antes de cada task_for_human, pásale el borrador entero al «revisor-de-tareas». Si dice REESCRIBIR, arréglala con lo que diga y entonces ponla.
    - Antes de complete, si has cambiado algo, pásale al «verificador» lo que pide el ticket y los ficheros que has tocado. Si dice NO CUMPLE, arréglalo y vuelve a pasárselo; si no puedes, cierra contándolo. Pon su veredicto en «verified».
-   - Para orientarte en una parte del código que no conoces, pregúntale al «explorador» en vez de leer muchos ficheros.
+   - Para orientarte en una parte del código que no conoces, pregúntale al «explorador» en vez de leer muchos ficheros.${checksRule(config)}
+8. Lecciones: si el ticket se complicó (fallaron las comprobaciones o la persona lo reabrió), complete te pide «lesson»: lo que otro agente de este proyecto tendría que saber para que no le pase lo mismo, en una o dos frases. Si lo cierras como fallido y hay algo que aprender, ponla también. La persona la revisa; si la aprueba, la leen todos. Si no hay nada que aprender, «ninguna».
 `;
 }
 
@@ -98,11 +123,11 @@ function systemPrompt(config: Config, agent: AgentConfig, ticket: Ticket, mode: 
   if (agent.machine && bus) {
     const machine = new MachineStore(bus).get(agent.machine);
     operator = operatorProtocol(config, machine, !!readSecret(config, machine.id).password);
-  }
+  } else if (bus) operator = machinesNote(bus);
   return `# Tu rol: ${agent.name} (agente «${agent.id}»)
 
 ${agent.prompt}
-${protocol(config, mode)}${operator}${ticket.deploy ? deployProtocol(ticket.deploy.target, config.deployFixAgent) : ''}
+${protocol(config, mode)}${operator}${agent.browser ? browserNote(config) : ''}${agent.lan ? lanNote((t) => `mcp__${config.mcpName}__${t}`) : ''}${brainsNote(config)}${bus?.lessonsNote() ?? ''}${ticket.deploy ? deployProtocol(ticket.deploy.target, config.deployFixAgent) : ''}
 Ahora trabajas en el ticket #${ticket.id}.`;
 }
 
@@ -220,6 +245,8 @@ export class Dispatcher {
 
   /** Holding: Foreman restarts once what runs finishes (see server.ts), so nothing new starts. */
   hold = false;
+  /** Set by the server: a reason not to start anything now (an action writing in the repo), or null. */
+  holdFor: (() => string | null) | null = null;
 
   stop() {
     this.stopped = true;
@@ -260,6 +287,12 @@ export class Dispatcher {
     if (this.blocked) return;
     // Foreman is about to restart: what runs finishes, nothing new starts.
     if (this.hold) return;
+    // Something else needs the repo to itself for a while (an action that writes in it).
+    const held = this.holdFor?.();
+    if (held) {
+      this.blocked = held;
+      return;
+    }
 
     const busy = new Set(this.runningRuns().map((r) => r.agent));
     for (const ticket of this.bus.runnable()) {
@@ -344,6 +377,9 @@ export class Dispatcher {
 
     let out: any = null;
     const digest = newDigest();
+    const meter = new UsageMeter();
+    // Its steps are in run_events already: only its tokens.
+    this.bus.tapMeter(meter, { source: 'ticket', agent: agent.id, where: `#${ticket.id}`, steps: false }, describeTool);
     // Known from the first event, so a run cut before its result can still be resumed.
     let sessionId: string | null = null;
     let lastOutput = Date.now();
@@ -360,6 +396,7 @@ export class Dispatcher {
       } catch {
         return;
       }
+      meter.feed(event);
       if (event.type === 'result') {
         out = event;
         // Its work is done: if it doesn't exit on its own, it's waiting on something it left running.
@@ -412,6 +449,7 @@ export class Dispatcher {
       log.end();
       this.running.delete(run.id);
       onLine(pending);
+      this.bus.recordUsage({ source: 'ticket', agent: agent.id, ticketId: ticket.id, ref: String(run.id) }, meter);
       const ok = !cut && (code === 0 || settled) && out && !out.is_error;
       const error = cut ?? spawnError?.message ?? (ok ? null : runError(out?.result || stderr.trim().slice(-2000) || `código de salida ${code}`));
       // A resumed session that fails may be gone; the next run starts fresh with the whole ticket.
@@ -451,7 +489,7 @@ export function runEnv(config: Config): Record<string, string> {
  * One question to Claude, outside any ticket: one turn, no tools, no saved session. Records the
  * plan usage that comes back with it. Resolves with the answer, or null if it failed.
  */
-export function askClaude(bus: Bus, config: Config, prompt: string, opts: { model?: string; timeoutMs?: number } = {}): Promise<string | null> {
+export function askClaude(bus: Bus, config: Config, prompt: string, opts: { model?: string; timeoutMs?: number; purpose?: string } = {}): Promise<string | null> {
   return new Promise((resolve) => {
     const child = spawn(
       config.claudeBin,
@@ -466,6 +504,8 @@ export function askClaude(bus: Bus, config: Config, prompt: string, opts: { mode
     child.stdin!.end(prompt);
     let pending = '';
     let answer: string | null = null;
+    const meter = new UsageMeter();
+    bus.tapMeter(meter, { source: 'ask', agent: 'Foreman', where: opts.purpose ?? 'Foreman', steps: false }, describeTool);
     child.stdout!.on('data', (d: Buffer) => {
       pending += d;
       const lines = pending.split('\n');
@@ -473,6 +513,7 @@ export function askClaude(bus: Bus, config: Config, prompt: string, opts: { mode
       for (const line of lines) {
         try {
           const event = JSON.parse(line);
+          meter.feed(event);
           if (event.type === 'rate_limit_event') bus.setQuota(event.rate_limit_info);
           if (event.type === 'result' && !event.is_error && typeof event.result === 'string') answer = event.result;
         } catch {}
@@ -480,13 +521,13 @@ export function askClaude(bus: Bus, config: Config, prompt: string, opts: { mode
     });
     const timer = setTimeout(() => child.kill('SIGTERM'), opts.timeoutMs ?? 60_000);
     child.on('error', () => (clearTimeout(timer), resolve(null)));
-    child.on('close', () => (clearTimeout(timer), resolve(answer)));
+    child.on('close', () => (clearTimeout(timer), bus.recordUsage({ source: 'ask', ref: opts.purpose ?? null }, meter), resolve(answer)));
   });
 }
 
 /** Asks for the plan usage with the smallest call there is. */
 export async function probeQuota(bus: Bus, config: Config): Promise<boolean> {
-  return (await askClaude(bus, config, 'Responde solo: ok')) !== null;
+  return (await askClaude(bus, config, 'Responde solo: ok', { purpose: 'uso del plan' })) !== null;
 }
 
 /** Words for a run's digest, for the explanation prompt. The panel has its own, with links. */
@@ -517,7 +558,7 @@ export async function explainTicket(bus: Bus, config: Config, ticketId: number):
     ticketText(bus, t),
     runs.length ? `\n## Ejecuciones\n${runText}` : '',
   ].join('\n');
-  return askClaude(bus, config, prompt, { timeoutMs: 120_000 });
+  return askClaude(bus, config, prompt, { timeoutMs: 120_000, purpose: 'explicar ticket' });
 }
 
 /** An empty digest, filled as the run's events arrive. */
@@ -611,6 +652,12 @@ export function describeTool(name: string, input: any): string {
       return 'Carga herramientas';
   }
   const bus = name.match(FOREMAN_TOOL);
+  // The local network (lan.ts): what it looked at.
+  if (bus && bus[1].startsWith('lan_')) {
+    const verb: Record<string, string> = { lan_networks: 'qué redes ve', lan_scan: 'busca aparatos', lan_ping: 'ping', lan_ports: 'puertos', lan_resolve: 'resuelve', lan_http: 'mira la web de' };
+    const what = i.host ?? i.network ?? i.name ?? i.url ?? '';
+    return `Red local · ${verb[bus[1]] ?? bus[1]}${what ? ` ${clip(String(what), 80)}` : ''}${Array.isArray(i.ports) ? `: ${i.ports.join(', ')}` : ''}`;
+  }
   if (bus) {
     const what = i.title ?? i.question ?? i.summary ?? i.body ?? i.reason ?? (i.paths ? i.paths.join(', ') : '');
     return `Foreman · ${bus[1]}${i.to ? ` → ${i.to}` : ''}${what ? `: ${clip(String(what), 120)}` : ''}`;

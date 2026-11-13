@@ -1,8 +1,8 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { BusError, MODELS, type Bus } from './bus.ts';
@@ -45,6 +45,10 @@ export type Machine = {
   advisorsLook: boolean;
   /** What they may look at besides the general state. */
   advisorCatalog: AdvisorCatalog;
+  /** How Foreman gets in (null: as before there was a choice, its own key if it made one). */
+  authMethod: AuthMethod | null;
+  /** For «own»: the private key, in ~/.ssh. */
+  authKey: string | null;
   createdAt: string;
 };
 
@@ -222,6 +226,56 @@ export function probeCommand(machine: Pick<Machine, 'name' | 'advisorCatalog'>, 
   }
 }
 
+// ── Access: how Foreman gets into a machine ─────────────────────────────────────────────────────
+
+/**
+ * default: what ssh does by itself (~/.ssh/config, the person's keys, her agent), with the saved
+ * password if it asks; password: only the password; foreman: the key Foreman made for it; own: one
+ * of the person's keys in ~/.ssh, chosen in Acceso.
+ */
+export type AuthMethod = 'default' | 'password' | 'foreman' | 'own';
+export const AUTH_METHODS: AuthMethod[] = ['default', 'password', 'foreman', 'own'];
+
+export type SshKey = { path: string; name: string; type: string; fingerprint: string; comment: string; encrypted: boolean };
+
+/** The folder of the person's keys (~/.ssh; the tests point it elsewhere). */
+export function sshDir(): string {
+  return fromEnv('SSH_DIR') ?? join(homedir(), '.ssh');
+}
+
+/** A key's fingerprint line: «256 SHA256:… comment (ED25519)». */
+function fingerprint(pub: string): { type: string; fingerprint: string; comment: string } | null {
+  const r = spawnSync('ssh-keygen', ['-lf', pub], { encoding: 'utf8' });
+  const m = (r.stdout ?? '').trim().match(/^\d+\s+(\S+)\s+(.*?)\s*\((\w+)\)$/);
+  return r.status === 0 && m ? { fingerprint: m[1], comment: m[2], type: m[3] } : null;
+}
+
+/** The person's key pairs in ~/.ssh: a .pub with its private key next to it. */
+export function ownKeys(): SshKey[] {
+  const dir = sshDir();
+  let names: string[] = [];
+  try {
+    names = readdirSync(dir).filter((n) => n.endsWith('.pub'));
+  } catch {
+    return [];
+  }
+  const out: SshKey[] = [];
+  for (const n of names.sort()) {
+    const path = join(dir, n.slice(0, -4));
+    if (!existsSync(path)) continue;
+    const info = fingerprint(`${path}.pub`);
+    if (!info) continue;
+    // Without a passphrase, ssh-keygen derives the public key from it; with one, it can't.
+    const encrypted = spawnSync('ssh-keygen', ['-y', '-P', '', '-f', path], { encoding: 'utf8', timeout: 5000 }).status !== 0;
+    out.push({ path, name: n.slice(0, -4), ...info, encrypted });
+  }
+  return out;
+}
+
+export function authLabel(method: AuthMethod, key: string | null): string {
+  return { default: 'lo que diga tu ~/.ssh/config', password: 'la contraseña', foreman: 'la clave de Foreman', own: `tu clave ${key ? basename(key) : ''}` }[method];
+}
+
 // ── Secrets: the machine's password and its own key, outside the repo and the database ─────────
 
 /** Where the secrets are: ~/.config/foreman/secrets, one folder per project. */
@@ -233,7 +287,8 @@ export function secretsDir(config: Config): string {
   return join(secretsRoot(), createHash('sha256').update(resolve(config.db)).digest('hex').slice(0, 12));
 }
 
-type Secret = { password?: string; key?: string };
+/** password: to get in and for sudo; key: Foreman's own key for it; passphrase: the person's key's, if it has one. */
+type Secret = { password?: string; key?: string; passphrase?: string };
 
 function secretFile(config: Config, id: string) {
   return join(secretsDir(config), `${id}.json`);
@@ -252,7 +307,7 @@ export function writeSecret(config: Config, id: string, secret: Secret) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
   const file = secretFile(config, id);
-  if (!secret.password && !secret.key) return void rmSync(file, { force: true });
+  if (!secret.password && !secret.key && !secret.passphrase) return void rmSync(file, { force: true });
   writeFileSync(file, JSON.stringify(secret), { mode: 0o600 });
   chmodSync(file, 0o600);
 }
@@ -299,6 +354,8 @@ function toMachine(r: Record<string, any>): Machine {
     autostart: !!r.autostart,
     advisorsLook: !!r.advisors_look,
     advisorCatalog: r.advisor_catalog ? { ...EMPTY_CATALOG, ...JSON.parse(r.advisor_catalog) } : { ...EMPTY_CATALOG },
+    authMethod: AUTH_METHODS.includes(r.auth_method) ? r.auth_method : null,
+    authKey: r.auth_key ?? null,
     createdAt: String(r.created_at),
   };
 }
@@ -402,6 +459,12 @@ export class MachineStore {
     return this.get(String(input.id));
   }
 
+  /** How Foreman gets in: only from Acceso, once it has proved it works. */
+  setAuth(id: string, method: AuthMethod, key: string | null) {
+    this.get(id);
+    this.db.prepare('UPDATE machines SET auth_method = ?, auth_key = ? WHERE id = ?').run(method, method === 'own' ? key : null, id);
+  }
+
   /** Takes it out: its tickets stay, with nobody to take them, as with an agent taken out of the foreman.json. */
   remove(config: Config, id: string) {
     this.get(id);
@@ -488,10 +551,29 @@ Foreman mantiene abierta una sesión en ella${machine.tmux ? ', dentro de tmux' 
 ${mode}
 
 Reglas de la consola:
-- La persona ve la consola en directo y puede escribir en ella. Si ha tomado el control, tus herramientas te lo dicen: no insistas; termina tu turno con check_back (unos minutos) o con ask_human si la necesitas.
+- La persona ve la consola en directo y puede escribir en ella. Si ha tomado el control, tus herramientas te lo dicen: Foreman le avisa de que la necesitas y tu ticket queda esperando. No insistas: termina tu turno, y te despiertan cuando te la devuelva.
 - Nada de programas a pantalla completa ni que se queden esperando (vim, nano, less, top sin -b, tail -f, watch): usa sus formas que terminan (cat, head, tail -n 100, top -b -n 1, journalctl --no-pager -n 200). Para algo largo, lánzalo con nohup y su log, y vuelve con check_back.
 - Contraseñas: ${hasPassword ? 'Foreman tiene guardada la de esta máquina y la escribe por ti cuando sudo la pide (usa sudo tal cual, sin -S ni -p). Cualquier otra petición de contraseña (su, mysql, un programa) no la contesta: para el comando. No la conoces y no la necesitas' : 'Foreman no tiene guardada ninguna contraseña de esta máquina. Si un comando la pide (sudo, por ejemplo), Foreman lo para; entonces pide a la persona con ask_human que la guarde en la consola o que lo haga ella'}. Nunca pidas, escribas ni intentes leer una contraseña, una clave o un token: ni en un comando, ni en un mensaje.
 - Antes de cambiar algo, mira cómo está (estado del servicio, configuración actual) y cuenta en el cierre qué había, qué cambiaste y cómo lo comprobaste.
+`;
+}
+
+/**
+ * For everyone else's runs (crew and Chat) in a project with machines: which there are, and that
+ * the way to them is a ticket to their operator. Without it an agent only sees its own computer
+ * and asks the person for SSH.
+ */
+export function machinesNote(bus: Bus): string {
+  const machines = new MachineStore(bus).list();
+  if (!machines.length) return '';
+  const list = machines.map((m) => `- ${m.name} (${address(m)}): su operador es «${m.id}».${m.role ? ` ${m.role.split('\n')[0].slice(0, 200)}` : ''}`).join('\n');
+  return `
+## Las máquinas del proyecto
+
+Trabajas en el ordenador de la persona, no en estas máquinas, y no tienes ssh. Cada máquina tiene un operador, un agente que trabaja en ella por una sesión que Foreman mantiene abierta:
+${list}
+
+Lo que haya que mirar o hacer en una de ellas (instalar, configurar, desplegar, leer logs, comprobar el estado) se le pide a su operador con create_ticket, como a cualquier otro agente: qué hace falta, por qué y cómo se sabe que está hecho. No le pidas a la persona acceso por SSH: ya lo tiene el operador.
 `;
 }
 
@@ -518,6 +600,10 @@ export type SessionView = {
   hostKeys: string[] | null;
   /** Who it enters as: the machine's user, or the one ssh would use. */
   user: string | null;
+  /** The operator needs the keyboard the person has: since when, for which tickets. */
+  wanted: { since: string; tickets: number[] } | null;
+  /** How it gets in, in words. */
+  access: string;
   /** Approved commands waiting for the keyboard to come back. */
   waiting: number;
 };
@@ -603,6 +689,21 @@ export class MachineSession {
   private wanted = false;
   /** The operator's command going now: what it typed, and the output since. */
   busy: { id: number; command: string; nonce: string; startedAt: string; since: number; start: number | null; asked: number; answers: boolean; interruptedAt?: number } | null = null;
+  /**
+   * Tickets that need the keyboard while the person has it: «console» ones wait for it (their
+   * operator ended its turn), «approved» ones are commands she approved, waiting to be typed.
+   * Shown to her as «… necesita la consola»; given back, the «console» ones wake.
+   */
+  wants = new Map<number, { kind: 'console' | 'approved'; since: string }>();
+  /** Set by the hub: wakes the tickets that waited for the console. */
+  onGivenBack: ((ticketIds: number[]) => void) | null = null;
+
+  want(ticketId: number, kind: 'console' | 'approved') {
+    if (this.wants.has(ticketId)) return;
+    this.wants.set(ticketId, { kind, since: now() });
+    this.onChange();
+  }
+
   /** When the person last typed, and when the operator last ran something: it's told if she used the console meanwhile. */
   humanAt = 0;
   agentAt = 0;
@@ -627,6 +728,25 @@ export class MachineSession {
     const key = this.secret().key;
     return key && existsSync(key) ? key : null;
   }
+  /** A passphrase typed without «Recordar»: until Foreman stops. */
+  private sessionPassphrase: string | null = null;
+  private passphrase(): string | null {
+    return this.sessionPassphrase ?? this.secret().passphrase ?? null;
+  }
+  /** How it gets in now: the chosen one; before there was a choice, its own key if it made one. */
+  authMethod(): AuthMethod {
+    return this.machine.authMethod ?? (this.keyPath() ? 'foreman' : 'default');
+  }
+  /** ssh's options for a way in. */
+  private authArgs(method: AuthMethod, key: string | null): string[] {
+    if (method === 'password') return ['-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=keyboard-interactive,password'];
+    if (method === 'foreman') {
+      const k = this.keyPath();
+      return k ? ['-i', k, '-o', 'IdentitiesOnly=yes'] : [];
+    }
+    if (method === 'own' && key) return ['-i', key, '-o', 'IdentitiesOnly=yes'];
+    return [];
+  }
 
   view(waiting = 0): SessionView {
     return {
@@ -637,7 +757,9 @@ export class MachineSession {
       tmux: this.tmux,
       hasPassword: !!this.password(),
       hasKey: !!this.keyPath(),
+      access: authLabel(this.authMethod(), this.machine.authKey),
       hostKeys: this.hostKeys,
+      wanted: this.control === 'human' && this.wants.size ? { since: [...this.wants.values()].map((w) => w.since).sort()[0], tickets: [...this.wants.keys()] } : null,
       user: this.who(),
       waiting,
     };
@@ -671,8 +793,9 @@ export class MachineSession {
   }
 
   /** The base of every ssh call: the host keys files, the password helper, keepalives. */
-  private sshBase(): { bin: string; args: string[]; env: NodeJS.ProcessEnv } {
-    const key = this.keyPath();
+  private sshBase(auth?: { method: AuthMethod; key: string | null; passphrase?: string | null }): { bin: string; args: string[]; env: NodeJS.ProcessEnv } {
+    const method = auth?.method ?? this.authMethod();
+    const key = auth ? auth.key : this.machine.authKey;
     const known = `${join(homedir(), '.ssh', 'known_hosts')} ${knownHostsFile()}`;
     return {
       bin: fromEnv('SSH_BIN') ?? 'ssh',
@@ -683,7 +806,7 @@ export class MachineSession {
         '-o', 'ServerAliveCountMax=3',
         '-o', 'ConnectTimeout=15',
         '-o', 'NumberOfPasswordPrompts=1',
-        ...(key ? ['-i', key, '-o', 'IdentitiesOnly=yes'] : []),
+        ...this.authArgs(method, key),
       ],
       env: {
         ...process.env,
@@ -692,6 +815,7 @@ export class MachineSession {
         SSH_ASKPASS_REQUIRE: 'force',
         DISPLAY: process.env.DISPLAY || ':0',
         FOREMAN_SSH_SECRET: this.password() ?? '',
+        FOREMAN_SSH_PASSPHRASE: (auth?.passphrase ?? this.passphrase()) || '',
       },
     };
   }
@@ -884,6 +1008,11 @@ export class MachineSession {
   setControl(who: 'agent' | 'human') {
     this.control = who;
     if (who === 'human') this.humanAt = Date.now();
+    if (who === 'agent' && this.wants.size) {
+      const waiting = [...this.wants].filter(([, w]) => w.kind === 'console').map(([id]) => id);
+      this.wants.clear();
+      if (waiting.length) this.onGivenBack?.(waiting);
+    }
     this.onChange();
   }
 
@@ -1156,8 +1285,10 @@ export class MachineSession {
   }
 
   /** «Usar una clave en vez de la contraseña»: a key just for this machine, into its authorized_keys. */
-  async installKey(): Promise<void> {
-    if (this.state !== 'on') throw new BusError('conecta antes con la máquina');
+  // ── Acceso ──
+
+  /** Foreman's own key for this machine: made the first time it's needed. */
+  private foremanKey(): string {
     const dir = secretsDir(this.config);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const key = join(dir, `${this.machine.id}_ed25519`);
@@ -1165,13 +1296,143 @@ export class MachineSession {
       const g = spawnSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-C', `foreman-${this.machine.id}`, '-f', key, '-q'], { encoding: 'utf8' });
       if (g.status !== 0) throw new BusError(`no he podido crear la clave: ${g.stderr}`);
     }
-    const pub = readFileSync(`${key}.pub`, 'utf8').trim();
+    if (this.secret().key !== key) writeSecret(this.config, this.machine.id, { ...this.secret(), key });
+    return key;
+  }
+
+  /** One of the person's keys, as listed (nothing else in ~/.ssh, and not by any other path). */
+  private ownKey(path: unknown): SshKey {
+    const k = ownKeys().find((x) => x.path === path);
+    if (!k) throw new BusError('esa clave no está en tu ~/.ssh (con su .pub al lado)');
+    return k;
+  }
+
+  /** The public keys the machine lets in now (its user's authorized_keys), as «type base64». */
+  private async authorized(): Promise<Set<string> | null> {
+    if (this.state !== 'on') return null;
+    const r = await this.exec('cat "$HOME/.ssh/authorized_keys" 2>/dev/null; true', 15_000);
+    return new Set(r.stdout.split('\n').map((l) => l.trim().split(/\s+/).slice(0, 2).join(' ')).filter(Boolean));
+  }
+
+  private static keyId(pubFile: string): string {
+    return readFileSync(pubFile, 'utf8').trim().split(/\s+/).slice(0, 2).join(' ');
+  }
+
+  /** Acceso, for the panel: how it gets in now, and what it could use instead. */
+  async access() {
+    const method = this.authMethod();
+    const installed = await this.authorized().catch(() => null);
+    const foreman = this.keyPath();
+    const foremanInfo = foreman ? fingerprint(`${foreman}.pub`) : null;
+    return {
+      method,
+      key: this.machine.authKey,
+      label: authLabel(method, this.machine.authKey),
+      hasPassword: !!this.password(),
+      hasPassphrase: !!this.passphrase(),
+      connected: this.state === 'on',
+      foremanKey: foreman ? { fingerprint: foremanInfo?.fingerprint ?? '', installed: installed ? installed.has(MachineSession.keyId(`${foreman}.pub`)) : null } : null,
+      keys: ownKeys().map((k) => ({ ...k, installed: installed ? installed.has(MachineSession.keyId(`${k.path}.pub`)) : null })),
+    };
+  }
+
+  /**
+   * Tries a way in on a connection of its own (the open one stays as it is). Resolves with null if
+   * it got in, or with why not.
+   */
+  private tryAuth(method: AuthMethod, key: string | null, passphrase: string | null): Promise<string | null> {
+    return new Promise((done) => {
+      const base = this.sshBase({ method, key, passphrase });
+      // A key has to get in by itself: no falling back to the password, or the test would prove nothing.
+      const only = method === 'foreman' || method === 'own' ? ['-o', 'PreferredAuthentications=publickey'] : [];
+      const child = spawn(base.bin, [...base.args, ...only, '-o', 'ControlMaster=no', '-o', 'ControlPath=none', ...hostArgs(this.machine.host, this.machine.user), 'true'], {
+        env: base.env,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      let err = '';
+      child.stderr!.on('data', (d) => (err += d));
+      const timer = setTimeout(() => child.kill('SIGTERM'), 30_000);
+      child.on('error', (e) => (err += e.message));
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0) return done(null);
+        const last = err.trim().split('\n').filter((l) => !/^Warning: Permanently added/.test(l)).pop() ?? '';
+        done(/Permission denied/i.test(last) ? `la máquina no deja entrar como «${this.who()}» con ${authLabel(method, key)}` : last || `ssh terminó con código ${code}`);
+      });
+    });
+  }
+
+  /**
+   * «Probar y usar»: tries the new way in apart from the open connection; only if it gets in is it
+   * kept, for the next connection (with tmux the session goes on where it was). If it doesn't,
+   * nothing changes.
+   */
+  async setAccess(input: { method?: unknown; key?: unknown; passphrase?: unknown; remember?: unknown }, store: MachineStore) {
+    const method = String(input.method ?? '') as AuthMethod;
+    if (!AUTH_METHODS.includes(method)) throw new BusError(`el acceso tiene que ser ${AUTH_METHODS.join(', ')}`);
+    let key: string | null = null;
+    let passphrase: string | null = null;
+    if (method === 'password' && !this.password()) throw new BusError('no hay contraseña guardada: escríbela primero en la consola, cuando la pida');
+    if (method === 'foreman') {
+      if (!this.keyPath()) throw new BusError('Foreman aún no tiene clave para esta máquina: instálala primero («Crear e instalar la clave de Foreman»)');
+    }
+    if (method === 'own') {
+      const k = this.ownKey(input.key);
+      key = k.path;
+      if (k.encrypted) {
+        passphrase = typeof input.passphrase === 'string' && input.passphrase ? input.passphrase : this.machine.authKey === key ? this.passphrase() : null;
+        if (!passphrase) throw new BusError(`${k.name} tiene frase de paso: escríbela`);
+      }
+    }
+    const failed = await this.tryAuth(method, key, passphrase);
+    if (failed) throw new BusError(`No ha cambiado nada: ${failed}.`);
+    store.setAuth(this.machine.id, method, key);
+    this.machine = store.get(this.machine.id);
+    // The passphrase that worked: saved («Recordar») or for this run of Foreman.
+    if (method === 'own' && passphrase) {
+      if (input.remember) writeSecret(this.config, this.machine.id, { ...this.secret(), passphrase });
+      else {
+        const { passphrase: _, ...rest } = this.secret();
+        writeSecret(this.config, this.machine.id, rest);
+        this.sessionPassphrase = passphrase;
+      }
+    } else if (method !== 'own' && this.secret().passphrase) {
+      const { passphrase: _, ...rest } = this.secret();
+      writeSecret(this.config, this.machine.id, rest);
+    }
+    this.note(`acceso: desde la próxima conexión entra con ${authLabel(method, key)} (probado)`);
+    this.onChange();
+  }
+
+  /** Adds a public key to the machine's authorized_keys (Foreman's, made if needed, or one of the person's). Changes nothing else. */
+  async installKey(which: unknown = 'foreman'): Promise<void> {
+    if (this.state !== 'on') throw new BusError('conecta antes con la máquina');
+    const pubFile = which === 'foreman' ? `${this.foremanKey()}.pub` : `${this.ownKey(which).path}.pub`;
+    const pub = readFileSync(pubFile, 'utf8').trim();
     const r = await this.exec(
       `mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh" && touch "$HOME/.ssh/authorized_keys" && chmod 600 "$HOME/.ssh/authorized_keys" && (grep -qxF ${shellQuote(pub)} "$HOME/.ssh/authorized_keys" || echo ${shellQuote(pub)} >> "$HOME/.ssh/authorized_keys")`,
     );
     if (r.code !== 0) throw new BusError(`no he podido instalarla: ${r.stderr.trim() || `código ${r.code}`}`);
-    writeSecret(this.config, this.machine.id, { ...this.secret(), key });
-    this.note('clave instalada: desde ahora entra con ella');
+    this.note(`clave ${which === 'foreman' ? 'de Foreman' : basename(String(which))} añadida a ~/.ssh/authorized_keys de la máquina`);
+    this.onChange();
+  }
+
+  /** Takes Foreman's key out of the machine and forgets it. Only when it isn't the way in. */
+  async removeForemanKey(): Promise<void> {
+    const key = this.keyPath();
+    if (!key) throw new BusError('Foreman no tiene clave para esta máquina');
+    if (this.authMethod() === 'foreman') throw new BusError('ahora entra con ella: cambia antes a otro acceso');
+    if (this.state !== 'on') throw new BusError('conecta antes con la máquina');
+    const pub = readFileSync(`${key}.pub`, 'utf8').trim();
+    const r = await this.exec(
+      `f="$HOME/.ssh/authorized_keys"; [ -f "$f" ] || exit 0; { grep -vxF ${shellQuote(pub)} "$f" || true; } > "$f.foreman-tmp" && cat "$f.foreman-tmp" > "$f"; rm -f "$f.foreman-tmp"`,
+    );
+    if (r.code !== 0) throw new BusError(`no he podido quitarla: ${r.stderr.trim() || `código ${r.code}`}`);
+    const { key: _, ...rest } = this.secret();
+    writeSecret(this.config, this.machine.id, rest);
+    rmSync(key, { force: true });
+    rmSync(`${key}.pub`, { force: true });
+    this.note('clave de Foreman quitada de la máquina y olvidada');
     this.onChange();
   }
 }
@@ -1224,6 +1485,15 @@ export class Machines {
           if (t.awaiting === 'machine') this.bus.machineCommandDone(t.id, `Foreman se reinició mientras se ejecutaba el comando aprobado:\n\n    ${c.input.command}\n\nNo se sabe cómo acabó: míralo con terminal_read.`);
         } catch {}
       }
+    // Tickets that waited for the console when Foreman stopped: the console starts with the operator again.
+    for (const t of this.bus.tickets({ status: 'doing' }))
+      if (t.awaiting === 'machine' && this.bus.config.agents.find((a) => a.id === t.owner)?.machine) {
+        const pending = this.bus.db.prepare("SELECT 1 FROM machine_commands WHERE ticket_id = ? AND status IN ('pending', 'approved', 'queued', 'running')").get(t.id);
+        if (!pending)
+          try {
+            this.bus.machineCommandDone(t.id, 'Foreman se ha reiniciado: la consola vuelve a ser tuya. Sigue con lo que ibas a hacer (mira antes terminal_read).');
+          } catch {}
+      }
     if (connect) this.autoconnect();
     this.timer = setInterval(() => this.pump(), 300);
   }
@@ -1241,7 +1511,15 @@ export class Machines {
   session(id: string): MachineSession {
     const m = this.store.get(id);
     let s = this.sessions.get(id);
-    if (!s) this.sessions.set(id, (s = new MachineSession(m, this.config, this.onChange)));
+    if (!s) {
+      this.sessions.set(id, (s = new MachineSession(m, this.config, this.onChange)));
+      s.onGivenBack = (ids) => {
+        for (const t of ids)
+          try {
+            this.bus.machineCommandDone(t, `La persona te ha devuelto la consola de ${s!.machine.name}: sigue con lo que ibas a hacer (mira antes terminal_read, por si dejó algo distinto).`);
+          } catch {}
+      };
+    }
     s.machine = m;
     return s;
   }
@@ -1263,7 +1541,8 @@ export class Machines {
       const s = this.sessions.get(m.id);
       const view: SessionView = s?.view(waiting) ?? {
         state: 'off', detail: null, control: 'agent', busy: null, tmux: null, waiting,
-        hasPassword: !!readSecret(this.config, m.id).password, hasKey: !!readSecret(this.config, m.id).key, hostKeys: null, user: m.user,
+        hasPassword: !!readSecret(this.config, m.id).password, hasKey: !!readSecret(this.config, m.id).key, hostKeys: null, user: m.user, wanted: null,
+        access: authLabel(m.authMethod ?? (readSecret(this.config, m.id).key ? 'foreman' : 'default'), m.authKey),
       };
       return { ...m, session: view };
     });
@@ -1285,6 +1564,7 @@ export class Machines {
         continue;
       }
       // An approved command waits for the keyboard and for the operator's last one to finish.
+      if (c.status === 'approved' && s.state === 'on' && s.control === 'human' && c.ticketId) s.want(c.ticketId, 'approved');
       if (c.status === 'approved' && (s.state !== 'on' || s.control !== 'agent' || s.busy)) continue;
       this.working.add(c.id);
       this.store.start(c.id);
@@ -1348,6 +1628,16 @@ export class Machines {
         const r = await s.query(command);
         return this.store.finish(c.id, { status: 'done', output: `Código de salida: ${r.exitCode ?? '?'}\n${r.output || '(no escribió nada)'}`, exitCode: r.exitCode });
       }
+      // The person has the keyboard: the ticket waits for it, and she hears that it's needed.
+      if ((c.kind === 'run' || c.kind === 'send') && s.state === 'on' && s.control === 'human' && c.status !== 'approved') {
+        if (c.ticketId) {
+          this.bus.awaitConsole(c.ticketId, m.name);
+          s.want(c.ticketId, 'console');
+        }
+        throw new BusError(
+          'la persona está usando la consola. Foreman le ha avisado de que la necesitas y tu ticket queda esperando: termina tu turno ahora, sin check_back. Cuando te la devuelva, te despierta aquí mismo.',
+        );
+      }
       if (c.kind === 'send') {
         await s.send(c.input, m.mode);
         await new Promise((r) => setTimeout(r, 800));
@@ -1400,7 +1690,12 @@ export class Machines {
  */
 export function sshBans(): string[] {
   const root = secretsRoot();
-  return ['Bash(ssh:*)', 'Bash(scp:*)', 'Bash(sftp:*)', 'Bash(rsync:*)', 'Bash(mosh:*)', 'Bash(ssh-add:*)', 'Bash(ssh-agent:*)', `Read(/${root}/**)`, `Edit(/${root}/**)`];
+  // ~/.ssh too: the person's own keys (one may open the machines) are no agent's business.
+  const ssh = join(homedir(), '.ssh');
+  return [
+    'Bash(ssh:*)', 'Bash(scp:*)', 'Bash(sftp:*)', 'Bash(rsync:*)', 'Bash(mosh:*)', 'Bash(ssh-add:*)', 'Bash(ssh-agent:*)', 'Bash(ssh-keygen:*)', 'Bash(ssh-copy-id:*)',
+    `Read(/${root}/**)`, `Edit(/${root}/**)`, `Read(/${ssh}/**)`, `Edit(/${ssh}/**)`,
+  ];
 }
 
 /** The tools an operator's run gets: Foreman's, and reading the repo. Nothing local that runs or writes, and no web. */

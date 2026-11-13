@@ -97,3 +97,16 @@ Una pestaña **Loop**, si el proyecto tiene `loopAgent`:
 - `settings.loop`: el encargo y su estado, en JSON.
 - La tabla `loop_turns`: `id`, `ticket_id`, `opened_at`, `decided_at`, `decision`, `reason`, `wake_at`, `tickets` (JSON), `five_hour` y `seven_day` (el % al abrir).
 - Columnas nuevas en `tickets`, con su migración: `loop_turn` (el turno del que es ticket) y `from_loop` (el turno que lo abrió).
+
+## 8. Objetivo medible
+
+Añadido el 2026-11-12. El encargo puede llevar un **número** que perseguir: el tiempo de carga, la cobertura de tests, los errores del lint.
+
+- **`metric`** en el encargo: `name` («Tiempo de carga»), `command` (imprime un número; cuenta el último que salga, con punto o coma), `target`, `better` (`lower`: hay que bajarlo hasta la meta; `higher`: subirlo) y `unit`.
+- **Lo mide `serve`**, como una comprobación (`runCheck`, 5 minutos como mucho), en la raíz del proyecto. El latido no abre un turno sin una medida de los últimos **10 minutos**: si no la hay, la pide («Midiendo «Tiempo de carga»») y espera. Se mide después de que terminen los tickets del turno anterior, así que cada turno ve el efecto del trabajo.
+- **Al llegar a la meta**, el loop pasa a `done` solo, con el valor en el motivo («Objetivo alcanzado: «Tiempo de carga» está en 0,8 s (meta: ≤ 1 s)»).
+- **El turno** lleva la medida en su contexto: el comando, la meta, el valor actual y la evolución de las últimas 8. Si la última medida falló, su salida, y la instrucción de arreglar la medida antes que nada.
+- **Una medida que falla** (el comando sale con error o no imprime ningún número) se guarda y no para el loop.
+- **Cambiar la métrica** borra las medidas anteriores.
+- Tabla `loop_measures`: `id`, `at`, `value`, `ok`, `output` (las últimas 200).
+- **Panel:** en el formulario, «Con un objetivo medible»; en el encargo, el valor, la meta y una línea con la evolución.

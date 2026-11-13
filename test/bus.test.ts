@@ -13,6 +13,7 @@ import { parseTodo } from '../src/todo.ts';
 import { tools } from '../src/mcp.ts';
 import { ticket } from './helpers.ts';
 import { Chat } from '../src/chat.ts';
+import * as usage from '../src/usage.ts';
 import { addProject, loadProjects, removeProject, renameProject } from '../src/projects.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -132,6 +133,35 @@ test('una ejecución cortada por tiempo se reintenta sola y, si se repite, va al
   bus.answer({ ticketId: t.id, body: 'Sigue' });
   cut();
   assert.match(bus.messages(t.id).at(-1)!.body, /Reintento automático 1 de 2/);
+});
+
+test('una ejecución que se corta una y otra vez: el planificador mira qué pasa y le dice cómo seguir; a la tercera, la persona', () => {
+  const { bus } = setup({ maxTimeoutRetries: 1 });
+  bus.config.planners = ['b'];
+  const t = ticket(bus, { from: 'human', to: 'a', title: 'Import enorme' });
+  const cut = () => bus.finishRun(bus.startRun(t.id).run.id, { status: 'timeout', sessionId: 's1', error: 'Se cortó.', result: 'Sigo importando el lote 3' });
+  const escalate = () => {
+    cut();
+    cut();
+    const w = bus.ticket(t.id);
+    assert.deepEqual([w.status, w.awaiting], ['doing', 'tickets'], 'no se queda esperando a la persona');
+    const look = bus.ticket(w.waitFor[0]);
+    assert.deepEqual([look.owner, look.from, look.priority], ['b', 'system', 'alta']);
+    assert.match(look.title, new RegExp(`Desbloquear #${t.id}`));
+    assert.match(look.spec!.context, /Sigo importando el lote 3/);
+    assert.match(bus.messages(t.id).at(-1)!.body, new RegExp(`se lo he pasado a b \\(#${look.id}\\) para que vea qué pasa`));
+    // Its answer wakes the cut ticket, in its session.
+    const { run } = bus.startRun(look.id);
+    bus.complete({ agent: 'b', ticketId: look.id, summary: 'Haz el import por lotes de 1000 y cierra cada lote con check_back' });
+    bus.finishRun(run.id, { status: 'ok' });
+    assert.equal(bus.ticket(t.id).wake, true);
+    assert.match(bus.messages(t.id).map((m) => m.body).join('\n'), /por lotes de 1000/);
+  };
+  escalate();
+  escalate();
+  cut();
+  cut();
+  assert.deepEqual([bus.ticket(t.id).status, bus.ticket(t.id).awaiting], ['waiting', 'human'], 'dos veces ya: ahora decide la persona');
 });
 
 test('extremo a extremo: una ejecución colgada se corta y se reintenta retomando la sesión', async () => {
@@ -952,4 +982,110 @@ test('reinicio: una respuesta del Chat cortada se vuelve a pedir; una ya respond
   assert.deepEqual(bus.chatPending('a'), []);
   assert.equal(bus.chatReopenInterrupted('a'), 1);
   assert.deepEqual(bus.chatPending('a'), [cut.id]);
+});
+
+test('chat: se entera de cómo acaban sus tickets (una nota que no lo despierta) y los avisos que pone lo despiertan', async () => {
+  const { bus, config, path, dir } = setup();
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), planners: ['a'] }));
+  config.planners = ['a'];
+  const log = join(dir, 'calls.log');
+  process.env.FAKE_CLAUDE_LOG = log;
+  const mcp = [process.execPath, '--disable-warning=ExperimentalWarning', join(HERE, '../src/cli.ts'), 'mcp', '--config', path];
+  const chat = new Chat(bus, config, mcp, () => {});
+  const replies = (id: number) => bus.chat(id).filter((m) => m.author === 'a');
+  try {
+    const one = chat.start('abre un ticket a b').id;
+    await until(() => replies(one).length === 1 && !chat.running().length);
+    const [opened] = bus.tickets({ owner: 'b' });
+    // Another ticket, not opened from here, that the Chat chooses to watch, with the one it opened.
+    const other = bus.createTicket({ from: 'a', to: 'b', title: 'Otro', why: 'x', doneWhen: ['Hecho'] });
+    const asked = bus.chat(one).at(-1)!.id;
+    const watchTool = (name: string) => tools(bus, { agent: 'a', chatMessageId: asked }).find((t) => t.name === name)!;
+    assert.ok(!tools(bus, { agent: 'a' }).some((t) => t.name === 'watch_tickets'), 'solo en el chat');
+    const said = await watchTool('watch_tickets').call!({ ticket_ids: [opened.id, other.id], then: 'Revisa los dos y cuéntaselo' });
+    assert.match(said, /Aviso 1 puesto: te despertaré aquí cuando se cierren #\d+, #\d+/);
+    assert.deepEqual(bus.chatWatches(one).map((w) => w.tickets), [[opened.id, other.id]]);
+    // The first closes: the watch waits for the other, and the Chat isn't woken by the note.
+    bus.complete({ agent: 'b', ticketId: opened.id, summary: 'Hecho el primero' });
+    const notes = () => bus.chat(one).filter((m) => m.author === 'foreman');
+    assert.deepEqual(notes().map((m) => m.via), ['note']);
+    assert.match(notes()[0].body, new RegExp(`^#${opened.id} «Desde el chat» \\(b\\): terminado\\. Hecho el primero`));
+    assert.deepEqual(bus.chatPending('a'), [], 'una nota no lo despierta');
+    chat.pumpPending();
+    assert.equal(chat.running().length, 0);
+    // The second closes: the watch fires and wakes it, with both results and what it said it'd do.
+    bus.complete({ agent: 'b', ticketId: other.id, summary: 'Hecho el segundo' });
+    assert.deepEqual(notes().map((m) => m.via), ['note', 'watch'], 'el ticket que no abrió aquí no deja nota; el aviso, sí');
+    assert.match(notes()[1].body, /Hecho el primero[\s\S]*Hecho el segundo[\s\S]*Dijiste que entonces harías esto: Revisa los dos y cuéntaselo$/);
+    assert.deepEqual(bus.chatWatches(one), [], 'cumplido');
+    chat.pumpPending();
+    await until(() => replies(one).length === 2 && !chat.running().length);
+    const calls = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.match(calls.at(-1).prompt, /^\(Aviso del tablero, no es de la persona\) #\d+ «Desde el chat»[\s\S]*\n\n\(Aviso del tablero, no es de la persona\) Se han cerrado/, 'la nota va con el aviso');
+    // Watching something closed, or too much, says so; a watch can be taken off.
+    await assert.rejects(async () => watchTool('watch_tickets').call!({ ticket_ids: [opened.id], then: 'x' }), /ya está cerrado/);
+    const third = bus.createTicket({ from: 'a', to: 'b', title: 'Tercero', why: 'x', doneWhen: ['Hecho'] });
+    await watchTool('watch_tickets').call!({ ticket_ids: [third.id], mode: 'any', then: 'Sigue' });
+    assert.match(await watchTool('unwatch_tickets').call!({ watch_id: 2 }), /Aviso 2 quitado/);
+    bus.closeTicket({ ticketId: third.id });
+    assert.equal(notes().length, 2, 'quitado: no avisa');
+  } finally {
+    chat.stop();
+  }
+});
+
+test('el pulso del panel: pasos por minuto, lo último de cada ejecución y los carriles', () => {
+  const { bus } = setup();
+  const t1 = ticket(bus, { from: 'human', to: 'a', title: 'Uno' });
+  const t2 = ticket(bus, { from: 'human', to: 'b', title: 'Dos' });
+  const r1 = bus.startRun(t1.id).run;
+  const r2 = bus.startRun(t2.id).run;
+  bus.addRunEvent(r1.id, 'info', 'Sesión iniciada');
+  bus.addRunEvent(r1.id, 'tool', '$ ls');
+  bus.addRunEvent(r1.id, 'text', 'Miro los ficheros');
+  bus.addRunEvent(r2.id, 'tool', 'Lee src/a.ts');
+  bus.addRunEvent(r2.id, 'tool_error', 'No existe');
+  bus.finishRun(r2.id, { status: 'error', error: 'falló' });
+
+  const live = bus.live();
+  // «info» lines are not steps.
+  assert.equal(live.today, 4);
+  assert.deepEqual(live.steps.map((s) => s.summary), ['No existe', 'Lee src/a.ts', 'Miro los ficheros', '$ ls']);
+  assert.equal(live.steps[0].agent, 'b');
+  assert.equal(live.steps[0].ticketId, t2.id);
+  assert.equal(live.minutes, 30);
+  assert.equal(live.perMinute.a.length, 30);
+  assert.equal(live.perMinute.a.at(-1), 2);
+  assert.equal(live.perMinute.b.at(-1), 2);
+  // The step each open run is on; the closed one has none.
+  assert.equal(live.current[t1.id]?.summary, 'Miro los ficheros');
+  assert.equal(live.current[t2.id], undefined);
+  // Both runs on the lanes, with their ticket's title.
+  assert.deepEqual(
+    live.runs.map((r) => [r.agent, r.title, r.endedAt === null]),
+    [
+      ['a', 'Uno', true],
+      ['b', 'Dos', false],
+    ],
+  );
+});
+
+test('pulso: los pasos de fuera de los tickets y los tokens de todos salen en directo', () => {
+  const { bus } = setup();
+  const { UsageMeter } = usage;
+  const advisor = new UsageMeter();
+  bus.tapMeter(advisor, { source: 'advisor', agent: 'negocio', where: 'Consejero', href: '#/advisor/negocio/c/3', steps: true }, (name) => `usa ${name}`);
+  const msg = (id: string, usage: object, content: object[] = []) => ({ type: 'assistant', message: { id, model: 'claude-x', usage, content } });
+  advisor.feed(msg('m1', { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 99999 }, [{ type: 'tool_use', name: 'WebSearch', input: {} }]));
+  // The same message again (another block), with more output: only the difference counts.
+  advisor.feed(msg('m1', { input_tokens: 100, output_tokens: 40, cache_creation_input_tokens: 60 }, [{ type: 'tool_use', name: 'StructuredOutput', input: {} }]));
+  const ticketRun = new UsageMeter();
+  bus.tapMeter(ticketRun, { source: 'ticket', agent: 'a', where: '#1', steps: false }, (name) => name);
+  ticketRun.feed(msg('m2', { input_tokens: 5, output_tokens: 5 }, [{ type: 'tool_use', name: 'Read', input: {} }]));
+  const live = bus.live();
+  assert.equal(live.tokensPerMinute.reduce((a, b) => a + b, 0), 100 + 40 + 60 + 10, 'sin lo que relee de la caché');
+  assert.deepEqual(live.steps.map((s) => [s.agent, s.summary, s.ticketId, s.where, s.href]), [['negocio', 'usa WebSearch', 0, 'Consejero', '#/advisor/negocio/c/3']], 'el paso del ticket ya está en run_events');
+  assert.equal(live.perMinute.negocio.at(-1), 1);
+  assert.deepEqual(Object.values(live.current).map((s) => s.agent), ['negocio'], 'está trabajando');
+  assert.equal(live.today, 1);
 });

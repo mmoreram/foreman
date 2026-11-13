@@ -6,10 +6,10 @@ const imageList = (images: Attachment[]) =>
   images.map((a, i) => `${i + 1}. ${a.path}${a.source ? ` (copia de ${a.source})` : ` («${a.name}»)`}`).join('\n');
 
 const STATUS: Record<Ticket['status'], string> = {
-  backlog: 'Backlog',
-  doing: 'Doing',
+  backlog: 'Por hacer',
+  doing: 'En marcha',
   waiting: 'Esperando al humano',
-  done: 'Done',
+  done: 'Hecho',
 };
 
 export function ticketLine(t: Ticket): string {

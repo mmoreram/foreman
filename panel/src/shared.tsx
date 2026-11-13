@@ -1,3 +1,4 @@
+import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 // Types, people and small helpers shared by the panel's views.
 
@@ -172,6 +173,8 @@ export type Agent = {
   mcp?: string[];
   /** An operator: the machine it works on. */
   machine?: string | null;
+  /** It may read the local network (src/lan.ts): its dot is a network sign. */
+  lan?: boolean;
 };
 export type AgentStats = {
   id: string;
@@ -183,7 +186,9 @@ export type AgentStats = {
 };
 export type RunningRun = { runId: number; ticketId: number; agent: string; startedAt: string };
 export type ProjectSummary = { id: string; name: string; waiting: number; tasks?: number; running: number };
-export type ReportResult = { summary: string; files: string[]; verified: string; pending: string } | { text: string };
+export type ReportResult = { summary: string; files: string[]; verified: string; pending: string; checks?: CheckResult[] } | { text: string };
+/** A project check Foreman ran before letting a ticket close (src/checks.ts). */
+export type CheckResult = { name: string; ok: boolean; ms: number; output: string };
 export type ReportTicket = {
   id: number;
   title: string;
@@ -211,7 +216,7 @@ export type Report = {
   tasks: HumanTask[];
 };
 export type TaskStatus = 'open' | 'done' | 'cant' | 'cancelled' | 'dismissed';
-export type TaskMessage = { id: number; taskId: number; author: string; kind: 'question' | 'answer' | 'note' | 'system'; body: string; createdAt: string };
+export type TaskMessage = { id: number; taskId: number; author: string; kind: 'question' | 'answer' | 'note' | 'system'; body: string; createdAt: string; options?: string[] | null; chosen?: string | null };
 export type HumanTask = {
   id: number;
   /** Null for a task the Chat gave. */
@@ -234,8 +239,14 @@ export type HumanTask = {
   createdAt: string;
   resolvedAt: string | null;
   updatedAt: string;
+  /** Its ticket closed («closed») or its agent is gone («no-agent»): what you do with it goes to the Chat. */
+  orphan?: 'closed' | 'no-agent' | null;
+  ticketOwner?: string | null;
   messages?: TaskMessage[];
 };
+/** Something that needs the person now, settled in a click (server.ts, notices): shown under the bar. */
+export type NoticeAction = { label: string; primary?: boolean; post?: string; body?: unknown; href?: string; confirm?: string };
+export type Notice = { id: string; who: string; color: string | null; text: string; tickets: number[]; since: string; actions: NoticeAction[] };
 /** Restarting Foreman: see RestartInfo in server.ts. */
 export type RestartInfo = { pending: boolean; waiting: number; supervised: boolean; boot: string };
 export type State = {
@@ -260,6 +271,11 @@ export type State = {
   /** Consejeros: agents to talk to in saved conversations, outside the board. */
   advisors?: AdvisorSummary[];
   machines?: MachineView[];
+  notices?: Notice[];
+  /** Acciones going or waiting for the agents (src/actions.ts). */
+  actions?: { running: number; waiting: number };
+  /** Fantasmas: studies being prepared, going or writing their report (src/ghosts.ts). */
+  ghosts?: { active: number };
   quota: Quota | null;
   quotaRefreshing: boolean;
   today: DaySummary;
@@ -279,7 +295,15 @@ export type State = {
   specs?: { folders: string[] };
   /** running: how many conversations are answering; unread: how many have answers you haven't read. */
   chat: { agent: string | null; running: number; unread?: number };
+  /** The live strip and the Carriles view. Missing from a server not yet restarted. */
+  live?: Live;
 };
+/** A step of a run, as the live strip shows it (Bus.live in src/bus.ts). */
+/** A step outside the tickets (the Chat, an advisor, an action, a ghost) has ticketId 0, `where` instead, and `href` to open it. */
+export type LiveStep = { id: number; at: string; kind: 'text' | 'tool' | 'tool_error'; summary: string; agent: string; ticketId: number; project?: string; where?: string; href?: string };
+export type LiveRun = { id: number; agent: string; ticketId: number; title: string; status: string; startedAt: string; endedAt: string | null };
+/** `perMinute[agent]` has `minutes` slots, oldest first; `current` is the step each open run is on, by ticket. */
+export type Live = { at: string; minutes: number; steps: LiveStep[]; perMinute: Record<string, number[]>; tokensPerMinute?: number[]; today: number; current: Record<number, LiveStep>; runs: LiveRun[] };
 export type ChatConversation = { id: number; agent: string; title: string; pinned: boolean; unread: boolean; createdAt: string; updatedAt: string; running?: boolean };
 export type ChatRun = { conversationId: number; agent: string; startedAt: string; steps: string[] };
 export type ChatMessage = { id: number; conversationId: number; agent: string; author: string; body: string; steps: string[]; error: boolean; at: string; form?: Form | null; answers?: FormAnswers | null; via?: string | null };
@@ -293,7 +317,7 @@ export type DaySummary = {
   cut: number;
   errors: number;
 };
-export type Alert = { level: 'warn' | 'info'; text: string; ticketIds: number[]; agent?: string };
+export type Alert = { level: 'warn' | 'info'; text: string; ticketIds: number[]; agent?: string; key?: string };
 export type Explanation = { text: string; at: string; messages: number; runs: number };
 export type ConversationItem = { at: string; ticketId: number; ticketTitle: string; author: string; kind: string; body: string };
 export type QuotaWindow = { utilization: number; resetsAt: string | null; status: string };
@@ -307,7 +331,7 @@ export type Detail = {
   explaining: boolean;
   tasks?: HumanTask[];
 };
-export type View = 'advisor' | 'board' | 'tasks' | 'reports' | 'chat' | 'autopilot' | 'loop' | 'todo' | 'activity' | 'agents' | 'talk' | 'specs' | 'deploy' | 'history' | 'settings';
+export type View = 'advisor' | 'ghosts' | 'usage' | 'recipes' | 'board' | 'tasks' | 'reports' | 'chat' | 'autopilot' | 'loop' | 'todo' | 'activity' | 'agents' | 'talk' | 'specs' | 'deploy' | 'history' | 'settings';
 
 /** An operator's machine and its SSH session (src/machines.ts). */
 export type MachineMode = 'look' | 'ask' | 'free';
@@ -320,8 +344,12 @@ export type MachineSessionView = {
   hasPassword: boolean;
   hasKey: boolean;
   hostKeys: string[] | null;
+  /** The operator needs the keyboard the person has: since when, for which tickets. */
+  wanted: { since: string; tickets: number[] } | null;
   /** Who it enters as: the machine's user, or the one ssh would use. */
   user: string | null;
+  /** How it gets in, in words. */
+  access: string;
   waiting: number;
 };
 export type MachineView = { id: string; name: string; color: string; host: string; user: string | null; model: string; mode: MachineMode; tmux: boolean; autostart: boolean; advisorsLook: boolean; advisorCatalog: AdvisorCatalog; createdAt: string; session: MachineSessionView };
@@ -346,8 +374,8 @@ export type MachineCommand = {
 };
 
 export type ChatMode = 'ask' | 'free';
-export type AdvisorSummary = { id: string; name: string; color: string; model: string; chatMode: ChatMode; running: number; unread: number; proposals: number };
-export type Advisor = { id: string; name: string; role: string; color: string; model: string; chatMode: ChatMode; createdAt: string };
+export type AdvisorSummary = { id: string; name: string; color: string; model: string; chatMode: ChatMode; lan?: boolean; running: number; unread: number; proposals: number };
+export type Advisor = { id: string; name: string; role: string; color: string; model: string; chatMode: ChatMode; lan?: boolean; createdAt: string };
 /** A web page kept from an advisor because it looked like it had instructions for it (src/webguard.ts). */
 export type WebBlock = { id: number; advisor: string; conversationId: number; url: string; fragment: string | null; reason: string | null; status: 'blocked' | 'allowed'; createdAt: string };
 /** What an advisor proposes to ask the Chat (src/advisors.ts). */
@@ -380,6 +408,7 @@ export type Loop = {
   endsOn: string | null;
   fiveHourPercent: number;
   ticketsPerTurn: number;
+  metric?: LoopMetric | null;
   status: LoopStatus;
   reason: string | null;
   pausedBy: 'human' | 'bus' | null;
@@ -408,8 +437,12 @@ export type LoopData = {
   gate: { open: boolean; why: string };
   quota: Quota | null;
   weekPace: number | null;
+  measures?: LoopMeasure[];
   turns: LoopTurn[];
 };
+/** The loop's goal as a number (src/loop.ts). */
+export type LoopMetric = { name: string; command: string; target: number; better: 'lower' | 'higher'; unit: string };
+export type LoopMeasure = { id: number; at: string; value: number | null; ok: boolean; output: string };
 
 export type SpecFile = { path: string; title: string; size: number; modifiedAt: string };
 export type SpecDoc = SpecFile & { content: string };
@@ -424,11 +457,11 @@ export type Draft = { to?: string; title?: string; why?: string; doneWhen?: stri
 /** The board's columns: the ticket's status, plus «blocked» for what can't move until something else does. */
 export type Column = Status | 'blocked';
 export const COLUMNS: { status: Column; label: string }[] = [
-  { status: 'backlog', label: 'Backlog' },
-  { status: 'doing', label: 'Doing' },
+  { status: 'backlog', label: 'Por hacer' },
+  { status: 'doing', label: 'En marcha' },
   { status: 'blocked', label: 'Bloqueado' },
-  { status: 'waiting', label: 'Esperando a ti' },
-  { status: 'done', label: 'Done' },
+  { status: 'waiting', label: 'Te espera' },
+  { status: 'done', label: 'Hecho' },
 ];
 
 /**
@@ -443,7 +476,7 @@ export function columnOf(t: Ticket, running: boolean): Column {
   if (t.status === 'doing' && !running && !t.wake && t.awaiting && t.awaiting !== 'human') return 'blocked';
   return t.status;
 }
-export const STATUS_LABEL: Record<Status, string> = { backlog: 'Backlog', doing: 'Doing', waiting: 'Esperando a ti', done: 'Done' };
+export const STATUS_LABEL: Record<Status, string> = { backlog: 'Por hacer', doing: 'En marcha', waiting: 'Te espera', done: 'Hecho' };
 export const KIND_LABEL: Record<string, string> = {
   note: 'nota',
   question: 'pregunta',
@@ -454,14 +487,26 @@ export const KIND_LABEL: Record<string, string> = {
 };
 
 /** Who is who, for the chips. Filled from /api/state. */
-export const PEOPLE = new Map<string, { name: string; color: string }>();
+export const PEOPLE = new Map<string, { name: string; color: string; lan?: boolean }>();
 
 /** An agent (or you), always in the same colour. */
+/**
+ * In place of the coloured dot, for whoever may read the local network (src/lan.ts): three
+ * linked boxes, in its colour (--c).
+ */
+export function LanSign(props: { class?: string }) {
+  return (
+    <svg class={`lan-sign ${props.class ?? ''}`} viewBox="0 0 16 16" width="12" height="12" aria-label="red local" role="img">
+      <path d="M6 1.5h4v3.5H6zM1.5 11h4v3.5h-4zM10.5 11h4v3.5h-4zM8 5v3M3.5 11V8h9v3" fill="none" stroke="var(--c)" stroke-width="1.5" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
 export function Chip(props: { id: string; label?: string }) {
   const p = PEOPLE.get(props.id) ?? { name: props.id, color: '#888' };
   return (
-    <span class={`chip ${props.id === 'human' ? 'human' : ''}`} style={{ '--c': p.color } as any} title={props.id}>
-      <span class="dot" />
+    <span class={`chip ${props.id === 'human' ? 'human' : ''}`} style={{ '--c': p.color } as any} title={p.lan ? `${props.id} · tiene acceso a la red local` : props.id}>
+      {p.lan ? <LanSign /> : <span class="dot" />}
       {props.label ?? p.name}
     </span>
   );
@@ -512,9 +557,11 @@ export const plain = (md: string) =>
  * Closes the side panel on a click outside it, unless that click opened another ticket
  * (a card, a link to a ticket…), which swaps the panel's content instead.
  */
-export function useCloseOnOutsideClick(close: () => void) {
+export function useCloseOnOutsideClick(close: () => void, enabled = true) {
   const latest = useRef(close);
   latest.current = close;
+  const on = useRef(enabled);
+  on.current = enabled;
   useEffect(() => {
     let startedOutside = false;
     let hash = '';
@@ -526,7 +573,7 @@ export function useCloseOnOutsideClick(close: () => void) {
     };
     // Bubble phase on document: the clicked element's own handlers have already run.
     const click = (e: MouseEvent) => {
-      if (!startedOutside || inPanel(e.target)) return; // also a text selection dragged out of the panel
+      if (!on.current || !startedOutside || inPanel(e.target)) return; // also a text selection dragged out of the panel
       if (Math.hypot(e.clientX - at[0], e.clientY - at[1]) > 5) return; // a drag, not a click
       if (location.hash !== hash) return; // the click opened another ticket
       if ((e.target as Element).closest?.('a[href*="/t/"]')) return; // a link to a ticket, about to navigate
@@ -542,7 +589,7 @@ export function useCloseOnOutsideClick(close: () => void) {
 }
 
 /** The side panel and the dialogs opened over it. */
-const inPanel = (target: EventTarget | null) => !!(target as Element | null)?.closest?.('.detail, .modal');
+const inPanel = (target: EventTarget | null) => !!(target as Element | null)?.closest?.('.detail, .modal, .side-panel, .side-backdrop, .viewer, .actions-panel, .actions-button');
 
 // The bus mark: tickets queued, the first one leaving.
 export function Logo() {
@@ -572,44 +619,97 @@ export function useVersion(): number {
 export type Theme = 'auto' | 'light' | 'dark';
 export const THEME_LABEL: Record<Theme, string> = { auto: '◐ Auto', light: '☀ Claro', dark: '☾ Oscuro' };
 
-/** Light, dark or the system's, remembered in this browser. */
+/**
+ * Dark, light or the system's, remembered in this browser. Dark is the default since the redesign
+ * (specs/panel.md): the choice made with the old panel (foreman-theme) is not carried over.
+ */
 export function useTheme(): [Theme, () => void] {
   const [theme, setTheme] = useState<Theme>(() => {
     try {
-      // agent-bus-theme: what it was called before Foreman had its name.
-      return (localStorage.getItem('foreman-theme') as Theme) || (localStorage.getItem('agent-bus-theme') as Theme) || 'auto';
+      return (localStorage.getItem('foreman-look') as Theme) || 'dark';
     } catch {
-      return 'auto';
+      return 'dark';
     }
   });
   useEffect(() => {
-    if (theme === 'auto') delete document.documentElement.dataset.theme;
-    else document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.theme = theme;
     try {
-      localStorage.setItem('foreman-theme', theme);
+      localStorage.setItem('foreman-look', theme);
     } catch {}
   }, [theme]);
-  const next = () => setTheme((t) => (t === 'auto' ? 'dark' : t === 'dark' ? 'light' : 'auto'));
+  const next = () => setTheme((t) => (t === 'dark' ? 'light' : t === 'light' ? 'auto' : 'dark'));
   return [theme, next];
 }
 
-/** The right half of the screen, for what was picked in a list (a task, a report). */
-export function SidePanel(props: { title: string; close: () => void; children: preact.ComponentChildren }) {
+/** Bumps when the theme changes, for what paints with the theme's colours (canvas). */
+export function useThemeVersion(): number {
+  const [v, setV] = useState(0);
   useEffect(() => {
-    const esc = (e: KeyboardEvent) => e.key === 'Escape' && !document.querySelector('aside.detail') && props.close();
+    const mo = new MutationObserver(() => setV((x) => x + 1));
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    const mq = matchMedia('(prefers-color-scheme: light)');
+    const on = () => setV((x) => x + 1);
+    mq.addEventListener('change', on);
+    return () => (mo.disconnect(), mq.removeEventListener('change', on));
+  }, []);
+  return v;
+}
+
+/** Configuration panels open at once (one may open another): the page stays locked while any is. */
+let lockedBy = 0;
+
+/** Locks the page's scroll while `on`: shared by the config side panels and the settings window. */
+export function useScrollLock(on: boolean | undefined) {
+  useEffect(() => {
+    if (!on) return;
+    if (lockedBy++ === 0) document.documentElement.classList.add('panel-locked');
+    return () => {
+      if (--lockedBy === 0) document.documentElement.classList.remove('panel-locked');
+    };
+  }, [on]);
+}
+
+/**
+ * The right half of the screen, full height. Two kinds:
+ * - for what was picked in a list (a task, a report): the list stays usable beside it;
+ * - `config`: a page over the page. The background dims and stops scrolling, and a click outside
+ *   doesn't close it (nothing typed is lost by a stray click): only × or Esc.
+ * Every setting of the panel opens in one of these, and each thing in exactly one.
+ */
+export function SidePanel(props: { title: string; close: () => void; children: preact.ComponentChildren; config?: boolean }) {
+  useEffect(() => {
+    // The innermost one closes first: Esc goes to the last opened.
+    const esc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || document.querySelector('aside.detail')) return;
+      const panels = document.querySelectorAll('aside.side-panel');
+      if (panels[panels.length - 1] !== ref.current) return;
+      // It's this one's: nothing under it (the machines' drawer) closes too.
+      e.stopPropagation();
+      props.close();
+    };
     document.addEventListener('keydown', esc);
     return () => document.removeEventListener('keydown', esc);
   }, [props.close]);
-  return (
-    <aside class="side-panel">
-      <div class="detail-head">
-        <h2>{props.title}</h2>
-        <button onClick={props.close} aria-label="Cerrar">
-          ×
-        </button>
-      </div>
-      {props.children}
-    </aside>
+  useScrollLock(props.config);
+  const ref = useRef<HTMLElement>(null);
+  // What was picked in a list floats over it and goes with a click outside; settings don't.
+  useCloseOnOutsideClick(props.close, !props.config);
+  // Straight into the page, wherever it's opened from: inside a window with a transform (Configuración,
+  // centred with one) a fixed panel would be drawn within that window and cut by it.
+  return createPortal(
+    <>
+      {props.config && <div class="side-backdrop" aria-hidden="true" />}
+      <aside ref={ref} class={`side-panel ${props.config ? 'config' : ''}`} role={props.config ? 'dialog' : undefined} aria-modal={props.config ? true : undefined} aria-label={props.title}>
+        <div class="detail-head">
+          <h2>{props.title}</h2>
+          <button onClick={props.close} aria-label="Cerrar">
+            ×
+          </button>
+        </div>
+        {props.children}
+      </aside>
+    </>,
+    document.body,
   );
 }
 

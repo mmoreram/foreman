@@ -195,3 +195,34 @@ test('loop: loop_decide solo aparece en un turno del loop', () => {
   assert.throws(() => bus.loopDecide({ agent: 'plan', ticketId: other.id, decision: 'wait', reason: 'r' }), /solo vale en un turno/);
   assert.throws(() => bus.complete({ agent: 'plan', ticketId: turnOf(bus).id, summary: 'x' }), /ciérralo con loop_decide/);
 });
+
+test('loop: con un objetivo medible, mide antes de cada turno, lo cuenta en el turno y para al llegar a la meta', async () => {
+  const { bus, config } = setup();
+  assert.throws(() => bus.saveLoop({ goal: 'Que cargue rápido', metric: { name: 'Carga', command: 'echo 1', target: 'mucho' as any, better: 'lower', unit: 's' } }), /número/);
+  bus.saveLoop({ goal: 'Que cargue rápido', metric: { name: 'Carga', command: 'echo "tiempo: 2,5"', target: 1, better: 'lower', unit: 's' } });
+  quota(bus, 0.1, 0.1);
+  const gate = bus.loopGate();
+  assert.equal(gate.open, false);
+  assert.equal(gate.measureStale, true);
+  assert.match(gate.why, /Midiendo «Carga»/);
+  // What serve does: run it like a check.
+  const { runCheck } = await import('../src/checks.ts');
+  bus.recordMeasure(await runCheck(config, { name: 'Carga', run: bus.loop()!.metric!.command, timeout: 30 }));
+  assert.equal(bus.loopMeasures()[0].value, 2.5);
+  assert.ok(bus.loopTick());
+  const turn = turnOf(bus);
+  assert.match(turn.spec!.context, /Objetivo medible «Carga»:\*\* `echo "tiempo: 2,5"`[\s\S]*Meta: ≤ 1 s; ahora 2,5 s/);
+  bus.loopDecide({ agent: 'plan', ticketId: turn.id, decision: 'wait', reason: 'Nada que hacer ahora', wait_minutes: 15 } as any);
+  // A failed measure is kept, without ending anything.
+  bus.recordMeasure({ ok: false, output: 'curl: (7) Failed to connect' });
+  assert.equal(bus.loop()!.status, 'active');
+  assert.equal(bus.loopMeasures()[0].ok, false);
+  bus.recordMeasure({ ok: true, output: '0.8' });
+  assert.equal(bus.loop()!.status, 'done');
+  assert.match(bus.loop()!.reason!, /Objetivo alcanzado: «Carga» está en 0,8 s \(meta: ≤ 1 s\)/);
+  // Changing the metric starts measuring again.
+  bus.saveLoop({ metric: { name: 'Cobertura', command: 'echo 70', target: 80, better: 'higher', unit: '%' } });
+  assert.deepEqual(bus.loopMeasures(), []);
+  bus.saveLoop({ metric: null });
+  assert.equal(bus.loop()!.metric, null);
+});

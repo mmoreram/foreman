@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readSync, closeSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,9 +10,12 @@ import { checkAnswers, formatAnswers, normalizeForm, type Form, type FormAnswers
 import { findTodo, markTodoDone, readTodo, type TodoRef } from './todo.ts';
 import { BUTTON_LIMITS, normalizeButton, type ButtonRun, type PanelButton } from './buttons.ts';
 import {
-  budgetBlock, LOOP_DEFAULTS, LOOP_FAILURES_IN_A_ROW, LOOP_MIN_GAP_MS, LOOP_QUOTA_FRESH_MS, LOOP_STALLED_TURNS, LOOP_WAIT_DEFAULT_MIN, LOOP_WAIT_RANGE_MIN, weeklyPace,
-  type Loop, type LoopGate, type LoopInput, type LoopTurn,
+  budgetBlock, checkMetric, lastNumber, LOOP_DEFAULTS, LOOP_FAILURES_IN_A_ROW, LOOP_MEASURE_FRESH_MS, LOOP_MIN_GAP_MS, LOOP_QUOTA_FRESH_MS, LOOP_STALLED_TURNS, LOOP_WAIT_DEFAULT_MIN, LOOP_WAIT_RANGE_MIN, reached, showValue, weeklyPace,
+  type Loop, type LoopGate, type LoopInput, type LoopMeasure, type LoopMetric, type LoopTurn,
 } from './loop.ts';
+import { checksLine, type CheckResult } from './checks.ts';
+import { RecipeStore } from './recipes.ts';
+import { UsageStore, type UsageContext, type UsageMeter } from './usage.ts';
 
 export type Status = 'backlog' | 'doing' | 'waiting' | 'done';
 export type Outcome = 'done' | 'failed' | 'cancelled';
@@ -84,7 +87,29 @@ export type Completion = {
   docs?: string;
   /** Deploys only: what's new in production with this deploy, in the person's words, one item each. */
   changes?: string[];
+  /** What another agent should know next time, or «ninguna». Owed after failed checks or a reopen; welcome on a failure. */
+  lesson?: string;
+  /** The project's checks Foreman ran before letting it close (checks.ts). */
+  checks?: CheckResult[];
 };
+
+/** Why a lesson is asked for: see LESSON_CAUSES. «own»: the agent offered one by itself. */
+export type LessonCause = 'checks' | 'reopened' | 'failed' | 'own';
+export const LESSON_CAUSES: Record<LessonCause, string> = {
+  checks: 'en este ticket han fallado las comprobaciones del proyecto antes de cerrarlo',
+  reopened: 'la persona reabrió este ticket porque no estaba bien',
+  failed: 'lo cierras como fallido',
+  own: 'la has propuesto tú',
+};
+export const LESSON_HOW =
+  'Escribe en una o dos frases lo que otro agente de este proyecto tendría que saber para que no le pase lo mismo: general, no la historia de este ticket ' +
+  '(«Antes de tocar el esquema, pasa npm run db:check: los tests no lo cubren»). La persona la revisa y, si la aprueba, la leen todos los agentes. ' +
+  'Si no hay nada que aprender (un fallo de fuera, algo que no se repetirá), pon «ninguna».';
+export const LESSON_MAX = 500;
+export type Lesson = { id: number; ticketId: number | null; agent: string; cause: LessonCause; text: string; status: 'proposed' | 'approved' | 'discarded'; createdAt: string; decidedAt: string | null };
+const isNoLesson = (s: string) => /^ningun[ao]\.?$/i.test(s.trim());
+/** The approved lessons a prompt carries, newest first. */
+export const LESSONS_IN_PROMPT = 40;
 
 /** What a deploy publishes. Backend only when the person picks it. */
 export type DeployTarget = 'hosting' | 'all';
@@ -172,6 +197,10 @@ export type Ticket = {
   loopTurn: number | null;
   /** Set on the work tickets a loop turn opened: that turn's id. */
   fromLoop: number | null;
+  /** Why its next close owes a lesson (see Bus.lessonOwed). */
+  lessonDue: LessonCause | null;
+  /** Set on tickets a recipe opened: that run's id. */
+  recipeRun: number | null;
   from: string;
   owner: string;
   status: Status;
@@ -233,6 +262,8 @@ export type ScheduleTemplate = {
   images: Attachment[];
   /** Short Markdown that shows what each occurrence is about, for the panel and the ticket. */
   preview: string;
+  /** Instead of one ticket, each occurrence runs this recipe (recipes.ts) with these parameters. */
+  recipe?: { id: string; params: Record<string, string> } | null;
 };
 export type ScheduleStatus = 'active' | 'paused' | 'finished' | 'deleted';
 export type CatchUp = 'once' | 'skip';
@@ -291,6 +322,9 @@ export type ScheduleInput = {
   /** Repo paths, like `images` in create_ticket. Replaces the schedule's images; [] removes them. */
   images?: string[];
   preview?: string | null;
+  /** Runs a recipe instead of opening one ticket; null takes it out. */
+  recipe?: string | null;
+  recipe_params?: Record<string, string>;
 };
 
 /** An image from the repo that passed the checks, before it's copied. */
@@ -336,7 +370,8 @@ export type RunDigest = {
 export type Explanation = { text: string; at: string; messages: number; runs: number };
 
 /** Something in the bus that looks wrong and is worth a look. */
-export type Alert = { level: 'warn' | 'info'; text: string; ticketIds: number[]; agent?: string };
+/** `key`: the same while it says the same about the same tickets (counts and days may move); «Descartar» hides it by that. */
+export type Alert = { level: 'warn' | 'info'; text: string; ticketIds: number[]; agent?: string; key?: string };
 
 /** Today, in numbers. */
 export type DaySummary = {
@@ -369,6 +404,18 @@ export type RunEvent = {
   summary: string;
   detail: string | null;
 };
+
+/** A step of a run as the live strip shows it: who, on which ticket, what. */
+export type LiveStep = { id: number; at: string; kind: 'text' | 'tool' | 'tool_error'; summary: string; agent: string; ticketId: number; where?: string; href?: string };
+/** A run on the Carriles view. */
+export type LiveRun = { id: number; agent: string; ticketId: number; title: string; status: string; startedAt: string; endedAt: string | null };
+/** The crew's pulse (Bus.live). `perMinute[agent]` has `minutes` slots, oldest first. `current` is keyed by ticket. */
+export type Live = { at: string; minutes: number; steps: LiveStep[]; perMinute: Record<string, number[]>; tokensPerMinute: number[]; today: number; current: Record<number, LiveStep>; runs: LiveRun[] };
+/**
+ * Who a pulse comes from, for work outside the tickets (the Chat, an advisor, an action, a ghost):
+ * `agent` for its colour and name, `where` to show instead of a ticket, `href` to open it.
+ */
+export type PulseFrom = { source: string; agent: string; where: string; href?: string | null; steps: boolean };
 
 /** A line of the activity timeline. */
 export type Activity = {
@@ -442,8 +489,26 @@ export type HumanTask = TaskSpec & {
   createdAt: string;
   resolvedAt: string | null;
   updatedAt: string;
+  /**
+   * A task of a ticket that can't hear about it any more: the ticket closed («closed») or its agent
+   * is gone from the config («no-agent»). What the person does with it goes to the Chat instead.
+   */
+  orphan: 'closed' | 'no-agent' | null;
+  /** Its ticket's owner, for the panel («su agente ya no existe»). */
+  ticketOwner: string | null;
 };
-export type TaskMessage = { id: number; taskId: number; author: string; kind: 'question' | 'answer' | 'note' | 'system'; body: string; createdAt: string };
+export type TaskMessage = {
+  id: number;
+  taskId: number;
+  author: string;
+  kind: 'question' | 'answer' | 'note' | 'system';
+  body: string;
+  createdAt: string;
+  /** An agent's reply that asks the person to choose: they show as buttons. */
+  options: string[] | null;
+  /** The one the person chose, once she has. */
+  chosen: string | null;
+};
 /** What an agent sends to create a task. */
 export type NewTask = {
   agent: string;
@@ -464,7 +529,7 @@ export type NewTask = {
  * split into subtickets (origin «ticket»). Its content is read live from the tickets.
  */
 export type ReportStatus = 'open' | 'ready';
-export type ReportResult = { summary: string; files: string[]; verified: string; pending: string } | { text: string };
+export type ReportResult = { summary: string; files: string[]; verified: string; pending: string; checks?: CheckResult[] } | { text: string };
 export type ReportTicket = {
   id: number;
   title: string;
@@ -522,6 +587,24 @@ export type ChatMessage = {
 };
 
 export class BusError extends Error {}
+
+/** The author of Foreman's own notes in the Chat (a ticket closed, a watch fired). */
+export const FOREMAN = 'foreman';
+
+/** A Chat message that gets the agent going: the person's, or a watch it asked for. */
+export function chatWakes(m: { author: string; via: string | null }): boolean {
+  return m.author === HUMAN || (m.author === FOREMAN && m.via === 'watch');
+}
+
+/** A watch the Chat put on tickets (watch_tickets). */
+export type ChatWatch = { id: number; conversationId: number; tickets: number[]; mode: 'all' | 'any'; instruction: string; status: 'open' | 'fired' | 'cancelled'; createdAt: string; firedAt: string | null };
+const toWatch = (r: Record<string, any>): ChatWatch => ({
+  id: Number(r.id), conversationId: Number(r.conversation_id), tickets: JSON.parse(String(r.tickets)), mode: r.mode === 'any' ? 'any' : 'all',
+  instruction: String(r.instruction), status: r.status, createdAt: String(r.created_at), firedAt: r.fired_at ? String(r.fired_at) : null,
+});
+/** How many watches a conversation can have open at once, and how many tickets one watches. */
+const MAX_WATCHES = 10;
+const MAX_WATCHED = 20;
 
 /** The columns of human_tasks, for creating it and for rebuilding it (see migrateTasks). */
 const TASK_COLUMNS = `
@@ -632,6 +715,19 @@ CREATE TABLE IF NOT EXISTS chat_conversations (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chat_conversations_agent ON chat_conversations(agent, updated_at);
+-- What the Chat asked to hear about (watch_tickets): when these tickets close (all, or any), Foreman
+-- wakes it in its conversation with what it said it would do then.
+CREATE TABLE IF NOT EXISTS chat_watches (
+  id INTEGER PRIMARY KEY,
+  conversation_id INTEGER NOT NULL,
+  tickets TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'all',
+  instruction TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT NOT NULL,
+  fired_at TEXT
+);
+CREATE INDEX IF NOT EXISTS chat_watches_conversation ON chat_watches(conversation_id, status);
 CREATE TABLE IF NOT EXISTS advisor_documents (
   advisor TEXT NOT NULL,
   path TEXT NOT NULL,
@@ -741,6 +837,8 @@ CREATE TABLE IF NOT EXISTS task_messages (
   author TEXT NOT NULL,
   kind TEXT NOT NULL,
   body TEXT NOT NULL,
+  options TEXT,
+  chosen TEXT,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS task_messages_task ON task_messages(task_id, id);
@@ -774,7 +872,23 @@ CREATE TABLE IF NOT EXISTS machines (
   advisors_look INTEGER NOT NULL DEFAULT 0,
   -- What the advisors may look at besides the general state: {services, logs, containers}.
   advisor_catalog TEXT,
+  -- How Foreman gets in (machines.ts, AuthMethod), and the person's key for «own».
+  auth_method TEXT,
+  auth_key TEXT,
   created_at TEXT NOT NULL
+);
+-- The actions the person launched from the panel (actions.ts): its log, newest first.
+CREATE TABLE IF NOT EXISTS action_runs (
+  id INTEGER PRIMARY KEY,
+  action TEXT NOT NULL,
+  inputs TEXT,
+  status TEXT NOT NULL,
+  result TEXT,
+  error TEXT,
+  steps TEXT,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
 );
 -- Web pages checked for instructions aimed at an agent (webguard.ts), by their text's hash.
 CREATE TABLE IF NOT EXISTS web_checks (
@@ -829,6 +943,112 @@ CREATE TABLE IF NOT EXISTS loop_turns (
   five_hour INTEGER,
   seven_day INTEGER
 );
+-- Lessons (specs/lecciones.md): what an agent learnt when something went wrong, proposed to the
+-- person; the approved ones go into every prompt of the project.
+CREATE TABLE IF NOT EXISTS lessons (
+  id INTEGER PRIMARY KEY,
+  ticket_id INTEGER,
+  agent TEXT NOT NULL,
+  cause TEXT NOT NULL,
+  text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'proposed',
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS lessons_status ON lessons(status, id);
+-- Recipes (specs/recetas.md): chains of tickets with parameters, the project's own.
+CREATE TABLE IF NOT EXISTS recipes (
+  id TEXT PRIMARY KEY,
+  body TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recipe_runs (
+  id INTEGER PRIMARY KEY,
+  recipe_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  params TEXT NOT NULL,
+  tickets TEXT NOT NULL,
+  started_by TEXT NOT NULL,
+  started_at TEXT NOT NULL
+);
+-- The loop's metric (specs/loop.md, Objetivo medible): each time Foreman measured it.
+CREATE TABLE IF NOT EXISTS loop_measures (
+  id INTEGER PRIMARY KEY,
+  at TEXT NOT NULL,
+  value REAL,
+  ok INTEGER NOT NULL,
+  output TEXT
+);
+-- The pulse of everything that calls Claude (Bus.tapMeter): a step outside the tickets (theirs are
+-- in run_events), or the new tokens of a message. Kept two days: it's for the live strip.
+CREATE TABLE IF NOT EXISTS pulse (
+  id INTEGER PRIMARY KEY,
+  at TEXT NOT NULL,
+  source TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  place TEXT,
+  href TEXT,
+  summary TEXT,
+  tokens INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS pulse_at ON pulse(at);
+-- Fantasmas (specs/fantasmas.md, ghosts.ts): a study, each of its ghosts, and each step of one.
+CREATE TABLE IF NOT EXISTS ghost_studies (
+  id INTEGER PRIMARY KEY,
+  title TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  total INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  error TEXT,
+  pitch TEXT,
+  summary TEXT,
+  env TEXT,
+  types TEXT,
+  parallel INTEGER NOT NULL DEFAULT 4,
+  headline TEXT,
+  report TEXT,
+  findings TEXT,
+  actions TEXT,
+  metrics TEXT,
+  parent_id INTEGER,
+  steps TEXT,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS ghost_runs (
+  id INTEGER PRIMARY KEY,
+  study_id INTEGER NOT NULL,
+  type_idx INTEGER NOT NULL,
+  type_name TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  persona TEXT NOT NULL,
+  status TEXT NOT NULL,
+  entry_url TEXT,
+  verdict TEXT,
+  error TEXT,
+  actions INTEGER NOT NULL DEFAULT 0,
+  started_at TEXT,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ghost_runs_study ON ghost_runs(study_id, id);
+CREATE TABLE IF NOT EXISTS ghost_steps (
+  id INTEGER PRIMARY KEY,
+  run_id INTEGER NOT NULL,
+  n INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  action TEXT NOT NULL,
+  detail TEXT,
+  url TEXT,
+  title TEXT,
+  shot TEXT,
+  tech TEXT,
+  note_kind TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ghost_steps_run ON ghost_steps(run_id, n);
 `;
 
 const now = () => new Date().toISOString();
@@ -849,6 +1069,8 @@ function toTicket(r: Record<string, any>): Ticket {
     fixesDeploy: r.fixes_deploy == null ? null : Number(r.fixes_deploy),
     loopTurn: r.loop_turn == null ? null : Number(r.loop_turn),
     fromLoop: r.from_loop == null ? null : Number(r.from_loop),
+    lessonDue: r.lesson_due ?? null,
+    recipeRun: r.recipe_run == null ? null : Number(r.recipe_run),
     from: r.from_agent,
     owner: r.owner,
     status: r.status,
@@ -867,6 +1089,11 @@ function toTicket(r: Record<string, any>): Ticket {
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
+}
+
+/** An alert's identity: its words without their numbers, its tickets and its agent. */
+function alertKey(a: Alert): string {
+  return createHash('sha256').update(`${a.text.replace(/\d+/g, '#')}|${[...a.ticketIds].sort((x, y) => x - y).join(',')}|${a.agent ?? ''}`).digest('hex').slice(0, 16);
 }
 
 function toTask(r: Record<string, any>): HumanTask {
@@ -888,6 +1115,9 @@ function toTask(r: Record<string, any>): HumanTask {
     createdAt: r.created_at,
     resolvedAt: r.resolved_at ?? null,
     updatedAt: r.updated_at,
+    // Bus.withOrphan fills it in: it needs the config.
+    orphan: r.ticket_status === 'done' ? 'closed' : null,
+    ticketOwner: r.ticket_owner ?? null,
   };
 }
 
@@ -1048,6 +1278,7 @@ export function completionText(c: Completion): string {
   const files = (c.files ?? []).map((f) => f.trim()).filter(Boolean);
   if (files.length) parts.push(`Ficheros:\n${files.map((f) => `- ${f}`).join('\n')}`);
   if (c.verified?.trim()) parts.push(`Comprobado:\n${c.verified.trim()}`);
+  if (c.checks?.length) parts.push(`Comprobaciones de Foreman: ${checksLine(c.checks)}`);
   if (c.pending?.trim()) parts.push(`Pendiente:\n${c.pending.trim()}`);
   if (c.docs?.trim()) parts.push(`Para la documentación:\n${c.docs.trim()}`);
   return parts.join('\n\n');
@@ -1068,7 +1299,73 @@ export class Bus {
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
     this.migrate();
+    this.usageStore = new UsageStore(this.db);
     this.syncMachineAgents();
+  }
+
+  /** Token usage and what it would cost through the API (src/usage.ts, specs/uso.md). */
+  readonly usageStore: UsageStore;
+
+  /**
+   * The live strip and the top bar hear a call as it goes: its steps (if it isn't a ticket's run,
+   * whose steps are in run_events) and its tokens. Never throws: the pulse must not stop the work.
+   */
+  tapMeter(meter: UsageMeter, from: PulseFrom, describe: (name: string, input: unknown) => string) {
+    const add = (summary: string | null, tokens: number) => {
+      try {
+        this.db
+          .prepare('INSERT INTO pulse (at, source, agent, place, href, summary, tokens) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(now(), from.source, from.agent, from.where, from.href ?? null, summary, tokens);
+        if (Math.random() < 0.002) this.db.prepare('DELETE FROM pulse WHERE at < ?').run(new Date(Date.now() - 2 * 86_400_000).toISOString());
+      } catch {}
+    };
+    meter.tap = (e) => {
+      if (e.tokens) add(null, e.tokens);
+      if (e.tool && from.steps) add(describe(e.tool.name, e.tool.input).replaceAll(`${this.config.root}/`, ''), 0);
+    };
+  }
+
+  /** Something called Claude in the last `ms` (a pulse row, or a step of a ticket's run). */
+  activeLately(ms: number): boolean {
+    const since = new Date(Date.now() - ms).toISOString();
+    try {
+      if (this.db.prepare('SELECT 1 FROM pulse WHERE at >= ? LIMIT 1').get(since)) return true;
+      const last = this.db.prepare('SELECT at FROM run_events ORDER BY id DESC LIMIT 1').get();
+      return !!last && String(last.at) >= since;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Records what one call to Claude used, read by its meter. Never throws: usage must not stop the work. */
+  recordUsage(ctx: UsageContext, meter: UsageMeter) {
+    try {
+      this.usageStore.record(ctx, meter.sessionId, meter.take());
+    } catch (e) {
+      console.error(`foreman: no he podido guardar el uso de tokens: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * The usage of every call made before Foreman recorded it, from the logs, once per database.
+   * Runs in serve before anything starts, so the sessions' totals are known when they resume.
+   */
+  backfillUsage(): number | null {
+    if (this.setting('usageBackfill')) return null;
+    const runs = this.db.prepare('SELECT id, agent, ticket_id, started_at, ended_at FROM runs');
+    const info = new Map<number, { agent: string; ticketId: number; at: string | null }>();
+    for (const r of runs.all() as Record<string, any>[]) info.set(r.id, { agent: r.agent, ticketId: r.ticket_id, at: r.ended_at ?? r.started_at });
+    let n = 0;
+    this.db.exec('BEGIN');
+    try {
+      n = this.usageStore.backfill(join(dirname(this.config.db), 'logs'), (id) => info.get(id) ?? null);
+      this.setSetting('usageBackfill', JSON.stringify({ at: now(), rows: n }));
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+    return n;
   }
 
   /**
@@ -1121,9 +1418,18 @@ export class Bus {
     if (!columns.has('wake_at')) this.db.exec('ALTER TABLE tickets ADD COLUMN wake_at TEXT');
     if (!columns.has('check_back')) this.db.exec('ALTER TABLE tickets ADD COLUMN check_back TEXT');
     if (!columns.has('report_id')) this.db.exec('ALTER TABLE tickets ADD COLUMN report_id INTEGER');
+    // The Chat conversation that opened it: when it closes, a note goes there.
+    if (!columns.has('chat_conversation_id')) this.db.exec('ALTER TABLE tickets ADD COLUMN chat_conversation_id INTEGER');
     if (!columns.has('check_backs')) this.db.exec('ALTER TABLE tickets ADD COLUMN check_backs INTEGER NOT NULL DEFAULT 0');
+    // Why its next close owes a lesson: «checks» (they failed on it) or «reopened» (the person sent it back).
+    if (!columns.has('lesson_due')) this.db.exec('ALTER TABLE tickets ADD COLUMN lesson_due TEXT');
+    // The recipe run that opened it.
+    if (!columns.has('recipe_run')) this.db.exec('ALTER TABLE tickets ADD COLUMN recipe_run INTEGER');
     this.migrateSearch();
     this.migrateTasks();
+    const taskMessageColumns = new Set(this.db.prepare('PRAGMA table_info(task_messages)').all().map((c) => String(c.name)));
+    if (!taskMessageColumns.has('options')) this.db.exec('ALTER TABLE task_messages ADD COLUMN options TEXT');
+    if (!taskMessageColumns.has('chosen')) this.db.exec('ALTER TABLE task_messages ADD COLUMN chosen TEXT');
     const taskColumns = new Set(this.db.prepare('PRAGMA table_info(human_tasks)').all().map((c) => c.name));
     if (!taskColumns.has('answers')) this.db.exec('ALTER TABLE human_tasks ADD COLUMN answers TEXT');
     const chatColumns = new Set(this.db.prepare('PRAGMA table_info(chat)').all().map((c) => c.name));
@@ -1133,12 +1439,16 @@ export class Bus {
     if (!chatColumns.has('via')) this.db.exec('ALTER TABLE chat ADD COLUMN via TEXT');
     const advisorColumns = new Set(this.db.prepare('PRAGMA table_info(advisors)').all().map((c) => String(c.name)));
     if (!advisorColumns.has('chat_mode')) this.db.exec("ALTER TABLE advisors ADD COLUMN chat_mode TEXT NOT NULL DEFAULT 'ask'");
+    // Red local (lan.ts): whether it may read the local network.
+    if (!advisorColumns.has('lan')) this.db.exec('ALTER TABLE advisors ADD COLUMN lan INTEGER NOT NULL DEFAULT 0');
     if (!chatColumns.has('conversation_id')) this.migrateChatConversations();
     else this.adoptLooseChat();
     // The machine's user, in its own field: «root@vps» becomes user «root» and host «vps».
     const machineColumns = new Set(this.db.prepare('PRAGMA table_info(machines)').all().map((c) => String(c.name)));
     if (!machineColumns.has('advisors_look')) this.db.exec('ALTER TABLE machines ADD COLUMN advisors_look INTEGER NOT NULL DEFAULT 0');
     if (!machineColumns.has('advisor_catalog')) this.db.exec('ALTER TABLE machines ADD COLUMN advisor_catalog TEXT');
+    if (!machineColumns.has('auth_method')) this.db.exec('ALTER TABLE machines ADD COLUMN auth_method TEXT');
+    if (!machineColumns.has('auth_key')) this.db.exec('ALTER TABLE machines ADD COLUMN auth_key TEXT');
     const advisorConversationColumns = new Set(this.db.prepare('PRAGMA table_info(advisor_conversations)').all().map((c) => String(c.name)));
     if (!advisorConversationColumns.has('tainted')) this.db.exec('ALTER TABLE advisor_conversations ADD COLUMN tainted TEXT');
     const commandColumns = new Set(this.db.prepare('PRAGMA table_info(machine_commands)').all().map((c) => String(c.name)));
@@ -1410,6 +1720,71 @@ export class Bus {
       .map((r: Record<string, any>) => ({ id: r.id, runId: r.run_id, at: r.at, kind: r.kind, summary: r.summary, detail: r.detail }));
   }
 
+  /**
+   * The crew's pulse, for the panel's live strip (specs/panel.md): the latest steps of every run,
+   * how many steps each agent took per minute over the last `minutes`, today's total, the step each
+   * open run is on, and the runs of the last `hours` (the Carriles view). Steps are found by id range
+   * from the newest one (ids grow with time), so this never walks the whole table.
+   */
+  live(minutes = 30, hours = 6): Live {
+    const STEP_KINDS = "('text', 'tool', 'tool_error')";
+    const lastId = (this.db.prepare('SELECT MAX(id) AS id FROM run_events').get() as { id: number | null }).id ?? 0;
+    const nowMs = Date.now();
+    const since = new Date(nowMs - minutes * 60_000).toISOString();
+    const step = (r: Record<string, any>): LiveStep => ({ id: r.id, at: r.at, kind: r.kind, summary: r.summary, agent: r.agent, ticketId: r.ticket_id });
+    const steps = this.db
+      .prepare(`SELECT e.id, e.at, e.kind, e.summary, r.agent, r.ticket_id FROM run_events e JOIN runs r ON r.id = e.run_id WHERE e.id > ? AND e.kind IN ${STEP_KINDS} ORDER BY e.id DESC LIMIT 14`)
+      .all(lastId - 5000)
+      .map(step);
+    const perMinute: Record<string, number[]> = {};
+    for (const r of this.db
+      .prepare(`SELECT e.at, r.agent FROM run_events e JOIN runs r ON r.id = e.run_id WHERE e.id > ? AND e.at >= ? AND e.kind IN ${STEP_KINDS}`)
+      .all(lastId - 50_000, since) as { at: string; agent: string }[]) {
+      const slot = minutes - 1 - Math.floor((nowMs - Date.parse(r.at)) / 60_000);
+      if (slot < 0 || slot >= minutes) continue;
+      (perMinute[r.agent] ??= new Array(minutes).fill(0))[slot]++;
+    }
+    const midnight = new Date(nowMs);
+    midnight.setHours(0, 0, 0, 0);
+    const today = (this.db.prepare(`SELECT COUNT(*) AS n FROM run_events WHERE id > ? AND at >= ? AND kind IN ${STEP_KINDS}`).get(lastId - 500_000, midnight.toISOString()) as { n: number }).n;
+    const lastRun = (this.db.prepare('SELECT MAX(id) AS id FROM runs').get() as { id: number | null }).id ?? 0;
+    const runs = this.db
+      .prepare('SELECT r.id, r.agent, r.ticket_id, r.status, r.started_at, r.ended_at, t.title FROM runs r JOIN tickets t ON t.id = r.ticket_id WHERE r.id > ? AND (r.ended_at IS NULL OR r.ended_at >= ?) ORDER BY r.id')
+      .all(lastRun - 1000, new Date(nowMs - hours * 3600_000).toISOString())
+      .map((r: Record<string, any>) => ({ id: r.id, agent: r.agent, ticketId: r.ticket_id, title: r.title, status: r.status, startedAt: r.started_at, endedAt: r.ended_at }));
+    const current: Record<number, LiveStep> = {};
+    for (const r of runs.filter((x) => !x.endedAt)) {
+      const last = this.db.prepare(`SELECT e.id, e.at, e.kind, e.summary, ? AS agent, ? AS ticket_id FROM run_events e WHERE e.run_id = ? AND e.kind IN ${STEP_KINDS} ORDER BY e.id DESC LIMIT 1`).get(r.agent, r.ticketId, r.id);
+      if (last) current[r.ticketId] = step(last as Record<string, any>);
+    }
+    // Everything else that calls Claude (the Chat, advisors, actions, ghosts): its steps, and everyone's tokens.
+    const tokensPerMinute = new Array(minutes).fill(0);
+    let othersToday = 0;
+    try {
+      const fromPulse = (r: Record<string, any>): LiveStep => ({ id: -Number(r.id), at: String(r.at), kind: 'tool', summary: String(r.summary), agent: String(r.agent), ticketId: 0, where: String(r.place ?? r.source), href: r.href ? String(r.href) : undefined });
+      for (const r of this.db.prepare('SELECT at, agent, summary, tokens FROM pulse WHERE at >= ?').all(since)) {
+        const slot = minutes - 1 - Math.floor((nowMs - Date.parse(String(r.at))) / 60_000);
+        if (slot < 0 || slot >= minutes) continue;
+        tokensPerMinute[slot] += Number(r.tokens);
+        if (r.summary != null) (perMinute[String(r.agent)] ??= new Array(minutes).fill(0))[slot]++;
+      }
+      const recent = this.db.prepare('SELECT * FROM pulse WHERE summary IS NOT NULL ORDER BY id DESC LIMIT 14').all().map(fromPulse);
+      steps.push(...recent);
+      steps.sort((a, b) => b.at.localeCompare(a.at));
+      steps.splice(14);
+      othersToday = Number(this.db.prepare('SELECT COUNT(*) AS n FROM pulse WHERE summary IS NOT NULL AND at >= ?').get(midnight.toISOString())!.n);
+      // Working now: whoever took a step in the last minute and a half, each place once.
+      const busy = new Set<string>();
+      for (const r of this.db.prepare('SELECT * FROM pulse WHERE summary IS NOT NULL AND at >= ? ORDER BY id DESC').all(new Date(nowMs - 90_000).toISOString())) {
+        const key = `${r.agent}|${r.place}`;
+        if (busy.has(key)) continue;
+        busy.add(key);
+        current[-Number(r.id)] = fromPulse(r);
+      }
+    } catch {}
+    return { at: new Date(nowMs).toISOString(), minutes, steps, perMinute, tokensPerMinute, today: today + othersToday, current, runs };
+  }
+
   addRunEvent(runId: number, kind: RunEvent['kind'], summary: string, detail?: string | null) {
     this.db
       .prepare('INSERT INTO run_events (run_id, at, kind, summary, detail) VALUES (?, ?, ?, ?, ?)')
@@ -1615,7 +1990,26 @@ export class Bus {
         text: `${name(String(r.agent))} ha cerrado ${r.n} tickets dejando cosas pendientes esta semana`,
         ticketIds: String(r.ids).split(',').map(Number),
       });
-    return out;
+    // The person's «Descartar»: gone until it changes (other tickets, another agent).
+    const dismissed = this.dismissedAlerts();
+    return out.map((a) => ({ ...a, key: alertKey(a) })).filter((a) => !dismissed[a.key]);
+  }
+
+  private dismissedAlerts(): Record<string, string> {
+    try {
+      return JSON.parse(this.setting('dismissedAlerts') ?? '{}');
+    } catch {
+      return {};
+    }
+  }
+
+  /** «Descartar» on «Cosas que revisar». The newest 300 are kept. */
+  dismissAlert(key: string) {
+    if (!/^[0-9a-f]{16}$/.test(key)) throw new BusError('ese aviso no existe');
+    const list = Object.entries({ ...this.dismissedAlerts(), [key]: now() })
+      .sort((a, b) => b[1].localeCompare(a[1]))
+      .slice(0, 300);
+    this.setSetting('dismissedAlerts', JSON.stringify(Object.fromEntries(list)));
   }
 
   /** Everything two parties have said to each other: tickets one opened for the other and their messages. */
@@ -1867,10 +2261,14 @@ export class Bus {
     });
   }
 
-  /** The person's messages in a conversation the agent hasn't been given yet. */
+  /**
+   * What the agent hasn't been given yet in a conversation: the person's messages and Foreman's
+   * notes (a ticket closed, a watch fired). Only the person's messages and fired watches wake it
+   * (chatWakes); notes wait for the next turn.
+   */
   chatUnseen(conversationId: number): ChatMessage[] {
     const seen = Number(this.db.prepare('SELECT seen_id FROM chat_conversations WHERE id = ?').get(conversationId)?.seen_id ?? 0);
-    return this.chat(conversationId, 50).filter((m) => m.author === HUMAN && m.id > seen);
+    return this.chat(conversationId, 50).filter((m) => (m.author === HUMAN || m.author === FOREMAN) && m.id > seen);
   }
 
   markChatSeen(conversationId: number, id: number) {
@@ -1880,8 +2278,11 @@ export class Bus {
   /** The agent's conversations with something of the person's it hasn't been given yet. */
   chatPending(agent: string): number[] {
     return this.db
-      .prepare('SELECT c.id FROM chat_conversations c WHERE c.agent = ? AND EXISTS (SELECT 1 FROM chat m WHERE m.conversation_id = c.id AND m.author = ? AND m.id > c.seen_id) ORDER BY c.id')
-      .all(agent, HUMAN)
+      .prepare(
+        `SELECT c.id FROM chat_conversations c WHERE c.agent = ?
+           AND EXISTS (SELECT 1 FROM chat m WHERE m.conversation_id = c.id AND m.id > c.seen_id AND (m.author = ? OR (m.author = ? AND m.via = 'watch'))) ORDER BY c.id`,
+      )
+      .all(agent, HUMAN, FOREMAN)
       .map((r) => Number(r.id));
   }
 
@@ -1893,9 +2294,9 @@ export class Bus {
   chatReopenInterrupted(agent: string): number {
     let n = 0;
     for (const c of this.db.prepare('SELECT id, seen_id FROM chat_conversations WHERE agent = ?').all(agent)) {
-      const last = this.db.prepare("SELECT id, author FROM chat WHERE conversation_id = ? AND author != 'system' ORDER BY id DESC LIMIT 1").get(Number(c.id));
-      if (!last || last.author !== HUMAN || Number(last.id) > Number(c.seen_id)) continue;
-      const answered = Number(this.db.prepare("SELECT MAX(id) AS id FROM chat WHERE conversation_id = ? AND author NOT IN (?, 'system')").get(Number(c.id), HUMAN)?.id ?? 0);
+      const last = this.db.prepare("SELECT id, author, via FROM chat WHERE conversation_id = ? AND author != 'system' ORDER BY id DESC LIMIT 1").get(Number(c.id));
+      if (!last || !chatWakes({ author: String(last.author), via: last.via == null ? null : String(last.via) }) || Number(last.id) > Number(c.seen_id)) continue;
+      const answered = Number(this.db.prepare("SELECT MAX(id) AS id FROM chat WHERE conversation_id = ? AND author NOT IN (?, ?, 'system')").get(Number(c.id), HUMAN, FOREMAN)?.id ?? 0);
       this.db.prepare('UPDATE chat_conversations SET seen_id = ? WHERE id = ?').run(answered, Number(c.id));
       n++;
     }
@@ -1923,12 +2324,12 @@ export class Bus {
     this.db.prepare('UPDATE chat_conversations SET session_id = ? WHERE id = ?').run(sessionId, conversationId);
   }
 
-  private setting(key: string): string | null {
+  setting(key: string): string | null {
     const v = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key)?.value;
     return v == null ? null : String(v);
   }
 
-  private setSetting(key: string, value: string) {
+  setSetting(key: string, value: string) {
     this.db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
   }
 
@@ -2017,6 +2418,18 @@ export class Bus {
   /** The ticket a schedule would open, checked with the same rules as create_ticket. */
   private scheduleTemplate(input: ScheduleInput, by: string, base?: ScheduleTemplate): ScheduleTemplate {
     const pick = <T,>(v: T | undefined, b: T) => (v === undefined ? b : v);
+    // A recipe: who, what and why come from it unless they are given.
+    const recipeId = input.recipe === undefined ? (base?.recipe?.id ?? null) : input.recipe;
+    let recipe: ScheduleTemplate['recipe'] = null;
+    if (recipeId) {
+      const store = new RecipeStore(this);
+      const r = store.get(recipeId);
+      const params = Object.fromEntries(Object.entries(input.recipe_params ?? base?.recipe?.params ?? {}).map(([k, v]) => [k, String(v)]));
+      for (const p of r.params) if (p.required && !params[p.id]?.trim()) throw new BusError(`la receta «${r.name}» necesita «${p.label}» (recipe_params.${p.id})`);
+      const first = store.plan(r)[0];
+      recipe = { id: r.id, params };
+      input = { ...input, to: input.to ?? first.agent ?? by, title: input.title ?? r.name, why: input.why ?? (r.description || `Receta «${r.name}»`) };
+    }
     const t: ScheduleTemplate = {
       to: String(pick(input.to, base?.to ?? '')).trim(),
       title: String(pick(input.title, base?.title ?? '')).trim(),
@@ -2028,7 +2441,9 @@ export class Bus {
       priority: pick(input.priority, base?.priority ?? 'normal') ?? 'normal',
       images: base?.images ?? [],
       preview: String(pick(input.preview, base?.preview ?? '') ?? '').trim(),
+      ...(recipe ? { recipe } : {}),
     };
+    if (recipe) return t;
     if (t.preview.length > MAX_SCHEDULE_PREVIEW)
       throw new BusError(`«preview» tiene ${t.preview.length} caracteres (máximo ${MAX_SCHEDULE_PREVIEW}): resúmelo`);
     if (!t.title) throw new BusError('falta «qué»: el título del ticket');
@@ -2220,6 +2635,7 @@ export class Bus {
   private openScheduled(s: Schedule, dueMs: number, outcome: 'opened' | 'manual', nowMs: number): Ticket {
     const tz = this.config.timezone;
     const tpl = s.template;
+    if (tpl.recipe) return this.openScheduledRecipe(s, dueMs, outcome, nowMs);
     const t = this.createTicket({
       from: s.createdBy,
       to: tpl.to,
@@ -2239,6 +2655,20 @@ export class Bus {
     this.db.prepare('UPDATE schedules SET last_ticket_id = ?, updated_at = ? WHERE id = ?').run(t.id, now(), s.id);
     this.recordScheduleRun(s.id, dueMs, outcome, t.id, null, nowMs);
     return this.ticket(t.id);
+  }
+
+  /** An occurrence that runs a recipe: its tickets carry the schedule; the last one is the one it watches. */
+  private openScheduledRecipe(s: Schedule, dueMs: number, outcome: 'opened' | 'manual', nowMs: number): Ticket {
+    const { tickets } = new RecipeStore(this).run(s.template.recipe!.id, s.template.recipe!.params, {}, s.createdBy);
+    const schedule: TicketSchedule = { id: s.id, due: new Date(dueMs).toISOString(), rule: s.rule };
+    for (const t of tickets) {
+      this.db.prepare('UPDATE tickets SET schedule = ? WHERE id = ?').run(JSON.stringify(schedule), t.id);
+      this.addMessage(t.id, 'system', 'system', `${outcome === 'manual' ? 'Abierto a mano desde' : 'Abierto por el autopilot:'} la programación #${s.id} (${s.rule}), que lanza la receta «${s.template.title}».`);
+    }
+    const last = tickets.at(-1)!;
+    this.db.prepare('UPDATE schedules SET last_ticket_id = ?, updated_at = ? WHERE id = ?').run(last.id, now(), s.id);
+    this.recordScheduleRun(s.id, dueMs, outcome, last.id, `Receta: ${tickets.map((t) => `#${t.id}`).join(', ')}`, nowMs);
+    return this.ticket(last.id);
   }
 
   private recordScheduleRun(scheduleId: number, dueMs: number, outcome: ScheduleOutcome, ticketId: number | null, note: string | null, nowMs: number) {
@@ -2312,6 +2742,14 @@ export class Bus {
     if (!Number.isInteger(pct) || pct < 10 || pct > 90) throw new BusError('el tope de la ventana de 5 h va del 10 al 90 %');
     const perTurn = Number(input.ticketsPerTurn ?? old?.ticketsPerTurn ?? LOOP_DEFAULTS.ticketsPerTurn);
     if (!Number.isInteger(perTurn) || perTurn < 1 || perTurn > 10) throw new BusError('los tickets por turno van de 1 a 10');
+    let metric: LoopMetric | null;
+    try {
+      metric = input.metric === undefined ? (old?.metric ?? null) : checkMetric(input.metric);
+    } catch (e) {
+      throw new BusError((e as Error).message);
+    }
+    // A new or changed metric is measured again before the next turn.
+    if (JSON.stringify(metric) !== JSON.stringify(old?.metric ?? null)) this.db.exec('DELETE FROM loop_measures');
     const at = now();
     const loop: Loop = {
       goal,
@@ -2320,6 +2758,7 @@ export class Bus {
       endsOn,
       fiveHourPercent: pct,
       ticketsPerTurn: perTurn,
+      metric,
       status: 'active',
       reason: null,
       pausedBy: null,
@@ -2352,6 +2791,36 @@ export class Bus {
       if (action === 'stop' && turn) this.closeTicket({ ticketId: turn.id, body: 'Loop parado desde el panel.' });
     });
     return this.loop()!;
+  }
+
+  loopMeasures(limit = 30): LoopMeasure[] {
+    return this.db
+      .prepare('SELECT * FROM loop_measures ORDER BY id DESC LIMIT ?')
+      .all(limit)
+      .map((r) => ({ id: Number(r.id), at: String(r.at), value: r.value == null ? null : Number(r.value), ok: !!r.ok, output: String(r.output ?? '') }));
+  }
+
+  /**
+   * What serve measured (the metric's command, run like a check). Reaching the target ends the
+   * loop; a failed measure is kept, and the next turn sees why.
+   */
+  recordMeasure(result: { ok: boolean; output: string }, nowMs = Date.now()): LoopMeasure {
+    const loop = this.loop();
+    const value = result.ok ? lastNumber(result.output) : null;
+    const ok = result.ok && value !== null;
+    const at = new Date(nowMs).toISOString();
+    this.db.prepare('INSERT INTO loop_measures (at, value, ok, output) VALUES (?, ?, ?, ?)').run(at, value, ok ? 1 : 0, result.output.slice(-2000));
+    this.db.exec('DELETE FROM loop_measures WHERE id NOT IN (SELECT id FROM loop_measures ORDER BY id DESC LIMIT 200)');
+    if (loop?.metric && loop.status === 'active' && ok && reached(loop.metric, value!)) {
+      const m = loop.metric;
+      this.setLoop({
+        ...loop,
+        status: 'done',
+        reason: `Objetivo alcanzado: «${m.name}» está en ${showValue(value!, m.unit)} (meta: ${m.better === 'lower' ? '≤' : '≥'} ${showValue(m.target, m.unit)}).`,
+        wakeAt: null,
+      });
+    }
+    return this.loopMeasures(1)[0];
   }
 
   loopTurns(limit = 30): LoopTurn[] {
@@ -2400,6 +2869,10 @@ export class Bus {
       if (last && nowMs - Date.parse(String(last)) < LOOP_MIN_GAP_MS)
         return { open: false, why: `Entre turnos pasan al menos 15 minutos: vuelve a mirar ${at(Date.parse(String(last)) + LOOP_MIN_GAP_MS)}.` };
     }
+    if (loop.metric) {
+      const last = this.loopMeasures(1)[0];
+      if (!last || nowMs - Date.parse(last.at) > LOOP_MEASURE_FRESH_MS) return { open: false, why: `Midiendo «${loop.metric.name}».`, measureStale: true };
+    }
     const quota = this.quota();
     if (!quota || nowMs - Date.parse(quota.at) > LOOP_QUOTA_FRESH_MS) return { open: false, why: 'Comprobando la cuota del plan.', quotaStale: true };
     const budget = budgetBlock(quota, loop.fiveHourPercent, nowMs, at);
@@ -2447,6 +2920,20 @@ export class Bus {
     return `${LOOP_STALLED_TURNS} turnos de trabajo seguidos sin cerrar bien ninguno de sus tickets. Mira qué pasa antes de reanudar.`;
   }
 
+  /** The metric and how it has gone, for a turn. */
+  private metricLine(m: LoopMetric): string {
+    const measures = this.loopMeasures(8);
+    const last = measures[0];
+    const goal = `${m.better === 'lower' ? '≤' : '≥'} ${showValue(m.target, m.unit)}`;
+    const now = !last ? 'todavía sin medir' : last.ok ? `ahora ${showValue(last.value!, m.unit)}` : `la última medida ha fallado:\n\n  \`\`\`\n${last.output.split('\n').slice(-15).map((l) => `  ${l}`).join('\n')}\n  \`\`\``;
+    const trend = measures.filter((x) => x.ok).reverse().map((x) => showValue(x.value!, m.unit));
+    return (
+      `- **Objetivo medible «${m.name}»:** \`${m.command}\` (cuenta el último número que imprime). Meta: ${goal}; ${now}.` +
+      (trend.length > 1 ? ` Evolución (de antigua a reciente): ${trend.join(' → ')}.` : '') +
+      ' Elige el trabajo que más lo mueva; si la medida falla o no mide lo que debe, arreglarla es lo primero.'
+    );
+  }
+
   private openTurn(loop: Loop, nowMs: number): Ticket {
     const agent = this.config.loopAgent!;
     const tz = this.config.timezone;
@@ -2470,7 +2957,8 @@ export class Bus {
     const spec: TicketSpec = {
       why: `Eres el loop de este proyecto: decide qué conviene hacer ahora para avanzar en el encargo de la persona, y cómo.\n\n**Encargo:** ${loop.goal}`,
       context: [
-        `- **Cumplido cuando:** ${loop.doneWhen || 'no lo ha dicho; juzga tú cuándo está cumplido el objetivo.'}`,
+        `- **Cumplido cuando:** ${loop.doneWhen || (loop.metric ? 'cuando la medida llegue a la meta (Foreman lo detecta solo).' : 'no lo ha dicho; juzga tú cuándo está cumplido el objetivo.')}`,
+        ...(loop.metric ? [this.metricLine(loop.metric)] : []),
         `- **Límites del encargo:** ${loop.limits || 'ninguno aparte de los de este ticket.'}`,
         `- **Cuota del plan:** ventana de 5 h ${window(quota?.fiveHour ?? null)}; el loop para al ${loop.fiveHourPercent} %. ` +
           `Semana ${window(quota?.sevenDay ?? null)}${pace !== null ? `; el ritmo permite ${pace} % hasta hoy` : ''}. Cada ticket gasta cuota: que cada uno valga la pena.`,
@@ -2604,6 +3092,13 @@ export class Bus {
   }
 
   // ── Writes shared by agents and the human ────────────────────────────
+
+  /** «Revisión» on a closed ticket: noted on it, with the Chat conversation that got it. */
+  noteReview(ticketId: number, conversationId: number, note: string) {
+    const t = this.ticket(ticketId);
+    if (t.status !== 'done') throw new BusError(`el ticket #${t.id} no está cerrado: aún no hay nada que revisar`);
+    this.addMessage(t.id, HUMAN, 'note', `Se lo he pasado al Chat para que lo revise: [ver la conversación](#/chat/c/${conversationId}).${note ? `\n\n${note}` : ''}`);
+  }
 
   private addMessage(ticketId: number, author: string, kind: MessageKind, body: string, options?: string[], meta?: unknown, images?: Attachment[]) {
     const at = now();
@@ -2754,6 +3249,7 @@ export class Bus {
    */
   private releaseWaiters(closed: Ticket, outcome: Outcome, summary: string) {
     this.settleReport(closed.id);
+    this.tellChatClosed(closed, outcome, summary);
     const label = outcome === 'done' ? 'terminado' : outcome === 'failed' ? 'fallido' : 'cancelado';
     const waiters = this.db
       .prepare("SELECT * FROM tickets WHERE wait_for IS NOT NULL AND status != 'done' AND EXISTS (SELECT 1 FROM json_each(wait_for) WHERE value = ?)")
@@ -2798,7 +3294,8 @@ export class Bus {
     // A planner can queue work for itself (dev plans with the person, its dispatcher instance does it).
     if (from === to && (input.parentId || !this.config.planners.includes(from)))
       throw new BusError('no puedes abrirte un ticket a ti mismo');
-    if (!canMessage(this.config, from, to)) throw new BusError(`«${from}» no puede abrir tickets a «${to}»`);
+    // Foreman itself («system») may: it asks the planner to look into a ticket that keeps getting cut.
+    if (from !== 'system' && !canMessage(this.config, from, to)) throw new BusError(`«${from}» no puede abrir tickets a «${to}»`);
     return this.tx(() => {
       const after = input.after?.length ? this.checkWaits(null, input.after) : [];
       let depth = 0;
@@ -2810,7 +3307,7 @@ export class Bus {
         const open = this.ticketForTodo(input.todo.key);
         if (open && open.status !== 'done') throw new BusError(`esa tarea ya está pedida en el ticket #${open.id}`);
       }
-      const planner = from === HUMAN || this.config.planners.includes(from);
+      const planner = from === HUMAN || from === 'system' || this.config.planners.includes(from);
       if (!parentId && !planner)
         throw new BusError(
           `solo la persona y ${this.config.planners.map((p) => `«${p}»`).join(', ') || 'nadie más'} abren tickets nuevos. ` +
@@ -2849,7 +3346,11 @@ export class Bus {
         this.addMessage(parentId, 'system', 'system', `Abierto el subticket #${id} para «${to}»: ${title}`);
         this.update(parentId, { awaiting: 'children' });
         this.reportForSplit(parentId);
-      } else if (input.chatMessageId && from !== HUMAN) this.addToChatReport(id, input.chatMessageId);
+      } else if (input.chatMessageId && from !== HUMAN) {
+        this.addToChatReport(id, input.chatMessageId);
+        const m = this.chatMessage(input.chatMessageId);
+        if (m) this.update(id, { chat_conversation_id: m.conversationId });
+      }
       return this.ticket(id);
     });
   }
@@ -2900,6 +3401,19 @@ export class Bus {
       this.assertOwner(t, input.agent);
       this.addMessage(t.id, input.agent, 'question', input.question, ['Ejecutar', 'No ejecutar'], { approval: input.commandId });
       this.update(t.id, { status: 'waiting', awaiting: 'human', wake: 0 });
+    });
+  }
+
+  /**
+   * The operator needs the console and the person has it: its ticket waits (as for an approved
+   * command) instead of stopping for nothing. It wakes when she gives it back (machineCommandDone).
+   */
+  awaitConsole(ticketId: number, machine: string) {
+    this.tx(() => {
+      const t = this.ticket(ticketId);
+      if (t.status !== 'doing' || t.awaiting === 'machine') return;
+      this.addMessage(t.id, 'system', 'note', `La consola de ${machine} la tiene la persona: este ticket espera a que se la devuelva (Foreman le ha avisado).`);
+      this.update(t.id, { awaiting: 'machine', wake: 0 });
     });
   }
 
@@ -2966,7 +3480,7 @@ export class Bus {
     });
   }
 
-  complete(input: Completion & { agent: string; ticketId: number; outcome?: 'done' | 'failed'; images?: string[] }) {
+  complete(input: Completion & { agent: string; ticketId: number; outcome?: 'done' | 'failed'; images?: string[]; dryRun?: boolean }) {
     this.tx(() => {
       const t = this.ticket(input.ticketId);
       this.assertOwner(t, input.agent);
@@ -2989,6 +3503,11 @@ export class Bus {
           `falta «docs»: qué cambia para ${this.config.docsAudience} (lo que ven, instalan o configuran), en una o dos frases. ` +
             `Si no cambia nada que vean, pon «ninguno». Con un texto, Foreman abre solo un ticket de prioridad baja a «${docsAgent}»; tu cierre no espera.`,
         );
+      const lesson = input.lesson?.trim() ?? '';
+      const owed = this.lessonOwed(t);
+      if (owed && !lesson) throw new BusError(`falta «lesson»: ${LESSON_CAUSES[owed]}. ${LESSON_HOW}`);
+      if (lesson.length > LESSON_MAX) throw new BusError(`«lesson» tiene ${lesson.length} caracteres (máximo ${LESSON_MAX}): una o dos frases`);
+      if (input.dryRun) return;
       const result = completionText({ ...input, changes });
       const images = input.images?.length ? this.copyRepoImages(t.id, input.images) : undefined;
       const meta = {
@@ -2996,10 +3515,14 @@ export class Bus {
         files: (input.files ?? []).map((f) => String(f).trim()).filter(Boolean),
         verified: input.verified?.trim() ?? '',
         pending: input.pending?.trim() ?? '',
+        ...(input.checks?.length ? { checks: input.checks } : {}),
       };
       this.addMessage(t.id, input.agent, 'result', result, undefined, meta, images);
+      if (lesson && !isNoLesson(lesson)) this.proposeLesson(t, input.agent, owed ?? (outcome === 'failed' ? 'failed' : 'own'), lesson);
+      if (t.lessonDue) this.update(t.id, { lesson_due: null });
       this.update(t.id, { status: 'done', outcome, awaiting: null, wake: 0 });
       this.dropBlockingTasks(t.id, `${input.agent} cerró el ticket #${t.id} sin necesitarla ya.`);
+      this.noteOrphanedTasks(t.id);
       if (t.deploy)
         this.update(t.id, { deploy: JSON.stringify({ ...t.deploy, changes: changes.length ? changes : null, finishedAt: outcome === 'done' ? now() : undefined }) });
       if (t.parentId) this.reportToParent(t, input.agent, outcome, result, images);
@@ -3255,6 +3778,115 @@ export class Bus {
     }
   }
 
+  // ── The Chat hears about its tickets ────────────────────────────────
+
+  /**
+   * The Chat asks to be woken when tickets close: all of them (or the first, with «any»), in the
+   * conversation it is answering, with what it said it would do then.
+   */
+  watchTickets(input: { chatMessageId: number; ticketIds: number[]; mode?: 'all' | 'any'; instruction: string }): ChatWatch {
+    return this.tx(() => {
+      const m = this.chatMessage(input.chatMessageId);
+      if (!m) throw new BusError('no encuentro esta conversación del Chat');
+      const ids = [...new Set((input.ticketIds ?? []).map(Number))];
+      if (!ids.length || ids.some((id) => !Number.isInteger(id) || id <= 0)) throw new BusError('ticket_ids: la lista de tickets a vigilar (números)');
+      if (ids.length > MAX_WATCHED) throw new BusError(`como mucho ${MAX_WATCHED} tickets por aviso`);
+      const instruction = input.instruction?.trim() ?? '';
+      if (!instruction) throw new BusError('falta «then»: qué harás cuando se cierren');
+      if (instruction.length > 2000) throw new BusError('«then» va en 2000 caracteres como mucho');
+      const mode = input.mode === 'any' ? 'any' : 'all';
+      const tickets = ids.map((id) => this.ticket(id));
+      const closed = tickets.filter((t) => t.status === 'done');
+      if (mode === 'all' ? closed.length === tickets.length : closed.length > 0)
+        throw new BusError(`${this.ticketList(closed.map((t) => t.id))} ya ${closed.length === 1 ? 'está cerrado' : 'están cerrados'}: míralo con get_ticket y sigue ahora, sin esperar`);
+      const open = Number(this.db.prepare("SELECT COUNT(*) AS n FROM chat_watches WHERE conversation_id = ? AND status = 'open'").get(m.conversationId)!.n);
+      if (open >= MAX_WATCHES) throw new BusError(`esta conversación ya espera ${MAX_WATCHES} avisos: quita alguno con unwatch_tickets`);
+      const id = Number(
+        this.db
+          .prepare('INSERT INTO chat_watches (conversation_id, tickets, mode, instruction, created_at) VALUES (?, ?, ?, ?, ?)')
+          .run(m.conversationId, JSON.stringify(ids), mode, instruction, now()).lastInsertRowid,
+      );
+      return this.chatWatch(id);
+    });
+  }
+
+  chatWatch(id: number): ChatWatch {
+    const r = this.db.prepare('SELECT * FROM chat_watches WHERE id = ?').get(id);
+    if (!r) throw new BusError(`no existe el aviso ${id}`);
+    return toWatch(r);
+  }
+
+  /** A conversation's watches still waiting. */
+  chatWatches(conversationId: number): ChatWatch[] {
+    return this.db.prepare("SELECT * FROM chat_watches WHERE conversation_id = ? AND status = 'open' ORDER BY id").all(conversationId).map(toWatch);
+  }
+
+  /** Takes a watch off (the Chat, from the conversation it is in; or the person, from the panel). */
+  cancelWatch(id: number, conversationId?: number): ChatWatch {
+    const w = this.chatWatch(id);
+    if (conversationId !== undefined && w.conversationId !== conversationId) throw new BusError(`el aviso ${id} es de otra conversación`);
+    if (w.status !== 'open') throw new BusError(`el aviso ${id} ya no está esperando`);
+    this.db.prepare("UPDATE chat_watches SET status = 'cancelled' WHERE id = ?").run(id);
+    return { ...w, status: 'cancelled' };
+  }
+
+  /** The conversation a Chat message is in. */
+  chatConversationOf(chatMessageId: number): number {
+    const m = this.chatMessage(chatMessageId);
+    if (!m) throw new BusError('no encuentro esta conversación del Chat');
+    return m.conversationId;
+  }
+
+  /**
+   * A ticket closed: the watches it completes wake the Chat in their conversations; and if the
+   * Chat opened it, its conversation gets a note (read with the next message, it doesn't wake it).
+   */
+  private tellChatClosed(closed: Ticket, outcome: Outcome, summary: string) {
+    const alive = (id: number) => !!this.db.prepare('SELECT 1 FROM chat_conversations WHERE id = ?').get(id);
+    const label = (o: Outcome | null) => (o === 'done' ? 'terminado' : o === 'failed' ? 'fallido' : 'cancelado');
+    const short = (text: string, max: number) => (text.length > max ? `${text.slice(0, max).trimEnd()}…` : text);
+    const woken = new Set<number>();
+    const watches = this.db
+      .prepare("SELECT * FROM chat_watches WHERE status = 'open' AND EXISTS (SELECT 1 FROM json_each(tickets) WHERE value = ?)")
+      .all(closed.id)
+      .map(toWatch);
+    for (const w of watches) {
+      if (!alive(w.conversationId)) {
+        this.db.prepare("UPDATE chat_watches SET status = 'cancelled' WHERE id = ?").run(w.id);
+        continue;
+      }
+      const tickets = w.tickets.map((id) => this.ticketOrNull(id));
+      const done = tickets.filter((t): t is Ticket => !!t && t.status === 'done');
+      if (w.mode === 'all' && done.length < w.tickets.length) continue;
+      const lines = (w.mode === 'any' ? [closed] : done).map((t) => {
+        const text = t.id === closed.id ? summary : (this.lastResult(t.id) ?? '');
+        const o = t.id === closed.id ? outcome : t.outcome;
+        return `- #${t.id} «${t.title}» (${t.owner}): ${label(o)}.${text ? `\n\n${short(text, 1500).replace(/^/gm, '  > ')}` : ''}`;
+      });
+      const head = w.mode === 'any' || w.tickets.length === 1 ? `Se ha cerrado #${closed.id}` : `Se han cerrado ${this.ticketList(w.tickets)}`;
+      this.addChat({
+        conversationId: w.conversationId,
+        author: FOREMAN,
+        via: 'watch',
+        body: `${head}, que me pediste vigilar (aviso ${w.id}).\n\n${lines.join('\n')}\n\nDijiste que entonces harías esto: ${w.instruction}`,
+      });
+      this.db.prepare("UPDATE chat_watches SET status = 'fired', fired_at = ? WHERE id = ?").run(now(), w.id);
+      woken.add(w.conversationId);
+    }
+    const from = this.db.prepare('SELECT chat_conversation_id AS c FROM tickets WHERE id = ?').get(closed.id)?.c;
+    const conversation = from == null ? null : Number(from);
+    if (conversation !== null && !woken.has(conversation) && alive(conversation)) {
+      const first = summary.split('\n').find((l) => l.trim()) ?? '';
+      this.addChat({ conversationId: conversation, author: FOREMAN, via: 'note', body: `#${closed.id} «${closed.title}» (${closed.owner}): ${label(outcome)}. ${short(first.trim(), 300)}`.trim() });
+    }
+  }
+
+  /** The last close-out written on a ticket. */
+  private lastResult(ticketId: number): string | null {
+    const r = this.db.prepare("SELECT body FROM messages WHERE ticket_id = ? AND kind = 'result' ORDER BY id DESC LIMIT 1").get(ticketId);
+    return r ? String(r.body) : null;
+  }
+
   // ── Reports (Informes) ───────────────────────────────────────────────
 
   /** The top of a ticket's chain of parents. */
@@ -3388,18 +4020,32 @@ export class Bus {
 
   // ── Tasks for the person (Mis tareas) ────────────────────────────────
 
-  private static readonly TASK_SELECT = 'SELECT h.*, t.title AS ticket_title FROM human_tasks h LEFT JOIN tickets t ON t.id = h.ticket_id';
+  private static readonly TASK_SELECT = 'SELECT h.*, t.title AS ticket_title, t.status AS ticket_status, t.owner AS ticket_owner FROM human_tasks h LEFT JOIN tickets t ON t.id = h.ticket_id';
+
+  /** Whether a task's ticket can still hear about it: see HumanTask.orphan. */
+  private withOrphan(task: HumanTask): HumanTask {
+    if (task.ticketId === null) return { ...task, orphan: null };
+    if (task.orphan) return task;
+    return task.ticketOwner && !this.config.agents.some((a) => a.id === task.ticketOwner) ? { ...task, orphan: 'no-agent' } : task;
+  }
+
+  /** An orphan task goes to the Chat, if the project has one (else, as before, to its ticket). */
+  private toChat(task: HumanTask): boolean {
+    if (task.ticketId === null) return true;
+    return !!task.orphan && this.config.agents.some((a) => a.id === this.config.planners[0]);
+  }
 
   task(id: number): HumanTask {
     const r = this.db.prepare(`${Bus.TASK_SELECT} WHERE h.id = ?`).get(id);
     if (!r) throw new BusError(`no existe la tarea T${id}`);
-    return toTask(r);
+    return this.withOrphan(toTask(r));
   }
 
   /** Open ones first (blocking, then the oldest), then the latest closed ones. */
   tasks(filter: { ticketId?: number; closedLimit?: number } = {}): HumanTask[] {
-    if (filter.ticketId) return this.db.prepare(`${Bus.TASK_SELECT} WHERE h.ticket_id = ? ORDER BY h.id`).all(filter.ticketId).map(toTask);
-    const open = this.db.prepare(`${Bus.TASK_SELECT} WHERE h.status = 'open' ORDER BY h.blocking DESC, h.id`).all().map(toTask);
+    const decorate = (r: Record<string, any>) => this.withOrphan(toTask(r));
+    if (filter.ticketId) return this.db.prepare(`${Bus.TASK_SELECT} WHERE h.ticket_id = ? ORDER BY h.id`).all(filter.ticketId).map(decorate);
+    const open = this.db.prepare(`${Bus.TASK_SELECT} WHERE h.status = 'open' ORDER BY h.blocking DESC, h.id`).all().map(decorate);
     const closed = this.db
       .prepare(`${Bus.TASK_SELECT} WHERE h.status != 'open' ORDER BY h.resolved_at DESC, h.id DESC LIMIT ?`)
       .all(filter.closedLimit ?? 30)
@@ -3417,12 +4063,15 @@ export class Bus {
     return this.db
       .prepare('SELECT * FROM task_messages WHERE task_id = ? ORDER BY id')
       .all(taskId)
-      .map((r) => ({ id: Number(r.id), taskId: Number(r.task_id), author: String(r.author), kind: r.kind as TaskMessage['kind'], body: String(r.body), createdAt: String(r.created_at) }));
+      .map((r) => ({
+        id: Number(r.id), taskId: Number(r.task_id), author: String(r.author), kind: r.kind as TaskMessage['kind'], body: String(r.body), createdAt: String(r.created_at),
+        options: r.options ? JSON.parse(String(r.options)) : null, chosen: r.chosen ? String(r.chosen) : null,
+      }));
   }
 
-  private addTaskMessage(taskId: number, author: string, kind: TaskMessage['kind'], body: string) {
+  private addTaskMessage(taskId: number, author: string, kind: TaskMessage['kind'], body: string, options?: string[] | null) {
     const at = now();
-    this.db.prepare('INSERT INTO task_messages (task_id, author, kind, body, created_at) VALUES (?, ?, ?, ?, ?)').run(taskId, author, kind, body, at);
+    this.db.prepare('INSERT INTO task_messages (task_id, author, kind, body, options, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(taskId, author, kind, body, options?.length ? JSON.stringify(options) : null, at);
     this.db.prepare('UPDATE human_tasks SET updated_at = ? WHERE id = ?').run(at, taskId);
   }
 
@@ -3493,10 +4142,33 @@ export class Bus {
 
   /** What the person did on a Chat task reaches the Chat as their message, and it answers. */
   private tellChat(task: HumanTask, body: string) {
-    // In the conversation it came from; if that one was deleted, in a new one.
+    // In the conversation it came from (or the one an orphan started); if that one was deleted, in a new one.
     const from = task.chatMessageId ? this.chatMessage(task.chatMessageId) : null;
-    if (from) this.addChat({ conversationId: from.conversationId, author: HUMAN, body });
-    else this.startChat({ agent: task.chatAgent!, body, title: `Tarea T${task.id}: ${task.title}` });
+    if (from) return void this.addChat({ conversationId: from.conversationId, author: HUMAN, body });
+    const agent = task.chatAgent ?? this.config.planners[0];
+    // An orphan: the Chat hears whose it was and why it comes to it.
+    const intro =
+      task.ticketId !== null
+        ? `La tarea T${task.id} «${task.title}» era del ticket #${task.ticketId} «${task.ticketTitle}»${task.ticketOwner ? ` (de ${task.ticketOwner})` : ''}, ` +
+          (task.orphan === 'no-agent' ? `cuyo agente ya no existe` : 'que ya está cerrado') +
+          `: por eso te lo cuento a ti. Mira el ticket (get_ticket) si te hace falta, y decide qué hacer: abrir lo que haga falta, contestarme en la tarea (task_reply) o darla por terminada (task_cancel).\n\n`
+        : '';
+    const c = this.startChat({ agent, body: intro + body, title: `Tarea T${task.id}: ${task.title}` });
+    const first = this.chat(c.id)[0];
+    if (first) this.db.prepare('UPDATE human_tasks SET chat_agent = ?, chat_message_id = ? WHERE id = ?').run(agent, first.id, task.id);
+  }
+
+  /** A ticket closed with tasks still open that didn't hold it: they stay, and say so. */
+  private noteOrphanedTasks(ticketId: number) {
+    const ids = this.db.prepare("SELECT id FROM human_tasks WHERE ticket_id = ? AND status = 'open'").all(ticketId).map((r) => Number(r.id));
+    const chat = this.config.agents.some((a) => a.id === this.config.planners[0]);
+    for (const id of ids)
+      this.addTaskMessage(
+        id,
+        'system',
+        'system',
+        `El ticket #${ticketId} se ha cerrado. Esta tarea sigue abierta por si aún quieres hacerla${chat ? ': lo que hagas con ella (o si necesitas algo) se lo cuento al Chat' : ''}. Si ya no hace falta, descártala.`,
+      );
   }
 
   /** «Necesito más información»: the question goes to the task's chat and wakes whoever gave it. */
@@ -3508,11 +4180,11 @@ export class Bus {
       if (!body) throw new BusError('di qué necesitas saber');
       this.addTaskMessage(task.id, HUMAN, 'question', body);
       this.db.prepare('UPDATE human_tasks SET asking = 1 WHERE id = ?').run(task.id);
-      if (task.ticketId === null) {
+      if (this.toChat(task)) {
         this.tellChat(task, `Sobre la tarea T${task.id} «${task.title}», necesito más información:\n\n${body}\n\n(Respóndeme con task_reply, task_id: ${task.id}.)`);
         return this.task(task.id);
       }
-      const t = this.ticket(task.ticketId);
+      const t = this.ticket(task.ticketId!);
       this.addMessage(t.id, HUMAN, 'note', `Sobre la tarea T${task.id} «${task.title}», la persona necesita más información:\n\n${body}\n\nRespóndele con task_reply (task_id: ${task.id}).`);
       this.nudgeTicket(t);
       return this.task(task.id);
@@ -3563,7 +4235,7 @@ export class Bus {
   }
 
   /** The agent answers in a task's chat (whoever gave it, or the ticket's owner now). */
-  replyToTask(input: { agent: string; taskId: number; body: string }): HumanTask {
+  replyToTask(input: { agent: string; taskId: number; body: string; options?: unknown }): HumanTask {
     return this.tx(() => {
       const task = this.task(input.taskId);
       const owner = task.ticketId === null ? task.agent : this.ticket(task.ticketId).owner;
@@ -3571,8 +4243,41 @@ export class Bus {
       if (input.agent !== task.agent && input.agent !== owner && !this.config.planners.includes(input.agent)) throw new BusError(`la tarea T${task.id} es de «${task.agent}», no tuya`);
       const body = input.body?.trim();
       if (!body) throw new BusError('el mensaje está vacío');
-      this.addTaskMessage(task.id, input.agent, 'answer', body);
+      const options = Array.isArray(input.options) ? [...new Set(input.options.map((o) => String(o).trim()).filter(Boolean))] : [];
+      if (options.length === 1 || options.length > 6) throw new BusError('«options»: de 2 a 6, si le das a elegir');
+      if (options.some((o) => o.length > 120)) throw new BusError('cada opción, como mucho 120 caracteres: lo que se elige, no la explicación (eso va en el mensaje)');
+      if (task.status !== 'open' && options.length) throw new BusError(`la tarea T${task.id} ya está cerrada: no hay nada que elegir`);
+      this.addTaskMessage(task.id, input.agent, 'answer', body, options);
       this.db.prepare('UPDATE human_tasks SET asking = 0 WHERE id = ?').run(task.id);
+      return this.task(task.id);
+    });
+  }
+
+  /**
+   * The person picks one of the options an agent gave in a task's chat. It goes back like an
+   * answer: to its ticket (which wakes), or to the Chat for its own tasks and orphans.
+   */
+  chooseTaskOption(input: { taskId: number; messageId: number; option: string }): HumanTask {
+    return this.tx(() => {
+      const task = this.task(input.taskId);
+      if (task.status !== 'open') throw new BusError(`la tarea T${task.id} ya está cerrada`);
+      const m = this.taskMessages(task.id).find((x) => x.id === input.messageId);
+      if (!m?.options?.length) throw new BusError('ese mensaje no da a elegir');
+      if (m.chosen) throw new BusError(`ya elegiste «${m.chosen}»`);
+      const option = m.options.find((o) => o === input.option);
+      if (!option) throw new BusError('esa opción no está entre las que te dio');
+      this.db.prepare('UPDATE task_messages SET chosen = ? WHERE id = ?').run(option, m.id);
+      this.addTaskMessage(task.id, HUMAN, 'answer', `Elijo: ${option}`);
+      this.db.prepare('UPDATE human_tasks SET asking = 0 WHERE id = ?').run(task.id);
+      const said = `Sobre la tarea T${task.id} «${task.title}», de lo que me propusiste elijo: **${option}**.`;
+      if (this.toChat(task)) {
+        this.tellChat(task, said);
+        return this.task(task.id);
+      }
+      const t = this.ticket(task.ticketId!);
+      this.addMessage(t.id, HUMAN, 'answer', `${said}\n\nSi cambian los pasos, reescríbelos en la tarea con task_reply.`);
+      this.update(t.id, { runs_since_human: 0 });
+      this.nudgeTicket(t);
       return this.task(task.id);
     });
   }
@@ -3615,7 +4320,10 @@ export class Bus {
         .run(input.outcome, body || null, answers ? JSON.stringify(answers) : null, now(), now(), task.id);
       const said = answers ? `Formulario enviado.${note ? `\n\n${note}` : ''}` : body;
       this.addTaskMessage(task.id, HUMAN, 'answer', input.outcome === 'done' ? `Hecho.${said ? `\n\n${said}` : ''}` : `No puedo hacerla: ${body}`);
-      if (task.ticketId === null) {
+      if (this.toChat(task)) {
+        // An orphan's ticket keeps the record, without waking or reopening anything.
+        if (task.ticketId !== null)
+          this.addMessage(task.ticketId, HUMAN, 'note', `Tarea T${task.id} «${task.title}» ${input.outcome === 'done' ? 'hecha' : 'que no pude hacer'} después de cerrarse el ticket: se lo he contado al Chat.${body ? `\n\n${body}` : ''}`);
         this.tellChat(
           task,
           input.outcome === 'done'
@@ -3624,7 +4332,7 @@ export class Bus {
         );
         return this.task(task.id);
       }
-      const t = this.ticket(task.ticketId);
+      const t = this.ticket(task.ticketId!);
       if (input.outcome === 'done') {
         this.addMessage(t.id, HUMAN, 'answer', `Tarea T${task.id} «${task.title}» hecha.${body ? `\n\n${body}` : ''}`);
         this.update(t.id, { runs_since_human: 0 });
@@ -3656,7 +4364,7 @@ export class Bus {
       const body = input.body?.trim() ?? '';
       this.db.prepare("UPDATE human_tasks SET status = 'dismissed', resolution = ?, asking = 0, resolved_at = ?, updated_at = ? WHERE id = ?").run(body || null, now(), now(), task.id);
       this.addTaskMessage(task.id, HUMAN, 'answer', `Descartada.${body ? `\n\n${body}` : ''}`);
-      if (task.ticketId === null) return this.task(task.id);
+      if (task.ticketId === null || task.orphan) return this.task(task.id);
       const t = this.ticket(task.ticketId);
       if (t.status === 'done') return this.task(task.id);
       this.addMessage(
@@ -3716,6 +4424,7 @@ export class Bus {
       this.addMessage(t.id, HUMAN, 'result', input.body?.trim() || 'Cerrado a mano.');
       this.update(t.id, { status: 'done', outcome: 'cancelled', awaiting: null, wake: 0 });
       this.dropBlockingTasks(t.id, `Cerraste el ticket #${t.id}.`);
+      this.noteOrphanedTasks(t.id);
       if (t.parentId) this.reportToParent(t, HUMAN, 'cancelled', input.body?.trim() || 'Cerrado a mano.');
       this.releaseWaiters(t, 'cancelled', input.body?.trim() || 'Cerrado a mano.');
     });
@@ -3727,9 +4436,86 @@ export class Bus {
       if (t.status !== 'done') throw new BusError(`el ticket #${t.id} no está cerrado`);
       this.addMessage(t.id, HUMAN, 'note', input.body);
       this.update(t.id, t.sessionId
-        ? { status: 'doing', outcome: null, wake: 1, runs_since_human: 0, archived_at: null }
-        : { status: 'backlog', outcome: null, runs_since_human: 0, archived_at: null });
+        ? { status: 'doing', outcome: null, wake: 1, runs_since_human: 0, archived_at: null, lesson_due: 'reopened' }
+        : { status: 'backlog', outcome: null, runs_since_human: 0, archived_at: null, lesson_due: 'reopened' });
     });
+  }
+
+  // ── Lessons ──────────────────────────────────────────────────────────
+  // See specs/lecciones.md. The agent writes them when it closes; the person approves them.
+
+  /** Why this close owes a lesson, if it does. */
+  private lessonOwed(t: Ticket): LessonCause | null {
+    if (t.deploy || t.loopTurn) return null;
+    return t.lessonDue;
+  }
+
+  private proposeLesson(t: Ticket, agent: string, cause: LessonCause, text: string) {
+    this.db.prepare('INSERT INTO lessons (ticket_id, agent, cause, text, created_at) VALUES (?, ?, ?, ?, ?)').run(t.id, agent, cause, text, now());
+    this.addMessage(t.id, 'system', 'system', `Lección propuesta a la persona: «${text}». Si la aprueba, la leerán todos los agentes del proyecto.`);
+  }
+
+  /**
+   * The project's checks failed on a close: it is noted on the ticket (the person sees what
+   * happened) and its close will owe a lesson.
+   */
+  noteChecksFailed(ticketId: number, results: CheckResult[]) {
+    this.tx(() => {
+      const t = this.ticket(ticketId);
+      this.addMessage(t.id, 'system', 'system', `Las comprobaciones del proyecto no han dejado cerrarlo: ${checksLine(results)}.`);
+      if (!t.lessonDue) this.update(t.id, { lesson_due: 'checks' });
+    });
+  }
+
+  lessons(status?: Lesson['status']): Lesson[] {
+    const rows = status
+      ? this.db.prepare('SELECT * FROM lessons WHERE status = ? ORDER BY id DESC').all(status)
+      : this.db.prepare("SELECT * FROM lessons WHERE status != 'discarded' ORDER BY id DESC").all();
+    return rows.map((r) => ({
+      id: Number(r.id),
+      ticketId: r.ticket_id == null ? null : Number(r.ticket_id),
+      agent: String(r.agent),
+      cause: r.cause as LessonCause,
+      text: String(r.text),
+      status: r.status as Lesson['status'],
+      createdAt: String(r.created_at),
+      decidedAt: r.decided_at == null ? null : String(r.decided_at),
+    }));
+  }
+
+  /** The person approves (maybe rewording it), discards, or takes back an approved lesson. */
+  decideLesson(id: number, decision: 'approve' | 'discard', text?: string) {
+    const row = this.db.prepare('SELECT * FROM lessons WHERE id = ?').get(id);
+    if (!row) throw new BusError(`no existe la lección ${id}`);
+    const body = (text ?? String(row.text)).trim();
+    if (!body) throw new BusError('la lección está vacía');
+    if (body.length > LESSON_MAX) throw new BusError(`como mucho ${LESSON_MAX} caracteres`);
+    this.db.prepare('UPDATE lessons SET status = ?, text = ?, decided_at = ? WHERE id = ?').run(decision === 'approve' ? 'approved' : 'discarded', body, now(), id);
+  }
+
+  /** A lesson the person writes herself: approved from the start. */
+  addLesson(text: string) {
+    const body = text.trim();
+    if (!body) throw new BusError('escribe la lección');
+    if (body.length > LESSON_MAX) throw new BusError(`como mucho ${LESSON_MAX} caracteres`);
+    this.db.prepare("INSERT INTO lessons (ticket_id, agent, cause, text, status, created_at, decided_at) VALUES (NULL, ?, 'own', ?, 'approved', ?, ?)").run(HUMAN, body, now(), now());
+  }
+
+  /** The approved lessons, for the prompts: empty when there are none. */
+  lessonsNote(): string {
+    const rows = this.db.prepare("SELECT text FROM lessons WHERE status = 'approved' ORDER BY id DESC LIMIT ?").all(LESSONS_IN_PROMPT);
+    if (!rows.length) return '';
+    return `
+## Lecciones del proyecto
+
+Lo que el equipo ha aprendido cuando algo salió mal, aprobado por la persona. Tenlo en cuenta en tu trabajo:
+${rows.map((r) => `- ${String(r.text).replace(/\s*\n\s*/g, ' ')}`).join('\n')}
+`;
+  }
+
+  /** One transaction for a module that writes several things (recipes.ts). */
+  transaction<T>(fn: () => T): T {
+    return this.tx(fn);
   }
 
   // ── History ──────────────────────────────────────────────────────────
@@ -3855,6 +4641,8 @@ export class Bus {
         );
         return this.update(t.id, t.sessionId ? { wake: 1 } : { status: 'backlog' });
       }
+      // Cut again and again: the planner looks into it and says what to do, instead of it waiting for the person.
+      if (out.status === 'timeout' && this.escalateCut(t, cuts, out)) return;
       const why =
         out.status === 'timeout'
           ? `${out.error ?? 'La ejecución se cortó.'} Ya se ha cortado ${cuts} veces seguidas, así que no lo reintento más: puede que la tarea sea demasiado grande o que algo la bloquee. Puedes dividirla, darle más contexto o cerrarla.`
@@ -3867,6 +4655,38 @@ export class Bus {
     });
   }
 
+  /**
+   * A ticket cut by the time limit more times than it retries: a ticket for the first planner, to
+   * see what it was doing and why it doesn't finish, and to say what to do (in the ticket, or by
+   * splitting it, handing it to someone else or closing it). The cut ticket waits for that one and
+   * wakes with its answer. Not for the planner's own tickets, nor more than twice for one ticket:
+   * then it's the person's.
+   */
+  private escalateCut(t: Ticket, cuts: number, out: { result?: string | null; error?: string | null }): boolean {
+    const planner = this.config.planners[0];
+    if (!planner || !this.config.agents.some((a) => a.id === planner) || t.owner === planner || t.from === 'system') return false;
+    const before = Number(this.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE ticket_id = ? AND author = 'system' AND body LIKE '%se lo he pasado a%para que vea qué pasa%'").get(t.id)?.n ?? 0);
+    if (before >= 2) return false;
+    const minutes = t.deploy ? this.config.limits.deployTimeoutMinutes : this.config.limits.runTimeoutMinutes;
+    const last = out.result?.trim() ? `\n\nLo último que dijo ${t.owner}:\n${out.result.trim().slice(0, 2000)}` : '';
+    const look = this.createTicket({
+      from: 'system',
+      to: planner,
+      title: `Desbloquear #${t.id}: se corta por tiempo`,
+      why: `El ticket #${t.id} «${t.title}» (de ${t.owner}) se ha cortado ${cuts} veces seguidas por el tiempo máximo de una ejecución (${minutes} min). Hay que ver qué está haciendo y por qué no termina, y decirle cómo seguir, para que no se quede parado esperando a la persona.`,
+      context: `Mira #${t.id} con get_ticket: su conversación y sus ejecuciones (los pasos de cada una dicen en qué se le iba el tiempo).${last}`,
+      doneWhen: [
+        `Sabes por qué #${t.id} no termina (demasiado grande, un comando que se queda colgado, algo que espera y no llega…).`,
+        `Lo has desbloqueado: con instrucciones concretas en tu cierre (le llegan a ${t.owner} al despertar), o dividiéndolo, pasándoselo a otro agente o cerrándolo; o, si solo la persona puede decidir, preguntándoselo con ask_human.`,
+      ],
+      limits: `No hagas tú el trabajo de #${t.id}: desbloquéalo.`,
+      priority: 'alta',
+    });
+    this.addMessage(t.id, 'system', 'note', `${out.error ?? 'La ejecución se cortó.'} Se ha cortado ${cuts} veces seguidas: se lo he pasado a ${planner} (#${look.id}) para que vea qué pasa y te diga cómo seguir. Este ticket espera a #${look.id}.`);
+    this.update(t.id, { wait_for: JSON.stringify([look.id]), awaiting: 'tickets', wake: 0 });
+    return true;
+  }
+
   /** How many of the ticket's latest runs ended cut by the dispatcher, without a different run in between. */
   private timeoutsInARow(ticketId: number): number {
     let n = 0;
@@ -3875,6 +4695,22 @@ export class Bus {
       n++;
     }
     return n;
+  }
+
+  /**
+   * A screenshot from Foreman's browser (browser.ts), as a note on the ticket: the person sees what
+   * the agent saw. Returns where it is, so the agent can open it with Read.
+   */
+  attachScreenshot(ticketId: number, author: string, png: Buffer, body: string): string {
+    const t = this.ticket(ticketId);
+    if (png.length > MAX_IMAGE_BYTES) throw new BusError('la captura pesa demasiado');
+    this.assertTicketRoom(t.id, png.length);
+    const dir = this.attachmentsDir(t.id);
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, `navegador-${Date.now()}.png`);
+    writeFileSync(path, png);
+    this.addMessage(t.id, author, 'note', body, undefined, undefined, [{ name: 'captura.png', type: 'image/png', size: png.length, path }]);
+    return path;
   }
 
   /** Where a ticket's images live: next to the database, one folder per ticket. */

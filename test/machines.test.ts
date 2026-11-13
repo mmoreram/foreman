@@ -9,7 +9,7 @@ import { AdvisorStore } from '../src/advisors.ts';
 import { Bus } from '../src/bus.ts';
 import { loadConfig } from '../src/config.ts';
 import { Dispatcher, runTools } from '../src/dispatcher.ts';
-import { hostArgs, isReadOnly, parseCatalog, probeCommand, Machines, MachineSession, MachineStore, readSecret, secretsDir } from '../src/machines.ts';
+import { hostArgs, isReadOnly, machinesNote, parseCatalog, probeCommand, Machines, MachineSession, MachineStore, readSecret, secretsDir } from '../src/machines.ts';
 import { tools } from '../src/mcp.ts';
 import { ticket } from './helpers.ts';
 
@@ -93,6 +93,8 @@ test('máquinas: un operador es un agente más, con un id que no choca, y solo �
   assert.ok(names('vps').includes('terminal_run'));
   assert.ok(!names('dev').some((n) => n.startsWith('terminal_')), 'los demás no la tienen');
 
+  // Everyone else hears which machines there are and that the way to them is a ticket to the operator.
+  assert.match(machinesNote(bus), /- VPS \((\w+@)?vps\.example\.com:2222\): su operador es «vps»\.[\s\S]*create_ticket[\s\S]*No le pidas a la persona acceso por SSH/);
   const own = runTools(config, op, ['mcp__foreman__*'], true);
   assert.equal(own.permissionMode, 'dontAsk');
   assert.ok(!own.allowed.includes('Bash') && own.disallowed.includes('Bash'), 'sin Bash en local');
@@ -170,8 +172,16 @@ test('máquinas: la sesión con ssh, los comandos del operador por la cola, y la
     // The person takes the keyboard: the operator waits.
     s.input('echo yo\r');
     assert.equal(s.control, 'human');
-    await assert.rejects(tool('terminal_run')({ command: 'pwd' }), /la persona está usando la consola/);
+    // Its ticket waits for the console (not stopped for nothing), and the person hears it's needed.
+    bus.startRun(t.id);
+    await assert.rejects(tool('terminal_run')({ command: 'pwd' }), /la persona está usando la consola. Foreman le ha avisado[\s\S]*termina tu turno/);
+    assert.equal(bus.ticket(t.id).awaiting, 'machine');
+    assert.deepEqual(s.view().wanted?.tickets, [t.id]);
     s.setControl('agent');
+    assert.equal(s.view().wanted, null);
+    assert.deepEqual([bus.ticket(t.id).awaiting, bus.ticket(t.id).wake], [null, true], 'devuelta la consola, se despierta');
+    assert.match(bus.messages(t.id).at(-1)!.body, /te ha devuelto la consola de VPS/);
+    bus.finishRun(bus.runs(t.id)[0].id, { status: 'ok' });
     out = await tool('terminal_run')({ command: 'pwd' });
     assert.match(out, /La persona usó la consola/);
 
@@ -330,4 +340,70 @@ test('máquinas: la ejecución de un operador lleva su protocolo y solo sus herr
   assert.ok(other.disallowed.includes('Bash(ssh:*)'));
   assert.doesNotMatch(other.system, /Tu máquina/);
   void a, void b;
+});
+
+test('máquinas: Acceso cambia cómo entra Foreman, siempre probándolo antes, sin cortar la conexión abierta', async () => {
+  const { dir, home, store, config } = setup();
+  const keys = join(dir, 'userssh');
+  mkdirSync(keys);
+  spawnSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-C', 'yo@casa', '-f', join(keys, 'nestor'), '-q']);
+  spawnSync('ssh-keygen', ['-t', 'ed25519', '-N', 'frase', '-C', 'cifrada', '-f', join(keys, 'cifrada'), '-q']);
+  writeFileSync(join(keys, 'suelta.pub'), 'ssh-ed25519 AAAA sin-privada');
+  process.env.FOREMAN_SSH_DIR = keys;
+  process.env.FAKE_SSH_KEYAUTH = '1';
+  process.env.FAKE_SSH_PASSWORD = 's3creta';
+  store.save({ name: 'VPS', host: 'root@vps.test', role: ROLE, tmux: false });
+  const s = new MachineSession(store.get('vps'), config, () => {});
+  s.connect();
+  try {
+    await until(() => s.state === 'needs-password');
+    s.setPassword('s3creta', true);
+    await until(() => s.state === 'on');
+    let a = await s.access();
+    assert.equal(a.method, 'default');
+    assert.deepEqual(a.keys.map((k) => [k.name, k.encrypted, k.installed]), [['cifrada', true, false], ['nestor', false, false]], 'solo las que tienen su privada');
+    assert.equal(a.foremanKey, null);
+
+    // Not on the machine yet: the test fails and nothing changes (it can't sneak in with the password).
+    await assert.rejects(s.setAccess({ method: 'own', key: join(keys, 'nestor') }, store), /No ha cambiado nada: la máquina no deja entrar como «root» con tu clave nestor/);
+    assert.equal(store.get('vps').authMethod, null);
+    await assert.rejects(s.setAccess({ method: 'own', key: '/etc/passwd' }, store), /no está en tu ~\/\.ssh/);
+    await s.installKey(join(keys, 'nestor'));
+    a = await s.access();
+    assert.equal(a.keys.find((k) => k.name === 'nestor')!.installed, true);
+    await s.setAccess({ method: 'own', key: join(keys, 'nestor') }, store);
+    assert.deepEqual([store.get('vps').authMethod, store.get('vps').authKey], ['own', join(keys, 'nestor')]);
+    assert.equal(s.state, 'on', 'la conexión abierta sigue');
+
+    // A key with a passphrase: asked for, tried, kept.
+    await s.installKey(join(keys, 'cifrada'));
+    await assert.rejects(s.setAccess({ method: 'own', key: join(keys, 'cifrada') }, store), /tiene frase de paso/);
+    await assert.rejects(s.setAccess({ method: 'own', key: join(keys, 'cifrada'), passphrase: 'mala' }, store), /No ha cambiado nada/);
+    await s.setAccess({ method: 'own', key: join(keys, 'cifrada'), passphrase: 'frase', remember: true }, store);
+    assert.equal(readSecret(config, 'vps').passphrase, 'frase');
+
+    // Foreman's own key: made and put on the machine; it can't be taken out while it's the way in.
+    await assert.rejects(s.setAccess({ method: 'foreman' }, store), /aún no tiene clave/);
+    await s.installKey('foreman');
+    await s.setAccess({ method: 'foreman' }, store);
+    assert.equal(readSecret(config, 'vps').passphrase, undefined, 'la frase de paso ya no hace falta');
+    await assert.rejects(s.removeForemanKey(), /ahora entra con ella/);
+    await s.setAccess({ method: 'password' }, store);
+    await s.removeForemanKey();
+    assert.equal(readSecret(config, 'vps').key, undefined);
+    assert.ok(!readFileSync(join(home, '.ssh', 'authorized_keys'), 'utf8').includes('foreman-vps'), 'fuera de la máquina');
+    assert.ok(readFileSync(join(home, '.ssh', 'authorized_keys'), 'utf8').includes('yo@casa'), 'las demás, intactas');
+
+    // The next connection uses the one chosen: with its key it gets in even if the password changed.
+    await s.setAccess({ method: 'own', key: join(keys, 'nestor') }, store);
+    process.env.FAKE_SSH_PASSWORD = 'otra';
+    s.disconnect();
+    await until(() => s.state === 'off');
+    s.connect();
+    await until(() => s.state === 'on');
+    assert.match(s.view().access, /tu clave nestor/);
+  } finally {
+    s.disconnect();
+    for (const k of ['FOREMAN_SSH_DIR', 'FAKE_SSH_KEYAUTH', 'FAKE_SSH_PASSWORD']) delete process.env[k];
+  }
 });

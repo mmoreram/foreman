@@ -1,7 +1,7 @@
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { ago, api, duration, PEOPLE, url, type Machine, type MachineCommand, type MachineMode, type MachineView, type State } from './shared.tsx';
+import { ago, api, duration, PEOPLE, SidePanel, url, type Machine, type MachineCommand, type MachineMode, type MachineView, type State } from './shared.tsx';
 
 /** Operators' machines: the console (live, and to type in), the list, and the card in Configuración. */
 
@@ -96,12 +96,13 @@ function Screen(props: { machine: string; onError: (e: string) => void }) {
 }
 
 /** The console of one machine: its state, the keyboard, what it needs from you, and the screen. */
-export function MachineConsole(props: { machine: MachineView; close?: () => void }) {
+export function MachineConsole(props: { machine: MachineView; state: State; close?: () => void }) {
   const m = props.machine;
   const s = m.session;
   const [error, setError] = useState('');
   const [password, setPassword] = useState('');
   const [login, setLogin] = useState(s.user ?? '');
+  const [configuring, setConfiguring] = useState(false);
   useEffect(() => setLogin(s.user ?? ''), [m.id, s.user]);
   const [remember, setRemember] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -137,6 +138,9 @@ export function MachineConsole(props: { machine: MachineView; close?: () => void
               Desconectar
             </button>
           )}
+          <button class="icon-button" onClick={() => setConfiguring(true)} title="Configurar la máquina: qué es, qué puede hacer el operador y cómo entra Foreman" aria-label={`Configurar ${m.name}`}>
+            ⚙
+          </button>
           {props.close && (
             <button onClick={props.close} aria-label="Cerrar la consola">
               ×
@@ -146,20 +150,38 @@ export function MachineConsole(props: { machine: MachineView; close?: () => void
       </div>
 
       {live && (
-        <div class={`console-keyboard ${s.control}`}>
+        <div class={`console-keyboard ${s.control} ${s.busy && s.control === 'agent' ? 'busy' : ''}`}>
           {s.control === 'human' ? (
             <>
-              <span>Tienes el teclado: el operador espera.</span>
-              <button onClick={() => act('control', { who: 'agent' })}>Devolver al operador</button>
+              <span>
+                {s.wanted ? (
+                  <strong>
+                    Tienes el teclado y el operador lo necesita para seguir con {s.wanted.tickets.map((t) => `#${t}`).join(', ')}.
+                  </strong>
+                ) : (
+                  'Tienes el teclado: el operador espera.'
+                )}
+              </span>
+              <button class={s.wanted ? 'primary' : ''} onClick={() => act('control', { who: 'agent' })}>
+                Devolver al operador
+              </button>
             </>
           ) : s.busy ? (
             <>
-              <span class="spinner" aria-hidden="true" />
-              <span>
-                El operador ejecuta <code>{s.busy.command.length > 80 ? `${s.busy.command.slice(0, 77)}…` : s.busy.command}</code> · {duration(s.busy.startedAt, null)}
+              <span class="console-running" title={s.busy.command}>
+                El operador ejecuta <code>{s.busy.command.length > 300 ? `${s.busy.command.slice(0, 297)}…` : s.busy.command}</code> · {duration(s.busy.startedAt, null)}
               </span>
               <button onClick={() => act('interrupt')} title="Manda Ctrl+C a la consola">
                 Cortar
+              </button>
+              <button
+                onClick={() =>
+                  confirm('El operador está ejecutando un comando. Si tomas el control, el comando sigue en marcha y lo que escribas le llega a él. ¿Tomar el control?') &&
+                  act('control', { who: 'human' })
+                }
+                title="Pasa el teclado a ti. El comando del operador sigue en marcha"
+              >
+                Tomar el control
               </button>
             </>
           ) : (
@@ -241,32 +263,173 @@ export function MachineConsole(props: { machine: MachineView; close?: () => void
       <Screen machine={m.id} onError={setError} />
 
       <footer class="console-foot meta">
-        {s.hasKey ? 'Entra con su propia clave. ' : s.hasPassword ? 'Contraseña guardada. ' : ''}
+        Entra con {s.access}
+        {s.hasPassword && s.access !== 'la contraseña' ? ' (y tiene la contraseña para sudo)' : ''}.{' '}
+        <button class="link" onClick={() => setConfiguring(true)}>
+          Cambiar
+        </button>
         {s.hasPassword && (
-          <button class="link" onClick={() => confirm('¿Olvidar la contraseña guardada? La próxima vez la pedirá otra vez.') && act('forget-password')}>
-            Olvidar la contraseña
-          </button>
-        )}
-        {live && s.hasPassword && !s.hasKey && (
           <>
             {' · '}
-            <button
-              class="link"
-              onClick={() =>
-                confirm('Foreman creará una clave solo para esta máquina y la añadirá a su ~/.ssh/authorized_keys. Desde entonces entrará con ella; la contraseña queda para sudo. ¿Seguir?') &&
-                act('install-key')
-              }
-            >
-              Usar una clave en vez de la contraseña
+            <button class="link" onClick={() => confirm('¿Olvidar la contraseña guardada? La próxima vez la pedirá otra vez.') && act('forget-password')}>
+              Olvidar la contraseña
             </button>
           </>
         )}
       </footer>
+      {configuring && <MachineEditor state={props.state} id={m.id} close={() => setConfiguring(false)} />}
     </section>
   );
 }
 
 /** The console on the right, over any view (#/…/m/<id>). */
+type Access = {
+  method: 'default' | 'password' | 'foreman' | 'own';
+  key: string | null;
+  label: string;
+  hasPassword: boolean;
+  hasPassphrase: boolean;
+  connected: boolean;
+  foremanKey: { fingerprint: string; installed: boolean | null } | null;
+  keys: { path: string; name: string; type: string; fingerprint: string; comment: string; encrypted: boolean; installed: boolean | null }[];
+};
+
+/**
+ * Acceso: how Foreman gets into the machine, and changing it. A new way in is tried on a connection
+ * of its own before it's kept, so the open one is never lost.
+ */
+function AccessPanel(props: { machine: MachineView }) {
+  const m = props.machine;
+  const [access, setAccess] = useState<Access | null>(null);
+  const [choice, setChoice] = useState<string>('');
+  const [passphrase, setPassphrase] = useState('');
+  const [remember, setRemember] = useState(true);
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const [done, setDone] = useState('');
+  const load = () =>
+    api<Access>(`/api/machines/${m.id}/access`).then(
+      (a) => (setAccess(a), setChoice((c) => c || (a.method === 'own' ? `own:${a.key}` : a.method))),
+      (e) => setError((e as Error).message),
+    );
+  useEffect(() => {
+    load();
+  }, [m.id]);
+  const run = async (what: string, path: string, body: unknown, ok: string) => {
+    setBusy(what);
+    setError('');
+    setDone('');
+    try {
+      const r = await api<Access | MachineView>(`/api/machines/${m.id}/${path}`, body);
+      if ('keys' in r) setAccess(r);
+      else await load();
+      setPassphrase('');
+      setDone(ok);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy('');
+    }
+  };
+  if (!access) return <div class="access-panel meta">{error || 'Cargando…'}</div>;
+  const current = access.method === 'own' ? `own:${access.key}` : access.method;
+  const own = choice.startsWith('own:') ? access.keys.find((k) => `own:${k.path}` === choice) : null;
+  const needsPassphrase = !!own?.encrypted && !(access.method === 'own' && access.key === own.path && access.hasPassphrase);
+  const installed = (v: boolean | null) => (v === null ? null : v ? <span class="badge ok">en la máquina</span> : <span class="badge">no está en la máquina</span>);
+  const option = (value: string, title: preact.ComponentChildren, detail: preact.ComponentChildren, disabled = false) => (
+    <label class={`check access-option ${disabled ? 'disabled' : ''}`} key={value}>
+      <input type="radio" name={`access-${m.id}`} checked={choice === value} disabled={disabled} onChange={() => (setChoice(value), setDone(''), setError(''))} />
+      <span>
+        <strong>{title}</strong>
+        {value === current && <span class="badge">ahora</span>} <span class="meta">{detail}</span>
+      </span>
+    </label>
+  );
+  return (
+    <div class="access-panel">
+      <p class="meta">
+        Cómo entra Foreman en {m.name}. El operador no lo ve ni lo necesita: trabaja en la sesión que abre Foreman. Un cambio se prueba antes con una conexión aparte, sin cortar la abierta, y vale
+        desde la próxima conexión.
+      </p>
+      <fieldset class="machine-modes">
+        {option('default', 'Lo que diga tu ~/.ssh/config', 'Tus claves y tu agente de SSH, como un ssh normal; con la contraseña guardada si la pide.')}
+        {option('password', 'Contraseña', access.hasPassword ? 'La guardada.' : 'No hay ninguna guardada: la pide la consola al conectar.', !access.hasPassword)}
+        {option(
+          'foreman',
+          'La clave de Foreman',
+          access.foremanKey ? (
+            <>
+              Una clave solo para esta máquina, guardada por Foreman. <code>{access.foremanKey.fingerprint}</code> {installed(access.foremanKey.installed)}
+            </>
+          ) : (
+            'Aún no existe: créala e instálala abajo.'
+          ),
+          !access.foremanKey,
+        )}
+        {access.keys.map((k) =>
+          option(
+            `own:${k.path}`,
+            <>Tu clave {k.name}</>,
+            <>
+              {k.type} · {k.comment} · <code>{k.fingerprint}</code>
+              {k.encrypted ? ' · con frase de paso' : ''} {installed(k.installed)}
+            </>,
+          ),
+        )}
+        {!access.keys.length && <p class="meta">No hay claves tuyas en ~/.ssh (un .pub con su clave privada al lado).</p>}
+      </fieldset>
+      {needsPassphrase && (
+        <div class="console-ask-row">
+          <input type="password" value={passphrase} onInput={(e) => setPassphrase(e.currentTarget.value)} placeholder={`frase de paso de ${own!.name}`} aria-label="Frase de paso" autoComplete="off" />
+          <label class="check">
+            <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.currentTarget.checked)} /> Recordar
+          </label>
+        </div>
+      )}
+      <div class="actions">
+        <button
+          class="primary"
+          disabled={!!busy || choice === current || (needsPassphrase && !passphrase)}
+          onClick={() =>
+            run(
+              'access',
+              'access',
+              { method: own ? 'own' : choice, key: own?.path, passphrase: passphrase || undefined, remember },
+              'Hecho: ha entrado con el acceso nuevo, que se usará desde la próxima conexión.',
+            )
+          }
+        >
+          {busy === 'access' ? 'Probando…' : 'Probar y usar'}
+        </button>
+        {own && own.installed === false && (
+          <button disabled={!!busy || !access.connected} onClick={() => run('install', 'install-key', { key: own.path }, `${own.name} está ya en la máquina. Ahora puedes probarla.`)}>
+            Instalar {own.name} en la máquina
+          </button>
+        )}
+        {!access.foremanKey && (
+          <button disabled={!!busy || !access.connected} onClick={() => run('install', 'install-key', { key: 'foreman' }, 'Clave de Foreman creada e instalada. Ahora puedes probarla.')}>
+            Crear e instalar la clave de Foreman
+          </button>
+        )}
+        {access.foremanKey && access.method !== 'foreman' && (
+          <button
+            disabled={!!busy || !access.connected}
+            onClick={() =>
+              confirm('Se quita la clave de Foreman del authorized_keys de la máquina y Foreman la olvida. ¿Seguir?') &&
+              run('remove', 'remove-foreman-key', {}, 'Clave de Foreman quitada de la máquina.')
+            }
+          >
+            Retirar la clave de Foreman
+          </button>
+        )}
+      </div>
+      {!access.connected && <p class="meta">Para instalar o retirar claves, la máquina tiene que estar conectada.</p>}
+      {done && <p class="access-done">{done}</p>}
+      {error && <p class="error">{error}</p>}
+    </div>
+  );
+}
+
 /** What the operator ran lately, newest first: the log of its work. */
 function RecentCommands(props: { machine: string; version: unknown }) {
   const [list, setList] = useState<MachineCommand[]>([]);
@@ -308,40 +471,6 @@ function RecentCommands(props: { machine: string; version: unknown }) {
   );
 }
 
-/** The state that sums up all the machines, for the bar's button: the one that most needs looking at. */
-function overall(machines: MachineView[]): string {
-  const states = machines.map((m) => m.session.state);
-  if (states.some((x) => x === 'needs-password' || x === 'unknown-host' || x === 'error')) return 'attention';
-  if (machines.some((m) => m.session.busy)) return 'busy';
-  if (states.some((x) => x === 'connecting' || x === 'reconnecting')) return 'connecting';
-  if (states.includes('on')) return 'on';
-  return 'off';
-}
-
-/** The round button on the left of the bar: opens the machines' drawer. */
-export function MachinesButton(props: { machines: MachineView[]; open: boolean; toggle: () => void }) {
-  const state = overall(props.machines);
-  const label: string = ({
-    attention: 'Una máquina necesita que hagas algo',
-    busy: 'Un operador está ejecutando algo',
-    connecting: 'Conectando',
-    on: 'Conectadas',
-    off: 'Sin conexión',
-  } as Record<string, string>)[state];
-  return (
-    <button
-      class={`machines-button state-${state} ${props.open ? 'active' : ''}`}
-      onClick={props.toggle}
-      aria-expanded={props.open}
-      aria-label={`Máquinas: ${label}`}
-      title={`Máquinas (${props.machines.length}): ${label.toLowerCase()}`}
-    >
-      <ScreenIcon />
-      <span class="machines-button-dot" aria-hidden="true" />
-    </button>
-  );
-}
-
 /**
  * The machines' drawer: full height on the right, half the width (at least 1000px), over the page.
  * With more than one machine, their list goes down its left side.
@@ -352,7 +481,8 @@ export function MachinesDrawer(props: { state: State; selected: string; select: 
   useEffect(() => {
     // Esc closes it, but not from the terminal: there it belongs to the machine (vim, less…).
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !(e.target as HTMLElement | null)?.closest?.('.console-screen')) props.close();
+      // A settings panel open over it takes the Esc for itself.
+      if (e.key === 'Escape' && !(e.target as HTMLElement | null)?.closest?.('.console-screen') && !document.querySelector('aside.side-panel.config')) props.close();
     };
     addEventListener('keydown', onKey);
     return () => removeEventListener('keydown', onKey);
@@ -376,7 +506,7 @@ export function MachinesDrawer(props: { state: State; selected: string; select: 
       <div class="machines-drawer-main">
         {current ? (
           <>
-            <MachineConsole machine={current} close={props.close} />
+            <MachineConsole machine={current} state={props.state} close={props.close} />
             <RecentCommands machine={current.id} version={props.state} />
           </>
         ) : (
@@ -385,7 +515,7 @@ export function MachinesDrawer(props: { state: State; selected: string; select: 
               ×
             </button>
             <p class="empty">
-              Aún no hay máquinas. Se añaden en <a href="#/settings">Configuración → Máquinas</a>.
+              Aún no hay máquinas. Se añaden en <a href="#/settings/maquinas">Configuración → Máquinas</a>.
             </p>
           </>
         )}
@@ -401,31 +531,36 @@ Es la VPS de producción de la web (Ubuntu 24.04). Corre nginx, la app en Node c
 - El código está en /var/www/web; los logs, en /var/log/nginx y en «pm2 logs web».
 - Nunca toques la base de datos ni el firewall sin preguntar.`;
 
-/** Configuración → Máquinas. */
-export function MachinesSettings(props: { state: State }) {
+/**
+ * A machine's settings, in their side panel: what it is, what its operator may do, what the
+ * advisors may see, and how Foreman gets in (Acceso). The one place where a machine is configured,
+ * opened from Configuración and from its console.
+ */
+export function MachineEditor(props: { state: State; id: string | null; close: () => void }) {
   const machines = props.state.machines ?? [];
   const [editing, setEditing] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const open = async (id?: string) => {
+  useEffect(() => {
     setError('');
-    if (!id) {
+    if (!props.id) {
       const color = COLORS.find((c) => !machines.some((m) => m.color === c)) ?? COLORS[0];
       return setEditing({ name: '', host: '', user: '', role: '', model: 'sonnet', mode: 'ask', color, tmux: true, autostart: true, advisorsLook: false, catalog: { services: '', logs: '', containers: '' }, readOnly: '' });
     }
-    try {
-      const m = (await api<Machine[]>('/api/machines')).find((x) => x.id === id);
-      if (m)
+    api<Machine[]>('/api/machines').then(
+      (list) => {
+        const m = list.find((x) => x.id === props.id);
+        if (!m) return setError('Esa máquina ya no existe.');
         setEditing({
           ...m,
           user: m.user ?? '',
           readOnly: m.readOnly.join('\n'),
           catalog: { services: m.advisorCatalog.services.join('\n'), logs: m.advisorCatalog.logs.join('\n'), containers: m.advisorCatalog.containers.join('\n') },
         });
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  };
+      },
+      (e) => setError((e as Error).message),
+    );
+  }, [props.id]);
   const save = async () => {
     if (!editing) return;
     setBusy(true);
@@ -434,7 +569,7 @@ export function MachinesSettings(props: { state: State }) {
       const { catalog, ...rest } = editing;
       const m = await api<Machine>('/api/machines', { ...rest, advisorCatalog: catalog });
       const isNew = !editing.id;
-      setEditing(null);
+      props.close();
       // A new one: straight to its console, connecting, so the first login (password, its key) happens there.
       if (isNew) {
         await api(`/api/machines/${m.id}/connect`, {});
@@ -446,50 +581,23 @@ export function MachinesSettings(props: { state: State }) {
       setBusy(false);
     }
   };
-  const remove = async (m: MachineView) => {
-    if (!confirm(`¿Quitar la máquina «${m.name}»? Se cierra su sesión y se borra su contraseña guardada. Sus tickets se quedan.`)) return;
+  const remove = async () => {
+    if (!editing?.id || !confirm(`¿Quitar la máquina «${editing.name}»? Se cierra su sesión y se borra su contraseña guardada. Sus tickets se quedan.`)) return;
     try {
-      await api(`/api/machines/${m.id}/remove`, {});
+      await api(`/api/machines/${editing.id}/remove`, {});
+      props.close();
     } catch (e) {
       setError((e as Error).message);
     }
   };
   const set = (patch: Partial<Draft>) => setEditing((d) => (d ? { ...d, ...patch } : d));
+  const view = props.id ? machines.find((x) => x.id === props.id) : null;
   return (
-    <section class="settings-card">
-      <h2>
-        <ScreenIcon /> Máquinas
-      </h2>
-      <p class="meta">
-        Cada máquina tiene su operador: un agente del equipo que trabaja en ella por SSH y recibe encargos como tickets. Es el único que entra; los demás se
-        los piden a él. Foreman mantiene la sesión abierta y la puedes ver y usar en su consola. Como mucho 10.
-      </p>
-      {machines.map((m) => (
-        <div class="advisor-setting" key={m.id} style={{ '--c': m.color } as any}>
-          <span class="advisor-mark">
-            <ScreenIcon />
-          </span>
-          <strong>{m.name}</strong>
-          <code>{m.user ? `${m.user}@${m.host}` : m.host}</code>
-          <span class="meta">
-            {MODE_LABEL[m.mode]} · {STATE_LABEL[m.session.state].toLowerCase()}
-          </span>
-          <a href={`#/settings/m/${m.id}`}>Consola</a>
-          <button class="link" onClick={() => open(m.id)}>
-            Editar
-          </button>
-          <button class="link" onClick={() => remove(m)}>
-            Quitar
-          </button>
-        </div>
-      ))}
-      {!editing && machines.length < 10 && (
-        <div class="actions">
-          <button onClick={() => open()}>Añadir una máquina</button>
-        </div>
-      )}
-      {editing && (
-        <form class="advisor-form" onSubmit={(e) => (e.preventDefault(), save())}>
+    <SidePanel config title={props.id ? `Configurar ${editing?.name || view?.name || 'la máquina'}` : 'Nueva máquina'} close={props.close}>
+      {!editing ? (
+        <p class={error ? 'error' : 'meta'}>{error || 'Cargando…'}</p>
+      ) : (
+        <form class="advisor-form machine-form" onSubmit={(e) => (e.preventDefault(), save())}>
           <label>
             Nombre
             <input value={editing.name} maxLength={24} onInput={(e) => set({ name: e.currentTarget.value })} placeholder="VPS" />
@@ -586,16 +694,65 @@ export function MachinesSettings(props: { state: State }) {
           </div>
           {error && <p class="error">{error}</p>}
           <div class="actions">
-            <button type="button" onClick={() => setEditing(null)} disabled={busy}>
+            <button type="button" onClick={props.close} disabled={busy}>
               Cancelar
             </button>
+            {editing.id && (
+              <button type="button" class="danger-link" onClick={remove} disabled={busy}>
+                Quitar la máquina
+              </button>
+            )}
             <button class="primary" type="submit" disabled={busy || !editing.name.trim() || !editing.host.trim() || !editing.role.trim()}>
               {editing.id ? 'Guardar' : 'Añadir y conectar'}
             </button>
           </div>
         </form>
       )}
-      {!editing && error && <p class="error">{error}</p>}
+      {view && (
+        <section class="machine-form-access">
+          <h3>Acceso</h3>
+          <AccessPanel machine={view} />
+        </section>
+      )}
+    </SidePanel>
+  );
+}
+
+/** Configuración → Máquinas: the list; each one's settings open in its side panel. */
+export function MachinesSettings(props: { state: State }) {
+  const machines = props.state.machines ?? [];
+  const [editor, setEditor] = useState<string | null>(null);
+  return (
+    <section class="settings-card">
+      <h2>
+        <ScreenIcon /> Máquinas
+      </h2>
+      <p class="meta">
+        Cada máquina tiene su operador: un agente del equipo que trabaja en ella por SSH y recibe encargos como tickets. Es el único que entra; los demás se
+        los piden a él. Foreman mantiene la sesión abierta y la puedes ver y usar en su consola. Como mucho 10.
+      </p>
+      {machines.map((m) => (
+        <div class="advisor-setting" key={m.id} style={{ '--c': m.color } as any}>
+          <span class="advisor-mark">
+            <ScreenIcon />
+          </span>
+          <strong>{m.name}</strong>
+          <code>{m.user ? `${m.user}@${m.host}` : m.host}</code>
+          <span class="meta">
+            {MODE_LABEL[m.mode]} · {STATE_LABEL[m.session.state].toLowerCase()} · entra con {m.session.access}
+          </span>
+          <a href={`#/board/m/${m.id}`}>Consola</a>
+          <button class="link" onClick={() => setEditor(m.id)}>
+            Configurar
+          </button>
+        </div>
+      ))}
+      {machines.length < 10 && (
+        <div class="actions">
+          <button onClick={() => setEditor('new')}>Añadir una máquina</button>
+        </div>
+      )}
+      {editor && <MachineEditor state={props.state} id={editor === 'new' ? null : editor} close={() => setEditor(null)} />}
     </section>
   );
 }

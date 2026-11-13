@@ -5,7 +5,9 @@ import { Markdown } from './markdown.tsx';
 import { FormAnswersView, FormFields, missingText, useForm, withoutJson } from './form.tsx';
 import { ago, api, BASE, Chip, clock, duration, PEOPLE, type ChatConversation, type ChatMessage, type ChatRun, type State } from './shared.tsx';
 
-type View = { conversation: ChatConversation; messages: ChatMessage[]; running: ChatRun | null };
+/** A watch the Chat put on tickets (watch_tickets): it wakes it when they close. */
+type Watch = { id: number; tickets: number[]; mode: 'all' | 'any'; instruction: string; createdAt: string };
+type View = { conversation: ChatConversation; messages: ChatMessage[]; watches: Watch[]; running: ChatRun | null };
 
 const STARTERS = ['¿Cómo va el proyecto? Resúmeme lo que está en marcha y lo que espera algo de mí.', 'Quiero que el equipo haga esto: ', 'Revisa esta idea antes de ponerla en marcha: '];
 
@@ -183,7 +185,10 @@ export function ChatView(props: { state: State; version: number; conversation: n
           ) : (
             <>
               <h2 class="advisor-title">{shown.conversation.title}</h2>
-              {shown.messages.map((m) => (
+              {shown.messages.map((m) =>
+                m.author === 'foreman' ? (
+                  <BoardNote key={m.id} message={m} />
+                ) : (
                 <div
                   class={`bubble ${m.author === 'human' ? 'right' : 'left'} ${m.error ? 'chat-error' : ''} ${queued.includes(m) ? 'queued' : ''} ${m.via ? 'via-advisor' : ''}`}
                   style={{ '--c': PEOPLE.get(m.via ?? m.author)?.color } as any}
@@ -200,7 +205,8 @@ export function ChatView(props: { state: State; version: number; conversation: n
                   {m.form && (m.answers ? <FormAnswersView form={m.form} answers={m.answers} /> : <ChatForm message={m} onSent={setView} />)}
                   {m.steps.length > 0 && <Steps steps={m.steps} />}
                 </div>
-              ))}
+                ),
+              )}
               {running && (
                 <div class="bubble left thinking" style={{ '--c': PEOPLE.get(agent)?.color } as any}>
                   <div class="bubble-head">
@@ -238,6 +244,7 @@ export function ChatView(props: { state: State; version: number; conversation: n
             send();
           }}
         >
+          {shown && shown.watches.length > 0 && <Watches watches={shown.watches} onChange={setView} />}
           {error && shown && <p class="error">{error}</p>}
           <textarea
             ref={input}
@@ -323,5 +330,42 @@ export function Steps({ steps }: { steps: string[] }) {
         ))}
       </ol>
     </details>
+  );
+}
+
+/**
+ * Foreman's own lines in a conversation: a ticket the Chat opened has closed (a note it reads with
+ * the next message), or a watch it put has fired (and woken it).
+ */
+function BoardNote(props: { message: ChatMessage }) {
+  const m = props.message;
+  const watch = m.via === 'watch';
+  return (
+    <div class={`chat-note ${watch ? 'watch' : ''}`}>
+      <span class="meta">
+        {watch ? 'Aviso que pidió el Chat' : 'Del tablero'} · {clock(m.at)} ({ago(m.at)})
+      </span>
+      <Markdown text={watch ? m.body.replace(/\n\nDijiste que entonces harías esto: [\s\S]*$/, '') : m.body} />
+    </div>
+  );
+}
+
+/** What the Chat is waiting on in this conversation, each with «Quitar». */
+function Watches(props: { watches: Watch[]; onChange: (v: View) => void }) {
+  const tickets = (w: Watch) => w.tickets.map((id) => `#${id}`).join(', ');
+  return (
+    <ul class="chat-watches" aria-label="Avisos que espera">
+      {props.watches.map((w) => (
+        <li key={w.id} title={w.instruction}>
+          <span>
+            Esperando a {tickets(w)}
+            {w.tickets.length > 1 ? (w.mode === 'any' ? ' (el primero)' : ' (todos)') : ''}: <span class="meta">{w.instruction}</span>
+          </span>
+          <button class="link" onClick={() => api<View>(`/api/chat/watches/${w.id}/cancel`, {}).then(props.onChange)}>
+            Quitar
+          </button>
+        </li>
+      ))}
+    </ul>
   );
 }

@@ -7,6 +7,8 @@ import { BusError, MODELS } from './bus.ts';
 import { CONFIG_FILE, configFrom, configIn, LEGACY_CONFIG_FILE } from './config.ts';
 import { claudeLogin, describeTool, LOGIN_HELP, runError } from './dispatcher.ts';
 import { addProject, registered } from './projects.ts';
+import { CATALOG, catalogNote } from './catalog.ts';
+import { globalUsage, UsageMeter } from './usage.ts';
 
 /** What Foreman sees in a folder before anything is written there. */
 export type FolderInfo = {
@@ -22,7 +24,7 @@ export type FolderInfo = {
   signals: string[];
 };
 
-export type ProposalAgent = { id: string; name: string; description: string; prompt: string; model?: string; owns?: string[]; canMessage?: string[] };
+export type ProposalAgent = { id: string; name: string; description: string; prompt: string; model?: string; owns?: string[]; canMessage?: string[]; catalog?: string; browser?: boolean };
 
 /** The team the assistant proposes, in the shape it writes it. */
 export type Proposal = { name: string; summary: string; planners: string[]; agents: ProposalAgent[]; guide: string };
@@ -81,6 +83,11 @@ Los agentes se piden trabajo con tickets. Un dispatcher lanza \`claude -p\` por 
 - **model**: con qué modelo de Claude trabaja cada agente: \`opus\`, \`sonnet\` o \`haiku\`. Opus razona mejor y gasta la cuota del plan más deprisa: para el planificador del chat y para los roles que revisan o deciden la arquitectura. Sonnet, para casi todo el trabajo de código. Haiku, para lo sencillo y repetitivo (documentación rutinaria, ordenar datos, triaje). Es obligatorio en cada agente; la persona lo puede cambiar luego en la pestaña Agentes.
 - Un agente con id \`deploy\` es el que despliega desde la pestaña Deploy. Propónlo solo si el proyecto se despliega y la persona lo quiere.
 - Nadie hace \`git push\` ni publica: Foreman lo bloquea.
+
+## El catálogo de Foreman
+
+Roles ya escritos que puedes proponer tal cual. Para usar uno, pon en el agente \`"catalog": "<id>"\` con su \`id\`, \`name\` y \`model\`, y deja \`description\` y \`prompt\` vacíos si te valen los del catálogo (o escríbelos si hay que adaptarlo al proyecto). El \`qa\` y el \`seo\` llevan el navegador de Foreman para probar la web.
+${catalogNote()}
 
 ## Cómo trabajas
 
@@ -151,6 +158,8 @@ export function proposalConfig(p: Proposal, timezone = Intl.DateTimeFormat().res
       cwd: '.',
       ...(a.owns?.length ? { owns: a.owns } : {}),
       ...(a.canMessage?.length ? { canMessage: a.canMessage } : {}),
+      ...(a.browser ? { browser: true } : {}),
+      ...(a.catalog ? { catalog: a.catalog } : {}),
       prompt: a.prompt,
     })),
   };
@@ -166,6 +175,10 @@ export function checkProposal(raw: unknown, folder: string): Proposal {
   if (r.agents.length > MAX_AGENTS) throw new Error(`como mucho ${MAX_AGENTS} agentes`);
   if (!Array.isArray(r.planners) || !r.planners.length) throw new Error('falta «planners», con al menos un planificador');
   const agents = r.agents.map((a, i) => {
+    // A role from the catalog fills in what the proposal left out.
+    const from = str(a?.catalog) ? CATALOG.find((c) => c.id === str(a.catalog)) : undefined;
+    if (str(a?.catalog) && !from) throw new Error(`el catálogo no tiene «${str(a.catalog)}» (hay ${CATALOG.map((c) => c.id).join(', ')})`);
+    if (from) a = { ...a, description: str(a.description) || from.description, prompt: str(a.prompt) || from.prompt, model: str(a.model) || from.model, name: str(a.name) || from.name };
     for (const k of ['id', 'name', 'description', 'prompt'] as const)
       if (!str(a?.[k])) throw new Error(`al agente ${i + 1} le falta «${k}»`);
     const list = (v: unknown, what: string) => {
@@ -175,7 +188,10 @@ export function checkProposal(raw: unknown, folder: string): Proposal {
     };
     const model = str(a.model);
     if (!(MODELS as readonly string[]).includes(model)) throw new Error(`«model» de ${a.id}: tiene que ser ${MODELS.join(', ')}`);
-    return { id: str(a.id), name: str(a.name), description: str(a.description), prompt: str(a.prompt), model, owns: list(a.owns, 'owns'), canMessage: list(a.canMessage, 'canMessage') };
+    return {
+      id: str(a.id), name: str(a.name), description: str(a.description), prompt: str(a.prompt), model, owns: list(a.owns, 'owns'), canMessage: list(a.canMessage, 'canMessage'),
+      ...(from ? { catalog: from.id, ...(from.browser ? { browser: true } : {}) } : {}),
+    };
   });
   const proposal: Proposal = { name: str(r.name), summary: str(r.summary), planners: r.planners.map(str), agents, guide: str(r.guide) };
   configFrom(proposalConfig(proposal), join(folder, CONFIG_FILE));
@@ -369,6 +385,7 @@ export class Setup {
     let sessionId: string | null = null;
     let stderr = '';
     let pending = '';
+    const meter = new UsageMeter();
     let cut: string | null = null;
     const onLine = (line: string) => {
       if (!line.trim()) return;
@@ -378,6 +395,7 @@ export class Setup {
       } catch {
         return;
       }
+      meter.feed(event);
       if (event.type === 'result') out = event;
       if (typeof event.session_id === 'string') sessionId = event.session_id;
       for (const part of event.type === 'assistant' && Array.isArray(event.message?.content) ? event.message.content : []) {
@@ -406,6 +424,9 @@ export class Setup {
       clearTimeout(timeout);
       log.end();
       onLine(pending);
+      try {
+        globalUsage(this.dir).record({ source: 'setup', ref: basename(folder) }, meter.sessionId, meter.take());
+      } catch {}
       // Reset while it was answering: that conversation is gone, and a new one may be running.
       if (this.child !== child) return;
       this.child = null;

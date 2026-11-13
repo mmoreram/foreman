@@ -64,10 +64,10 @@ Las herramientas de Foreman Crew son un servidor MCP llamado `foreman`: aparecen
 
 | Estado | Columna del panel | Significa |
 |---|---|---|
-| `backlog` | Backlog | Creado. El dispatcher despertará a su dueño. |
-| `doing` | Doing, o Bloqueado mientras espera | Su dueño lo está trabajando. Si espera a un subticket (`awaiting: children`), a otros tickets (`awaiting: tickets`, con `wait_for`) a quien lo pidió (`awaiting: requester`), a una tarea de la persona (`awaiting: task`) o a la hora de revisar algo (`awaiting: timer`), sale en **Bloqueado**: no ocupa ninguna ejecución. |
+| `backlog` | Por hacer | Creado. El dispatcher despertará a su dueño. |
+| `doing` | En marcha, o Bloqueado mientras espera | Su dueño lo está trabajando. Si espera a un subticket (`awaiting: children`), a otros tickets (`awaiting: tickets`, con `wait_for`) a quien lo pidió (`awaiting: requester`), a una tarea de la persona (`awaiting: task`) o a la hora de revisar algo (`awaiting: timer`), sale en **Bloqueado**: no ocupa ninguna ejecución. |
 | `backlog` con `after` | Bloqueado | Abierto con `after`: no empieza hasta que se cierren esos tickets. |
-| `waiting` | Esperando a ti | Espera a la persona. |
+| `waiting` | Te espera | Espera a la persona. |
 | `done` | Done | Cerrado: `outcome` es `done`, `failed` o `cancelled`. |
 
 - Un ticket que abre un agente mientras trabaja otro es su **subticket**. Cuando el subticket se cierra, su resultado se escribe en el padre, y el dueño del padre se despierta cuando ya no quedan subtickets abiertos.
@@ -91,17 +91,32 @@ Las herramientas de Foreman Crew son un servidor MCP llamado `foreman`: aparecen
 | `ask_human` | `question`, `options?`, `images?`, `form?`, `ticket_id?` | Pasa el ticket a `waiting` con tu pregunta. Las `options` aparecen como botones en el panel; si la persona escribe además un texto, te llega la opción y el texto debajo. Para pedir que apruebe algo que se ve, adjúntalo con `images`. Con `form`, rellena un formulario (ver *Formularios*) y no hay botones. |
 | `ask_requester` | `question`, `images?`, `ticket_id?` | Pregunta al agente que te abrió el ticket y lo despierta. Si te lo abrió la persona, equivale a `ask_human`. |
 | `reassign` | `to`, `reason`, `ticket_id?` | Pasa tu ticket al agente al que pertenece. Empieza de cero con él. |
-| `complete` | `summary`, `files?`, `verified?`, `pending?`, `docs?`, `changes?`, `images?`, `outcome?` (`done`, `failed`), `ticket_id?` | Cierra tu ticket con el estándar de cierre. Llega a quien lo pidió, con sus imágenes. `docs` solo existe si el proyecto tiene agente de documentación, y es obligatorio al cerrar como `done` un ticket sin padre (ver *Estándar de cierre*), salvo en un deploy. `changes` solo existe en los deploys y es obligatorio al cerrarlos como `done`: la lista de novedades. |
+| `complete` | `summary`, `files?`, `verified?`, `pending?`, `docs?`, `changes?`, `lesson?`, `images?`, `outcome?` (`done`, `failed`), `ticket_id?` | Cierra tu ticket con el estándar de cierre. Llega a quien lo pidió, con sus imágenes. Si el proyecto tiene comprobaciones y has tocado ficheros, Foreman las pasa antes (ver *Comprobaciones y lecciones*). `lesson` es obligatoria si fallaron las comprobaciones o la persona reabrió el ticket. `docs` solo existe si el proyecto tiene agente de documentación, y es obligatorio al cerrar como `done` un ticket sin padre (ver *Estándar de cierre*), salvo en un deploy. `changes` solo existe en los deploys y es obligatorio al cerrarlos como `done`: la lista de novedades. |
 | `step` | `title`, `status` (`running`, `done`, `failed`, `skipped`), `detail?` | Solo en un deploy. Marca el paso en el que estás para que la persona lo siga en directo en el panel. |
-| `schedule_ticket` | `to`, `title`, `why`, `context?`, `done_when?`, `limits?`, `notes?`, `priority?`, `images?`, `preview?`, `at?` o `repeat?`, `starts_on?`, `ends_on?`, `skip_if_open?`, `catch_up?` | Solo planificadores. Programa un ticket (ver *Autopilot*). Devuelve las próximas 3 ocurrencias. |
+| `schedule_ticket` | `to`, `title`, `why`, `context?`, `done_when?`, `limits?`, `notes?`, `priority?`, `images?`, `preview?`, `at?` o `repeat?`, `starts_on?`, `ends_on?`, `skip_if_open?`, `catch_up?`, `recipe?`, `recipe_params?` | Solo planificadores. Programa un ticket (ver *Autopilot*), o con `recipe` una receta en cada ocurrencia. Devuelve las próximas 3 ocurrencias. |
 | `list_schedules` | `include_finished?` | Solo planificadores. Las programaciones, con su regla, la próxima ocurrencia, su último ticket, y sus `images` (ruta original y copia) y `preview` si los tienen. |
 | `update_schedule` | `id`, cualquier campo de `schedule_ticket`, `paused?` | Solo planificadores. Cambia lo que pases; `paused` pausa o reanuda. No se reanuda lo que pausó la persona. `images` sustituye a las anteriores (`[]` las quita) y `preview: ""` quita la vista previa. |
 | `delete_schedule` | `id`, `reason` | Solo planificadores. Deja de abrir tickets; su historial y sus tickets se quedan. |
 | `set_button` | `id`, `label?`, `help?`, `command?`, `cwd?`, `confirm?`, `timeout_seconds?` | Solo planificadores. Pone o cambia un botón en la barra de arriba del panel (ver *Botones del panel*). |
 | `list_buttons` / `remove_button` | — / `id` | Solo planificadores. Los botones, con si están aprobados y cómo acabó la última vez (con el final de su salida); quitar uno. |
+| `list_recipes` / `run_recipe` / `save_recipe` / `delete_recipe` | — / `id`, `params?`, `assign?` / `name`, `description?`, `params?`, `steps` / `id` | Solo planificadores. Las recetas (ver *Recetas*). |
+| `browse` | `url`, `steps?`, `width?`, `height?`, `full_page?`, `screenshot_note?` | Solo agentes con el navegador de Foreman. Prueba una página en un Chrome sin ventana y deja una captura en el ticket (ver *El navegador*). |
 | `loop_decide` | `decision` (`work`, `wait`, `done`), `reason`, `tickets?`, `wait_minutes?` | Solo en un turno del loop, y es la única forma de cerrarlo (ver *Loop*). |
 
 Solo el dueño de un ticket puede preguntar con él o cerrarlo. Solo su dueño y quien lo pidió pueden escribir en él.
+
+## Comprobaciones y lecciones
+
+- **Comprobaciones:** un proyecto puede declarar comandos (`checks` en su `foreman.json`: los tests, el typecheck…) que Foreman pasa él mismo cuando cierras como `done` un ticket en el que has tocado ficheros. Pon en `files` todo lo que has cambiado. Si alguna falla, `complete` te devuelve su salida y el ticket sigue abierto: arréglalo y vuelve a cerrarlo, o ciérralo como `failed` contando qué falla. Pásalas tú antes para que no te pillen por sorpresa. Tu protocolo dice cuáles tiene el proyecto. Diseño en `specs/comprobaciones.md` de Foreman.
+- **Lecciones:** si fallaron las comprobaciones en el ticket o la persona lo reabrió, `complete` pide `lesson`: lo que otro agente de este proyecto tendría que saber para que no le pase lo mismo, en una o dos frases, general («Antes de tocar el esquema, pasa npm run db:check: los tests no lo cubren»). Si no hay nada que aprender, `"ninguna"`. Al cerrar como `failed` es voluntaria. La persona la revisa; las aprobadas llegan a todos en la sección «Lecciones del proyecto» del prompt. Diseño en `specs/lecciones.md`.
+
+## Recetas
+
+Cadenas de tickets que se repiten, con parámetros. Al lanzar una (`run_recipe`) se abren todos sus pasos a la vez, de tu parte, cada uno con `after` a los que necesita. Lánzalas solo cuando la persona lo pida o lo haya dejado claro, y guarda una (`save_recipe`) solo cuando te lo pida («guarda esto como receta»). Los pasos: tickets cortos, cada uno de un agente (su id, un rol del catálogo como `qa` o `revisor`, o `@planner`), con `{{parametro}}` donde cambie de una vez a otra. Diseño en `specs/recetas.md`.
+
+## El navegador
+
+Un agente con `"browser": true` tiene `browse`: abre una página en un Chrome sin ventana, hace pasos (`click`, `fill`, `select`, `press`, `wait`, `wait_for`, `goto`, `scroll`; el destino es un selector CSS o `text=…`) y devuelve el texto, los controles, los errores de la consola y las peticiones que fallan. Deja una captura en el ticket, que ve la persona. Cada llamada empieza sin sesión. Para probar una web local, arráncala aparte y párala al acabar. Diseño en `specs/qa.md`.
 
 ## Esperar a otros tickets
 
@@ -167,7 +182,7 @@ Cuando necesitas de la persona **varios datos a la vez, o datos con forma** (una
 
 Dónde:
 
-- **En un ticket:** `form` en `ask_human`. Lo rellena en *Esperando a ti*; puede añadir una nota, o responder solo con texto si el formulario no le encaja.
+- **En un ticket:** `form` en `ask_human`. Lo rellena en *Te espera*; puede añadir una nota, o responder solo con texto si el formulario no le encaja.
 - **En una tarea:** `form` en `task_for_human`. *Hecho* no se activa hasta que complete lo obligatorio; es lo que te devuelve (mejor que `give_back` cuando son varios datos).
 - **En el Chat:** `chat_form` añade el formulario debajo de la respuesta que estás escribiendo (uno por respuesta). Lo que envía te llega como un mensaje suyo.
 
@@ -243,6 +258,7 @@ La persona puede dejar a un proyecto un **encargo**: un objetivo («Termina la f
   - `done`: el encargo está cumplido. `reason` es el resumen para la persona, y el loop se apaga.
 - **Si necesitas a la persona**, usa `ask_human` en el turno: el loop espera a que conteste.
 - `complete` no cierra un turno, y el loop nunca despliega ni abre tickets al agente de deploy.
+- **Objetivo medible:** si el encargo tiene un número que perseguir (un comando y una meta), Foreman lo mide antes de cada turno y el turno trae el valor y cómo ha ido. Elige el trabajo que más lo mueva; si la medida falla, arreglarla es lo primero. Al llegar a la meta, el loop termina solo.
 - **Frenos:** Foreman pausa el loop si 3 tickets suyos seguidos fallan, si 3 turnos de trabajo seguidos no cierran bien ningún ticket o si se abre un ticket para arreglar un deploy.
 - **Los tickets de trabajo** son tickets normales, de parte del agente del loop: se hacen y se cierran como cualquier otro.
 
@@ -264,7 +280,8 @@ Al cerrar con `complete`, quien te pidió el ticket continúa a partir de lo que
 |---|---|---|
 | **Resumen** | `summary` | Qué se ha hecho, en pocas frases. Obligatorio. |
 | **Ficheros** | `files` | Los ficheros creados o cambiados. |
-| **Comprobado** | `verified` | Tests, typecheck o pruebas a mano, y su resultado. |
+| **Comprobado** | `verified` | Tests, typecheck o pruebas a mano, y su resultado. Las comprobaciones del proyecto las añade Foreman. |
+| **Lección** | `lesson` | Lo que debería saber el equipo, si el ticket se complicó (ver *Comprobaciones y lecciones*). |
 | **Pendiente** | `pending` | Lo que queda, o lo que tiene que hacer otro. |
 | **Para la documentación** | `docs` | Qué cambia para quien usa el producto (`docsAudience`), o `"ninguno"`. Solo en los proyectos con agente de documentación (`docsAgent`), y obligatorio al cerrar como `done` un ticket sin padre. |
 | **Imágenes** | `images` | Lo que has hecho, si se ve: rutas del repo, en orden. Llegan a quien lo pidió. |
@@ -321,6 +338,6 @@ Los planificadores programan tickets con `schedule_ticket`: Foreman los abre sol
   - En el panel, la miniatura de la primera imagen sale en la lista y en el calendario, y el detalle de la programación enseña todas las imágenes y el `preview`.
 - **Duplicados:** con `skip_if_open` (por defecto), si el ticket anterior de la misma programación sigue abierto, la ocurrencia se salta y se anota en ese ticket. Para tareas independientes entre sí, `skip_if_open: false`.
 - **Bus parado o proyecto en pausa:** no se abre nada. Al volver, con `catch_up: "once"` (por defecto) se abre **un** ticket si la última ocurrencia perdida es de hace menos de `limits.scheduleCatchUpHours` (12 h); si no, se saltan todas. Con `catch_up: "skip"`, solo si llega con menos de 10 minutos de retraso.
-- **Cuota:** abrir un ticket no gasta cuota; si el plan está al límite, el ticket espera en Backlog como cualquier otro.
+- **Cuota:** abrir un ticket no gasta cuota; si el plan está al límite, el ticket espera en Por hacer como cualquier otro.
 - **Límites:** `limits.maxSchedules` (20) programaciones por proyecto y `limits.maxScheduledPerDay` (24) tickets programados al día; lo que pase del límite se salta y avisa en el panel.
 - **La persona** las ve en la pestaña Autopilot, como lista o como calendario por semana o por mes. El calendario calcula las ocurrencias con la misma regla que el autopilot; las pasadas salen con su resultado del historial, y las de una programación en pausa, atenuadas. Desde el detalle de cada programación puede pausarla, reanudarla, lanzarla ya o borrarla. Un agente no puede reanudar una programación que pausó la persona.

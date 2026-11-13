@@ -174,6 +174,8 @@ async function buildPanel() {
     target: 'es2022',
     jsx: 'automatic',
     jsxImportSource: 'preact',
+    // The typefaces stay files of their own, served from panel/fonts/ (src/server.ts).
+    external: ['/fonts/*'],
     minify: true,
     logLevel: 'warning',
   });

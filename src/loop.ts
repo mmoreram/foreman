@@ -10,6 +10,8 @@ export type Loop = {
   /** Ceiling for the 5-hour window, in %. */
   fiveHourPercent: number;
   ticketsPerTurn: number;
+  /** A number Foreman measures before each turn; reaching the target ends the loop. Null: none. */
+  metric: LoopMetric | null;
   status: 'active' | 'paused' | 'done' | 'stopped';
   /** Why it is paused, done or stopped. */
   reason: string | null;
@@ -24,7 +26,45 @@ export type Loop = {
   updatedAt: string;
 };
 
-export type LoopInput = { goal?: string; doneWhen?: string; limits?: string; endsOn?: string | null; fiveHourPercent?: number; ticketsPerTurn?: number };
+export type LoopInput = { goal?: string; doneWhen?: string; limits?: string; endsOn?: string | null; fiveHourPercent?: number; ticketsPerTurn?: number; metric?: LoopMetric | null };
+
+/**
+ * The goal as a number (specs/loop.md, «Objetivo medible»): a command whose output ends in a number
+ * (the last one it prints counts), and the value to reach.
+ */
+export type LoopMetric = { name: string; command: string; target: number; better: 'lower' | 'higher'; unit: string };
+export type LoopMeasure = { id: number; at: string; value: number | null; ok: boolean; output: string };
+/** A measure is fresh this long: a turn opens only after one this recent. */
+export const LOOP_MEASURE_FRESH_MS = 10 * 60_000;
+export const LOOP_MEASURE_TIMEOUT_S = 300;
+
+/** The last number in a command's output, with a decimal point or comma. */
+export function lastNumber(text: string): number | null {
+  const all = [...text.matchAll(/-?\d+(?:[.,]\d+)?/g)];
+  if (!all.length) return null;
+  const n = Number(all.at(-1)![0].replace(',', '.'));
+  return Number.isFinite(n) ? n : null;
+}
+
+export const reached = (m: LoopMetric, v: number) => (m.better === 'lower' ? v <= m.target : v >= m.target);
+
+/** «0,8 s», for people. */
+export function showValue(v: number, unit: string): string {
+  return `${String(Math.round(v * 1000) / 1000).replace('.', ',')}${unit ? ` ${unit}` : ''}`;
+}
+
+/** Checks a metric as the panel sends it. */
+export function checkMetric(raw: any): LoopMetric | null {
+  if (raw == null || raw === false) return null;
+  const command = String(raw.command ?? '').trim();
+  if (!command) return null;
+  const name = String(raw.name ?? '').trim() || 'Objetivo';
+  const target = Number(String(raw.target ?? '').replace(',', '.'));
+  if (!Number.isFinite(target)) throw new Error('la meta del objetivo tiene que ser un número');
+  const better = raw.better === 'higher' ? 'higher' : raw.better === 'lower' ? 'lower' : null;
+  if (!better) throw new Error('di si el objetivo es bajar (lower) o subir (higher)');
+  return { name: name.slice(0, 80), command, target, better, unit: String(raw.unit ?? '').trim().slice(0, 20) };
+}
 
 export type LoopTurn = {
   id: number;
@@ -40,7 +80,7 @@ export type LoopTurn = {
 };
 
 /** Whether a turn can open now and, if not, the first thing in the way, in words for the panel. */
-export type LoopGate = { open: boolean; why: string; quotaStale?: boolean };
+export type LoopGate = { open: boolean; why: string; quotaStale?: boolean; measureStale?: boolean };
 
 export const LOOP_DEFAULTS = { fiveHourPercent: 60, ticketsPerTurn: 3 };
 export const LOOP_CHECK_MS = 30_000;

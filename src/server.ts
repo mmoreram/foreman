@@ -1,23 +1,34 @@
 import { existsSync, readFileSync, watchFile } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { dirname, join, relative, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { BRAIN_LIMITS, BrainReader, BrainStore, type Brain } from './brains.ts';
+import { reviewPage } from './webguard.ts';
+import { addDays, localDate } from './schedule.ts';
 import { Bus, BusError, DECISION_MODES, DEPLOY_STEPS, MAX_CONCURRENCY, MAX_IMAGE_BYTES, MAX_IMAGES, type DecisionMode, type DeployTarget, type Priority, type Upload } from './bus.ts';
-import { agentMcpServers, HUMAN, loadConfig, type McpServer } from './config.ts';
+import { agentMcpServers, HUMAN, LEGACY_CONFIG_FILE, loadConfig, type McpServer } from './config.ts';
 import { openEntry, PROJECT_NAME_LIMIT, registryPath, renameProject, type Project } from './projects.ts';
+import { globalUsage, loadPrices, pricesPath, savePrices, summarize, type UsageRow } from './usage.ts';
 import { Chat } from './chat.ts';
+import { ACTIONS, Actions, COLLECTIONS } from './actions.ts';
 import { advisorFolders, Advisors } from './advisors.ts';
 import { Dispatcher, explainTicket, probeQuota } from './dispatcher.ts';
-import { weeklyPace } from './loop.ts';
+import { LOOP_MEASURE_TIMEOUT_S, weeklyPace } from './loop.ts';
+import { runCheck } from './checks.ts';
+import { catalogView } from './catalog.ts';
+import { RecipeStore } from './recipes.ts';
 import { listSpecs, readSpec } from './specs.ts';
-import { claudeMcpServers, mcpServerAt, setMcpServer, settingsView, testMcpServer } from './settings.ts';
+import { addFromCatalog, agentForm, claudeMcpServers, mcpServerAt, removeAgent, saveAgent, setMcpServer, settingsView, testMcpServer } from './settings.ts';
 import { Setup } from './setup.ts';
 import { Machines } from './machines.ts';
+import { Ghosts } from './ghosts.ts';
+import { lanExtra, lanNetworks, setLanExtra } from './lan.ts';
 import { readTodo } from './todo.ts';
 import { runButton } from './buttons.ts';
 import { randomBytes } from 'node:crypto';
 
 /** The exit code that asks bin/foreman serve to start Foreman again. */
 const RESTART_CODE = 75;
+/** An uploaded brain document, as base64. */
 
 const MAX_BODY = 256 * 1024;
 /** How old the plan usage can get before the server asks for it again (only while the panel is open). */
@@ -98,14 +109,36 @@ function openProject(
 ) {
   const { config } = project;
   const bus = new Bus(config);
+  // The tokens of every call made before Foreman recorded them, from the logs (once). Before
+  // anything starts, so the sessions that resume are measured from where they were.
+  try {
+    const t0 = Date.now();
+    const n = bus.backfillUsage();
+    if (n != null) console.log(`foreman: ${project.name}: uso de tokens reconstruido de los logs (${n} registros, ${Date.now() - t0} ms)`);
+  } catch (e) {
+    console.error(`foreman: ${project.name}: no he podido reconstruir el uso de tokens: ${(e as Error).message}`);
+  }
   const clients = new Set<ServerResponse>();
   let localVersion = 0;
   const changed = () => localVersion++;
   const dispatcher = new Dispatcher(bus, config, opts.mcpCommand, changed);
   const chat = new Chat(bus, config, opts.mcpCommand, changed);
   const advisors = new Advisors(bus, config, opts.mcpCommand, changed);
+  // Actions (Acciones): fixed jobs launched from the panel. One that writes in the repo waits for the
+  // agents and holds them while it runs. Like the Chat, they go even with --no-dispatch.
+  const actions = new Actions(bus, config, opts.mcpCommand, changed);
+  actions.agentsWorking = () => dispatcher.runningRuns().length;
+  dispatcher.holdFor = () => actions.writing();
+  actions.resume();
+  setInterval(() => actions.pump(), 2000).unref();
+  // Tickets close in the agents' MCP servers: a watch they fire (watch_tickets) wakes the Chat from here.
+  setInterval(() => chat.pumpPending(), 2000).unref();
   // What an advisor asks the Chat for, once allowed: a new conversation, marked with its pawn.
   advisors.toChat = (body, title, via) => chat.start(body, title, via).id;
+  // Fantasmas (specs/fantasmas.md): simulated users that try the product. Their actions go to the Chat.
+  const ghosts = new Ghosts(bus, config, opts.mcpCommand, changed);
+  if (chat.agent()) ghosts.toChat = (body, title) => chat.start(body, title).id;
+  ghosts.resume();
   // Operators' machines: their sessions, and the commands their MCP servers queue.
   const machines = new Machines(bus, config, changed);
   machines.start(false);
@@ -136,7 +169,9 @@ function openProject(
   // localVersion covers this process's own writes.
   let lastSeen = '';
   setInterval(() => {
-    const v = `${bus.dataVersion()}:${localVersion}`;
+    // While something has been working lately, every 30 s too: the pace and «working» are averages over time.
+    const tick = bus.activeLately(240_000) ? Math.floor(Date.now() / 30_000) : 0;
+    const v = `${bus.dataVersion()}:${localVersion}:${tick}`;
     if (v === lastSeen) return;
     lastSeen = v;
     for (const c of clients) c.write(`event: change\ndata: ${v}\n\n`);
@@ -165,6 +200,24 @@ function openProject(
     // The loop decides on the plan's usage, panel open or not.
     else if (opts.dispatch && !dispatcher.runningRuns().length && bus.loopGate().quotaStale) refreshQuota();
   }, 60_000);
+
+  // The loop's metric (specs/loop.md): measured by serve, like a check, before a turn opens.
+  let measuring = false;
+  const measure = async () => {
+    const metric = bus.loop()?.metric;
+    if (measuring || !metric) return;
+    measuring = true;
+    try {
+      const r = await runCheck(config, { name: metric.name, run: metric.command, timeout: LOOP_MEASURE_TIMEOUT_S });
+      bus.recordMeasure(r);
+    } finally {
+      measuring = false;
+      changed();
+    }
+  };
+  setInterval(() => {
+    if (opts.dispatch && bus.loopGate().measureStale) void measure();
+  }, 30_000);
 
   // Plain-language summaries of tickets, written on request (one at a time per ticket).
   const explaining = new Set<number>();
@@ -214,11 +267,55 @@ function openProject(
     }
   });
 
+  /**
+   * What needs the person now and can be settled in a click: shown under the bar on every page
+   * (and as a desktop notification), all in one shape. Each has its tickets and its buttons: a
+   * POST to the panel's API, or a link.
+   */
+  type NoticeAction = { label: string; primary?: boolean; post?: string; body?: unknown; href?: string; confirm?: string };
+  type Notice = { id: string; who: string; color: string | null; text: string; tickets: number[]; since: string; actions: NoticeAction[] };
+  const agentName = (id: string) => config.agents.find((a) => a.id === id)?.name ?? id;
+  const notices = (): Notice[] => [
+    // An operator waits for the console the person has.
+    ...machines.views().flatMap((m): Notice[] => {
+      const w = m.session.wanted;
+      if (!w) return [];
+      const operator = agentName(m.id);
+      return [{
+        id: `console-${m.id}`, who: operator, color: m.color, since: w.since, tickets: w.tickets,
+        text: `necesita ${operator === m.name ? 'su consola' : `la consola de ${m.name}`} para seguir. Tienes tú el teclado.`,
+        actions: [
+          { label: 'Devolverle el control', primary: true, post: `/api/machines/${m.id}/control`, body: { who: 'agent' } },
+          { label: 'Ver la consola', href: `#/board/m/${m.id}` },
+        ],
+      }];
+    }),
+    // A task that holds a ticket. If doing it is all it takes (nothing to fill in or give back), it's settled here.
+    ...bus
+      .tasks({ closedLimit: 0 })
+      .filter((t) => t.status === 'open' && t.blocking && t.ticketId !== null && !t.orphan)
+      .map((t): Notice => {
+        const quick = !t.form && !t.giveBack;
+        return {
+          id: `task-${t.id}`, who: agentName(t.agent), color: config.agents.find((a) => a.id === t.agent)?.color ?? null, since: t.createdAt, tickets: [t.ticketId!],
+          text: `te pide: ${t.title}`,
+          actions: quick
+            ? [
+                { label: 'Hecho', primary: true, post: `/api/tasks/${t.id}/done`, body: {} },
+                { label: 'Descartar', post: `/api/tasks/${t.id}/dismiss`, body: {}, confirm: `¿Descartar «${t.title}»? ${agentName(t.agent)} seguirá sin ella.` },
+                { label: 'Ver cómo', href: `#/tasks/f/${t.id}` },
+              ]
+            : [{ label: 'Abrir la tarea', primary: true, href: `#/tasks/f/${t.id}` }],
+        };
+      }),
+  ];
+
   const state = () => ({
+    notices: notices(),
     project: { id: project.id, name: project.name },
     restart: opts.restart?.() ?? null,
     projects: others(),
-    agents: config.agents.map((a) => ({ id: a.id, name: a.name, description: a.description, owns: a.owns ?? [], color: a.color, decisions: bus.decisionMode(a.id), model: bus.agentModel(a.id), mcp: a.machine ? [] : Object.keys(agentMcpServers(config, a)), machine: a.machine ?? null })),
+    agents: config.agents.map((a) => ({ id: a.id, name: a.name, description: a.description, owns: a.owns ?? [], color: a.color, decisions: bus.decisionMode(a.id), model: bus.agentModel(a.id), mcp: a.machine ? [] : Object.keys(agentMcpServers(config, a)), machine: a.machine ?? null, lan: !!a.lan })),
     human: { id: HUMAN, name: 'Tú', color: config.humanColor },
     planners: config.planners,
     tickets: bus.tickets({ archived: false }),
@@ -248,12 +345,17 @@ function openProject(
       color: a.color,
       model: a.model,
       chatMode: a.chatMode,
+      lan: a.lan,
       running: advisors.running().filter((r) => r.advisor === a.id).length,
       unread: advisors.store.unreadCount(a.id),
       proposals: advisors.store.pendingProposals(a.id),
     })),
     machines: machines.views(),
+    actions: { running: actions.active().filter((r) => r.status === 'running').length, waiting: actions.active().filter((r) => r.status === 'waiting').length },
+    ghosts: { active: ghosts.active() },
     blocked: opts.dispatch ? dispatcher.blocked : 'Dispatcher desactivado (--no-dispatch)',
+    // The live strip at the bottom of the panel and the Carriles view (specs/panel.md).
+    live: bus.live(),
   });
 
   /** The Configuración tab, read from the file as it is now (it may have just been written). */
@@ -264,6 +366,7 @@ function openProject(
     } catch {}
     return {
       ...settingsView(current, project.configPath),
+      checks: current.checks,
       known: claudeMcpServers(current).map(({ server, ...k }) => k),
     };
   };
@@ -326,8 +429,24 @@ function openProject(
         .slice(0, 3)
         .map((t) => ({ id: t.id, title: t.title, owner: t.owner, outcome: t.outcome, at: t.updatedAt })),
       reports: bus.reportCounts().unseen,
+      // Lessons the crew proposed, waiting for the person (specs/lecciones.md).
+      lessons: bus.lessons('proposed').map((l) => ({ id: l.id, text: l.text, agent: l.agent, at: l.createdAt })),
       loop: config.loopAgent ? (bus.loop()?.status ?? null) : null,
       nextSchedule: next ? { id: next.id, title: next.template.title, at: next.nextRunAt } : null,
+      // For the home page: the week to come of the autopilot, and the rest of the crew.
+      week: (() => {
+        const today = localDate(Date.now(), config.timezone);
+        const schedules = new Map(bus.schedules().map((x) => [x.id, x]));
+        return bus
+          .calendar(today, addDays(today, 6))
+          .filter((o) => o.state === 'upcoming' && Date.parse(o.at) >= Date.now())
+          .slice(0, 50)
+          .map((o) => ({ date: o.date, time: o.time, title: schedules.get(o.scheduleId)?.template.title ?? '', agent: schedules.get(o.scheduleId)?.template.to ?? '' }));
+      })(),
+      advisors: advisors.store.list().map((a) => ({ id: a.id, name: a.name, color: a.color, running: advisors.running().some((r) => r.advisor === a.id) })),
+      machines: machines.views().map((m) => ({ id: m.id, name: m.name, color: m.color, state: m.session.state })),
+      // The live strip of the screen with every project: steps and pace, no runs.
+      live: (({ runs, ...rest }) => rest)(bus.live(30, 0)),
     };
   };
 
@@ -337,8 +456,9 @@ function openProject(
     if (req.method === 'GET') {
       if (path === '/api/state') return send(200, state());
       if (path === '/api/machines') return send(200, machines.store.list().map((m) => ({ ...m, session: machines.views().find((v) => v.id === m.id)!.session })));
-      const ms = path.match(/^\/api\/machines\/([a-z0-9-]+)\/(stream|commands)$/);
+      const ms = path.match(/^\/api\/machines\/([a-z0-9-]+)\/(stream|commands|access)$/);
       if (ms) {
+        if (ms[2] === 'access') return send(200, await machines.session(ms[1]).access());
         if (ms[2] === 'commands') return send(200, machines.store.recent(ms[1], Number(url.searchParams.get('limit')) || 30));
         // The console, live: what it shows so far, then each piece as it comes.
         const session = machines.session(ms[1]);
@@ -426,10 +546,60 @@ function openProject(
           gate: bus.loopGate(),
           quota,
           weekPace: week?.allowed ?? null,
+          measures: bus.loopMeasures(30),
           turns: bus.loopTurns().map((t) => ({ ...t, turn: brief(t.ticketId), tickets: t.tickets.map(brief).filter(Boolean) })),
         });
       }
       if (path === '/api/settings') return send(200, settingsPage());
+      // The catalog of agents (catalog.ts), with the ones this project already has.
+      if (path === '/api/catalog') {
+        let current = config;
+        try {
+          current = loadConfig(project.configPath);
+        } catch {}
+        return send(200, { catalog: catalogView(current), editable: basename(project.configPath) !== LEGACY_CONFIG_FILE });
+      }
+      if (path === '/api/recipes') {
+        const store = new RecipeStore(bus);
+        return send(200, {
+          recipes: store.list().map((r) => ({ ...r, plan: store.plan(r) })),
+          runs: store.runs(20).map((r) => ({ ...r, tickets: r.tickets.map((id) => bus.ticketOrNull(id)).filter(Boolean).map((t) => ({ id: t!.id, title: t!.title, status: t!.status, outcome: t!.outcome, owner: t!.owner })) })),
+        });
+      }
+      if (path === '/api/lessons') return send(200, { lessons: bus.lessons(), checks: config.checks });
+      // Acciones: the fixed list (without their prompts: that's Foreman's business), and their log.
+      if (path === '/api/actions')
+        return send(200, {
+          collections: COLLECTIONS,
+          actions: ACTIONS.map(({ prompt: _p, tools: _t, ...a }) => a),
+        });
+      if (path === '/api/action-runs') return send(200, actions.list(Math.min(Number(url.searchParams.get('limit')) || 50, 200)));
+      // Red local (lan.ts): the networks this machine is on, and the ones the person added.
+      if (path === '/api/lan') return send(200, { networks: lanNetworks(lanExtra(bus)).map(({ cidr, from }) => ({ cidr, from })), extra: lanExtra(bus) });
+      // Fantasmas: the studies, one of them, one of its ghosts, and a screenshot.
+      if (path === '/api/ghosts') return send(200, ghosts.list());
+      const gs = path.match(/^\/api\/ghosts\/(\d+)$/);
+      if (gs) return send(200, ghosts.view(Number(gs[1])));
+      const gr = path.match(/^\/api\/ghost-runs\/(\d+)$/);
+      if (gr) return send(200, ghosts.runView(Number(gr[1])));
+      const gi = path.match(/^\/api\/ghosts\/(\d+)\/shots\/(\d+)\/(\d+)\.jpg$/);
+      if (gi) {
+        const file = ghosts.store.shotPath(Number(gi[1]), `${gi[2]}/${gi[3]}.jpg`);
+        if (!file) return send(404, { error: 'no encontrado' });
+        res.writeHead(200, { 'content-type': 'image/jpeg', 'x-content-type-options': 'nosniff', 'cache-control': 'private, max-age=86400' });
+        return res.end(readFileSync(file));
+      }
+      const ar = path.match(/^\/api\/action-runs\/(\d+)$/);
+      if (ar) return send(200, actions.get(Number(ar[1])));
+      // An agent of the crew, for its side panel: what its config file says, and whether the panel can change it.
+      const ag = path.match(/^\/api\/agents\/([a-z0-9-]+)$/);
+      if (ag) {
+        const agent = config.agents.find((a) => a.id === ag[1]);
+        if (!agent) return send(404, { error: `no existe el agente «${ag[1]}»` });
+        if (agent.machine) return send(200, { operator: agent.machine, editable: false, form: null });
+        const editable = basename(project.configPath) !== LEGACY_CONFIG_FILE;
+        return send(200, { operator: null, editable, configFile: basename(project.configPath), form: agentForm(project.configPath, agent.id) });
+      }
       if (path === '/api/specs') return send(200, listSpecs(config));
       if (path === '/api/specs/file') {
         const spec = readSpec(config, url.searchParams.get('path') ?? '');
@@ -440,6 +610,13 @@ function openProject(
         const a = url.searchParams.get('a') ?? '';
         const b = url.searchParams.get('b') ?? '';
         return send(200, bus.conversation(a, b));
+      }
+      // Uso de la IA: tokens, and what they would cost through the API (specs/uso.md).
+      if (path === '/api/usage') {
+        const days = Math.min(Math.max(Number(url.searchParams.get('days')) || 90, 7), 730);
+        const sum = summarize(bus.usageStore.rows(), loadPrices(pricesPath(dirname(registryPath()))), days);
+        const title = (id: number) => bus.ticketOrNull(id)?.title ?? '';
+        return send(200, { ...sum, topTickets: sum.topTickets.map((t) => ({ ...t, title: title(t.ticketId) })) });
       }
       if (path === '/api/activity') {
         const agent = url.searchParams.get('agent') || undefined;
@@ -470,7 +647,7 @@ function openProject(
         tick();
         return send(200, m);
       }
-      const mp = path.match(/^\/api\/machines\/([a-z0-9-]+)\/(remove|connect|disconnect|input|control|interrupt|password|forget-password|trust|install-tmux|install-key)$/);
+      const mp = path.match(/^\/api\/machines\/([a-z0-9-]+)\/(remove|connect|disconnect|input|control|interrupt|password|forget-password|trust|install-tmux|install-key|remove-foreman-key|access)$/);
       if (mp) {
         const [, id, what] = mp;
         if (what === 'remove') {
@@ -498,7 +675,14 @@ function openProject(
         if (what === 'forget-password') session.forgetPassword();
         if (what === 'trust') session.trustHost();
         if (what === 'install-tmux') await session.installTmux();
-        if (what === 'install-key') await session.installKey();
+        // Acceso: install a key on the machine, take Foreman's out, or change the way in (tried first).
+        if (what === 'install-key') await session.installKey(body.key ?? 'foreman');
+        if (what === 'remove-foreman-key') await session.removeForemanKey();
+        if (what === 'access') {
+          await session.setAccess(body, machines.store);
+          changed();
+          return send(200, await session.access());
+        }
         changed();
         return send(200, machines.views().find((v) => v.id === id) ?? null);
       }
@@ -526,7 +710,7 @@ function openProject(
         return send(201, t);
       }
       if (path === '/api/advisors') {
-        const a = advisors.store.save({ id: text(body.id) || undefined, name: body.name, role: body.role, color: body.color, model: body.model, chatMode: body.chatMode });
+        const a = advisors.store.save({ id: text(body.id) || undefined, name: body.name, role: body.role, color: body.color, model: body.model, chatMode: body.chatMode, lan: body.lan });
         changed();
         return send(200, a);
       }
@@ -577,6 +761,13 @@ function openProject(
         const m = bus.answerChatForm({ messageId: Number(cf[1]), form: body.form, note: text(body.body) });
         chat.poke();
         return send(200, chat.view(m.conversationId));
+      }
+      // The person takes off a watch the Chat put (watch_tickets).
+      const cw = path.match(/^\/api\/chat\/watches\/(\d+)\/cancel$/);
+      if (cw) {
+        const w = bus.cancelWatch(Number(cw[1]));
+        changed();
+        return send(200, chat.view(w.conversationId));
       }
       const cc = path.match(/^\/api\/chat\/c\/(\d+)\/(send|rename|pin|remove|cancel|read)$/);
       if (cc) {
@@ -653,6 +844,52 @@ function openProject(
         if (!server) throw new BusError(`no encuentro el servidor «${name}»`);
         return send(200, await testMcpServer(server, config.root));
       }
+      // The crew's agents, written to the config file (which the server reloads by itself).
+      if (path === '/api/agents/catalog') {
+        const taken = [...advisors.store.list().map((a) => a.id), ...machines.store.list().map((m) => m.id)];
+        return send(200, addFromCatalog(project.configPath, text(body.id), taken));
+      }
+      if (path === '/api/recipes/run') {
+        const { tickets } = new RecipeStore(bus).run(text(body.id), body.params ?? {}, body.assign ?? {}, HUMAN);
+        changed();
+        tick();
+        return send(200, { tickets: tickets.map((t) => t.id) });
+      }
+      if (path === '/api/recipes') {
+        const r = new RecipeStore(bus).save(body, HUMAN);
+        changed();
+        return send(200, r);
+      }
+      const rcd = path.match(/^\/api\/recipes\/([a-z0-9-]+)\/delete$/);
+      if (rcd) {
+        new RecipeStore(bus).remove(rcd[1]);
+        changed();
+        return send(200, { removed: rcd[1] });
+      }
+      if (path === '/api/lessons') {
+        bus.addLesson(text(body.text));
+        changed();
+        return send(200, { lessons: bus.lessons() });
+      }
+      const ls = path.match(/^\/api\/lessons\/(\d+)$/);
+      if (ls) {
+        const decision = text(body.decision);
+        if (decision !== 'approve' && decision !== 'discard') throw new BusError('decision: approve o discard');
+        bus.decideLesson(Number(ls[1]), decision, body.text == null ? undefined : text(body.text));
+        changed();
+        return send(200, { lessons: bus.lessons() });
+      }
+      if (path === '/api/agents') {
+        const taken = [...advisors.store.list().map((a) => a.id), ...machines.store.list().map((m) => m.id)];
+        const form = saveAgent(project.configPath, body, taken);
+        return send(200, form);
+      }
+      const agr = path.match(/^\/api\/agents\/([a-z0-9-]+)\/remove$/);
+      if (agr) {
+        const open = bus.tickets({ owner: agr[1] }).filter((t) => t.status !== 'done').length;
+        removeAgent(project.configPath, agr[1], open);
+        return send(200, { removed: agr[1] });
+      }
       if (path === '/api/model') {
         bus.setAgentModel(text(body.agent), text(body.model));
         changed();
@@ -689,6 +926,7 @@ function openProject(
           endsOn: body.endsOn ? text(body.endsOn) : null,
           fiveHourPercent: body.fiveHourPercent == null ? undefined : Number(body.fiveHourPercent),
           ticketsPerTurn: body.ticketsPerTurn == null ? undefined : Number(body.ticketsPerTurn),
+          metric: body.metric === undefined ? undefined : body.metric,
         });
         changed();
         return send(200, loop);
@@ -728,6 +966,52 @@ function openProject(
         changed();
         return send(200, bus.reports());
       }
+      if (path === '/api/lan') {
+        setLanExtra(bus, body.extra);
+        changed();
+        return send(200, { networks: lanNetworks(lanExtra(bus)).map(({ cidr, from }) => ({ cidr, from })), extra: lanExtra(bus) });
+      }
+      // Fantasmas: a new study (Opus prepares it), the person's edits to its draft, and what it can do.
+      if (path === '/api/ghosts') return send(201, ghosts.create({ note: body.note, total: body.total }));
+      const ga = path.match(/^\/api\/ghosts\/(\d+)\/(update|type|launch|cancel|retry|report|repeat|send|remove)$/);
+      if (ga) {
+        const id = Number(ga[1]);
+        if (ga[2] === 'update') ghosts.update(id, body);
+        if (ga[2] === 'type') await ghosts.editType(id, body.index === null || body.index === undefined ? null : Number(body.index), String(body.instruction ?? ''));
+        if (ga[2] === 'launch') ghosts.launch(id);
+        if (ga[2] === 'cancel') ghosts.cancel(id);
+        if (ga[2] === 'retry') ghosts.retry(id);
+        if (ga[2] === 'report') ghosts.reaggregate(id);
+        if (ga[2] === 'repeat') return send(201, ghosts.rerun(id));
+        if (ga[2] === 'send') ghosts.send(id, body.action === 'all' ? 'all' : Number(body.action));
+        if (ga[2] === 'remove') {
+          ghosts.remove(id);
+          return send(200, ghosts.list());
+        }
+        return send(200, ghosts.view(id));
+      }
+      // Acciones: «Ejecutar» one, or cancel one going or waiting.
+      const ax = path.match(/^\/api\/actions\/([a-z0-9-]+)\/run$/);
+      if (ax) return send(201, actions.start(ax[1], body.inputs ?? {}));
+      const ac = path.match(/^\/api\/action-runs\/(\d+)\/cancel$/);
+      if (ac) {
+        actions.cancel(Number(ac[1]));
+        return send(200, actions.get(Number(ac[1])));
+      }
+      // «Cosas que revisar»: «Descartar» one.
+      if (path === '/api/alerts/dismiss') {
+        bus.dismissAlert(text(body.key));
+        changed();
+        return send(200, { alerts: bus.alerts() });
+      }
+      // One of the options an agent gave in a task's chat.
+      const tc = path.match(/^\/api\/tasks\/(\d+)\/choose$/);
+      if (tc) {
+        const t = bus.chooseTaskOption({ taskId: Number(tc[1]), messageId: Number(body.messageId), option: text(body.option) });
+        if (t.chatAgent) chat.poke();
+        changed();
+        return send(200, taskList());
+      }
       const ta = path.match(/^\/api\/tasks\/(\d+)\/(done|cant|ask|dismiss|handover)$/);
       if (ta) {
         const taskId = Number(ta[1]);
@@ -745,10 +1029,24 @@ function openProject(
         if (ta[2] === 'ask') bus.askAboutTask({ taskId, body: msg });
         else if (ta[2] === 'dismiss') bus.dismissTask({ taskId, body: msg });
         else bus.resolveTask({ taskId, outcome: ta[2] as 'done' | 'cant', body: msg, form: body.form });
-        if (bus.task(taskId).ticketId === null) chat.poke();
+        // The Chat hears it: its own tasks, and orphans (their ticket closed or their agent is gone).
+        if (bus.task(taskId).chatAgent) chat.poke();
         changed();
         tick();
         return send(200, taskList());
+      }
+      // «Revisión»: a closed ticket goes back to the planner, as a new Chat conversation («Revisa #N»).
+      const rv = path.match(/^\/api\/tickets\/(\d+)\/review$/);
+      if (rv) {
+        const ticketId = Number(rv[1]);
+        const t = bus.ticket(ticketId);
+        if (t.status !== 'done') throw new BusError(`el ticket #${t.id} no está cerrado: aún no hay nada que revisar`);
+        if (!chat.agent()) throw new BusError('este proyecto no tiene Chat (ningún planificador)');
+        const note = text(body.body).trim();
+        const c = chat.start(`Revisa #${t.id}${note ? `\n\n${note}` : ''}`, `Revisa #${t.id}: ${t.title}`);
+        bus.noteReview(ticketId, c.id, note);
+        changed();
+        return send(200, { ...detail(ticketId), review: c.id });
       }
       const m = path.match(/^\/api\/tickets\/(\d+)\/(answer|comment|close|reopen)$/);
       if (m) {
@@ -775,6 +1073,9 @@ function openProject(
 
   return {
     id: project.id,
+    root: config.root,
+    /** For checking what goes into a brain (webguard's reviewer runs with a project's claude). */
+    review: (url: string, text: string) => reviewPage(bus, config, url, text),
     get name() {
       return project.name;
     },
@@ -782,13 +1083,15 @@ function openProject(
     touch: changed,
     handle,
     overview: () => overview(),
+    /** Its token usage, for the Uso de la IA of every project (/api/usage at the root). */
+    usageRows: () => bus.usageStore.rows(),
     quota: () => bus.quota(),
     summary: (): ProjectSummary => ({
       id: project.id,
       name: project.name,
       waiting: bus.tickets({ status: 'waiting', archived: false }).length,
       tasks: bus.taskCounts().open,
-      running: dispatcher.runningRuns().length + chat.running().length + advisors.running().length,
+      running: dispatcher.runningRuns().length + chat.running().length + advisors.running().length + actions.running(),
     }),
     start() {
       if (!opts.dispatch) return;
@@ -799,13 +1102,14 @@ function openProject(
       advisors.resume();
     },
     /** How many runs are going: Foreman waits for them before it restarts. */
-    busy: () => dispatcher.runningRuns().length + chat.running().length + advisors.running().length + machines.busy(),
+    busy: () => dispatcher.runningRuns().length + chat.running().length + advisors.running().length + machines.busy() + actions.running(),
     /** Foreman is about to restart: nothing new starts. Released: what was held goes on. */
     hold(on: boolean) {
-      dispatcher.hold = chat.hold = advisors.hold = on;
+      dispatcher.hold = chat.hold = advisors.hold = actions.hold = on;
       if (!on) {
         chat.poke();
         advisors.resume();
+        actions.pump();
       }
       changed();
     },
@@ -814,6 +1118,8 @@ function openProject(
       dispatcher.stop();
       chat.stop();
       advisors.stop();
+      actions.stop();
+      ghosts.stop();
       machines.stop();
     },
   };
@@ -904,6 +1210,80 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
     return send(404, { error: 'no encontrado' });
   };
 
+  // Brains: the store is created with the first one; the reader goes through what is pending.
+  let brainStore: BrainStore | null = null;
+  const brains = (create = false): BrainStore | null => (brainStore ??= create ? new BrainStore() : BrainStore.existing());
+  let brainVersion = 0;
+  const reader = new BrainReader(
+    () => brains(),
+    (url, text) => (open[0] ? open[0].review(url, text) : Promise.resolve({ verdict: 'suspicious', fragment: null, reason: 'No hay ningún proyecto con el que revisarla.' })),
+    () => brainVersion++,
+  );
+  const pumpBrains = () => void reader.pump().catch((e) => console.error('foreman: cerebros:', e));
+  setInterval(pumpBrains, 60 * 60_000).unref();
+  setTimeout(pumpBrains, 5000).unref();
+  const projectOf = (id: unknown) => {
+    const p = open.find((x) => x.id === id);
+    if (!p) throw new BusError('no existe ese proyecto');
+    return p;
+  };
+  const brainView = (_store: BrainStore, b: Brain) => ({ ...b, mounts: open.filter((p) => b.mounts.includes(resolve(p.root))).map((p) => p.id) });
+  const handleBrains = async (req: IncomingMessage, path: string, send: Send) => {
+    const parts = path.split('/').slice(3).map(decodeURIComponent); // after /api/brains
+    if (req.method === 'GET') {
+      const store = brains();
+      if (!parts.length) return send(200, { brains: store ? store.list().map((b) => brainView(store, b)) : [], projects: open.map((p) => ({ id: p.id, name: p.name })), version: brainVersion });
+      if (!store) throw new BusError('no existe ese cerebro');
+      const b = store.get(parts[0]);
+      if (parts.length === 1) return send(200, { brain: brainView(store, b), sources: store.sources(b.id), projects: open.map((p) => ({ id: p.id, name: p.name })) });
+      if (parts[1] === 'sources' && parts[2]) {
+        const s = store.source(Number(parts[2]));
+        if (s.brainId !== b.id) throw new BusError('esa fuente no es de este cerebro');
+        return send(200, { source: s, text: store.text(s) });
+      }
+      return send(404, { error: 'no encontrado' });
+    }
+    if (req.method !== 'POST') return send(405, { error: 'método no permitido' });
+    if (!fromPanel(req)) return send(403, { error: 'falta la cabecera X-Foreman' });
+    const upload = parts[1] === 'sources' && parts.length === 2;
+    const body = await readJson(req, upload ? Math.ceil((BRAIN_LIMITS.uploadBytes * 4) / 3) + MAX_BODY : MAX_BODY);
+    const done = (status: number, out: unknown) => (brainVersion++, send(status, out));
+    if (!parts.length) {
+      const store = brains(true)!;
+      return done(201, brainView(store, store.create({ name: body.name, description: body.description })));
+    }
+    const store = brains();
+    if (!store) throw new BusError('no existe ese cerebro');
+    const b = store.get(parts[0]);
+    if (parts.length === 1) return done(200, brainView(store, store.update(b.id, { name: body.name, description: body.description })));
+    if (parts[1] === 'delete') return store.remove(b.id), done(200, { deleted: true });
+    if (parts[1] === 'mount') {
+      const p = projectOf(body.project);
+      body.on === false ? store.unmount(b.id, p.root) : store.mount(b.id, p.root);
+      return done(200, brainView(store, store.get(b.id)));
+    }
+    if (upload) {
+      const s =
+        body.kind === 'documento'
+          ? store.addDocument(b.id, { name: text(body.name), data: Buffer.from(text(body.data), 'base64') })
+          : store.addSource(b.id, { kind: text(body.kind), origin: text(body.origin), refresh: body.refresh });
+      pumpBrains();
+      return done(201, s);
+    }
+    if (parts[1] === 'sources' && parts[2]) {
+      const s = store.source(Number(parts[2]));
+      if (s.brainId !== b.id) throw new BusError('esa fuente no es de este cerebro');
+      const act = parts[3];
+      if (act === 'delete') store.removeSource(s.id);
+      else if (act === 'accept') store.accept(s.id);
+      else if (act === 'reread') store.reread(s.id), pumpBrains();
+      else if (act === 'refresh') store.setRefresh(s.id, text(body.refresh));
+      else return send(404, { error: 'no encontrado' });
+      return done(200, { ok: true });
+    }
+    return send(404, { error: 'no encontrado' });
+  };
+
   // The tab's icon: the logo of the top bar (panel/favicon.svg), and pictures of it for what can't read SVG.
   const ICONS: Record<string, string> = { '/favicon.svg': 'image/svg+xml', '/favicon.ico': 'image/x-icon', '/apple-touch-icon.png': 'image/png' };
   const server = createServer(async (req, res) => {
@@ -922,15 +1302,57 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
         if (path === '/' && !scoped && !open.length) return redirect('/new/');
         if (path === '/') return send(200, readFileSync(join(opts.panelDir, 'index.html')), 'text/html; charset=utf-8');
         if (path === '/app.js') return send(200, readFileSync(join(opts.panelDir, 'dist/app.js')), 'text/javascript; charset=utf-8');
-        if (path === '/style.css') return send(200, readFileSync(join(opts.panelDir, 'style.css')), 'text/css; charset=utf-8');
+        // The styles come with the bundle now (panel/src/styles/, into dist/app.css). index.html of a panel
+        // compiled before still asks for this one: empty, so the old file can go.
+        if (path === '/style.css') return send(200, '', 'text/css; charset=utf-8');
+        // The panel's typefaces (panel/fonts/, SIL Open Font License).
+        const font = path.match(/^\/fonts\/([a-z-]+\.woff2)$/);
+        if (font && existsSync(join(opts.panelDir, 'fonts', font[1]))) {
+          res.writeHead(200, { 'content-type': 'font/woff2', 'cache-control': 'public, max-age=604800', 'x-content-type-options': 'nosniff' });
+          return void res.end(readFileSync(join(opts.panelDir, 'fonts', font[1])));
+        }
         // The styles that come with the bundle (the console's terminal, xterm.js).
         if (path === '/app.css') return send(200, existsSync(join(opts.panelDir, 'dist/app.css')) ? readFileSync(join(opts.panelDir, 'dist/app.css')) : '', 'text/css; charset=utf-8');
         const icon = ICONS[path];
         if (icon) return send(200, readFileSync(join(opts.panelDir, path.slice(1))), icon);
       }
       // The screen with every project.
+      // Uso de la IA, of every project at once, and the prices it is worked out with.
+      if (!scoped && req.method === 'GET' && path === '/api/usage') {
+        const days = Math.min(Math.max(Number(url.searchParams.get('days')) || 90, 7), 730);
+        const dir = dirname(registryPath());
+        const prices = loadPrices(pricesPath(dir));
+        const per = open.map((p) => ({ id: p.id, name: p.name, rows: p.usageRows() }));
+        const own: UsageRow[] = globalUsage(dir).rows();
+        if (own.length) per.push({ id: '', name: 'Foreman', rows: own });
+        const all = per.flatMap((p) => p.rows).sort((a, b) => a.at.localeCompare(b.at));
+        const sum = summarize(all, prices, days);
+        const projects = per.map((p) => {
+          const s = summarize(p.rows, prices, days);
+          return { id: p.id, name: p.name, totals: s.totals, tokens: s.tokens.calls ? s.tokens : null, days: Object.fromEntries(s.days.map((d) => [d.date, d.usd])) };
+        });
+        return send(200, { ...sum, projects, prices });
+      }
+      if (!scoped && path === '/api/prices') {
+        const file = pricesPath(dirname(registryPath()));
+        if (req.method === 'GET') return send(200, loadPrices(file));
+        if (req.method === 'POST') {
+          if (!fromPanel(req)) return send(403, { error: 'falta la cabecera X-Foreman' });
+          const body = await readJson(req);
+          try {
+            return send(200, savePrices(file, (body.models ?? {}) as Record<string, unknown>));
+          } catch (e) {
+            return send(400, { error: (e as Error).message });
+          }
+        }
+      }
       if (!scoped && req.method === 'GET' && path === '/api/overview')
-        return send(200, { projects: open.map((p) => p.overview()), quota: open.map((p) => p.quota()).filter(Boolean).sort((a, b) => b!.at.localeCompare(a!.at))[0] ?? null });
+        return send(200, {
+          projects: open.map((p) => p.overview()),
+          brains: (brains()?.list() ?? []).map((b) => ({ id: b.id, name: b.name, sources: b.sources, ready: b.ready, held: b.held, mounts: open.filter((p) => b.mounts.includes(resolve(p.root))).map((p) => p.id) })),
+          quota: open.map((p) => p.quota()).filter(Boolean).sort((a, b) => b!.at.localeCompare(a!.at))[0] ?? null });
+      // Brains (Cerebros): global, mounted on projects.
+      if (!scoped && path.startsWith('/api/brains')) return await handleBrains(req, path, send);
       // Restart Foreman: once what runs finishes («drain»), right now («now»), or not after all («cancel»).
       if (req.method === 'POST' && path === '/api/restart') {
         if (!fromPanel(req)) return send(403, { error: 'falta la cabecera X-Foreman' });

@@ -14,6 +14,12 @@ Estado: **implementado el 2026-11-11**, fases 1 a 4. Cómo se usa, en la [guía]
 - **Modo por defecto.** Un operador nuevo empieza en «Pide permiso».
 - **tmux.** Si la VPS no lo tiene, se instala desde la ficha (§6).
 
+## Acceso (2026-11-11)
+
+Cómo entra Foreman en cada máquina (`machines.auth_method`, `auth_key`): lo que diga `~/.ssh/config`, la contraseña, la clave de Foreman o una de las claves de la persona en `~/.ssh`. Un cambio se prueba antes con un `ssh` aparte, sin el maestro (`ControlPath=none`) y, para las claves, con `PreferredAuthentications=publickey`, para que no cuente entrar con la contraseña. Solo se guarda si entra, y vale desde la próxima conexión. Desde la consola también se instala una clave en el `authorized_keys` y se retira la de Foreman. La frase de paso de una clave la contesta `bin/foreman-askpass` (`FOREMAN_SSH_PASSPHRASE`), distinta de la contraseña.
+
+Los demás agentes tienen además vetado `~/.ssh` (leer y editar) y `ssh-keygen`. En su prompt sale qué máquinas hay y quién es su operador (`machinesNote`), para que no pidan SSH a la persona.
+
 ## Los consejeros y las máquinas (2026-11-11)
 
 Los consejeros ven las máquinas sin ejecutar nada (`machines_list`, `machine_look`, `machine_log`). Si en la ficha de la máquina está marcado «Los consejeros pueden mirar» (`advisors_look`, apagado por defecto), lanzan con `machine_query` comandos que solo miran, por la conexión maestra y aparte de la consola del operador: sin terminal y sin escribir donde él trabaja. Cada consulta queda en `machine_commands` con `actor` = el consejero. Para cambiar algo, lo proponen al Chat (`propose_to_chat`), que se lo encarga al operador.

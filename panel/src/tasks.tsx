@@ -27,7 +27,7 @@ export function TasksView(props: { state: State; version: number; open: (id: num
     <>
       <main class={`tasks ${current ? 'has-side' : ''}`}>
         <p class="meta tasks-intro">
-          Lo que los agentes necesitan que hagas tú: iniciar sesión, ejecutar algo en tu máquina, pagar… Las decisiones siguen en el tablero, en «Esperando a ti».
+          Lo que los agentes necesitan que hagas tú: iniciar sesión, ejecutar algo en tu máquina, pagar… Las decisiones siguen en el tablero, en «Te espera».
         </p>
         {open.length === 0 && <p class="empty">No tienes tareas pendientes. Cuando un agente necesite que hagas algo, te aparecerá aquí.</p>}
         {open.length > 0 && <ul class="item-list">{open.map(row)}</ul>}
@@ -81,6 +81,11 @@ function TaskRow(props: { task: HumanTask; active: boolean; onClick: () => void 
             <span class={`badge ${t.status === 'cant' ? 'warn' : ''}`}>{STATUS[t.status]}</span>
           )}
           {t.asking && <span class="badge running">Te va a responder</span>}
+          {t.status === 'open' && t.orphan && (
+            <span class="badge warn" title="Lo que hagas con ella se lo cuenta Foreman al Chat">
+              {t.orphan === 'closed' ? `Su ticket #${t.ticketId} está cerrado` : 'Su agente ya no existe'}
+            </span>
+          )}
           <Chip id={t.agent} />
           <span class="meta">
             <Origin task={t} /> · {ago(t.createdAt)}
@@ -98,6 +103,18 @@ function TaskDetail(props: { task: HumanTask; chatAgent: string | null; onChange
   const [error, setError] = useState('');
   useEffect(() => (setDraft(''), setError('')), [t.id]);
   const isOpen = t.status === 'open';
+  /** One of the options an agent gave in the task's chat: it goes back as the person's answer. */
+  const choose = async (messageId: number, option: string) => {
+    setBusy(true);
+    setError('');
+    try {
+      props.onChange(await api<HumanTask[]>(`/api/tasks/${t.id}/choose`, { messageId, option }));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
   const form = useForm(t.form, t.id);
   const act = async (action: 'done' | 'cant' | 'ask' | 'dismiss' | 'handover') => {
     setBusy(true);
@@ -121,6 +138,12 @@ function TaskDetail(props: { task: HumanTask; chatAgent: string | null; onChange
 
   return (
     <div class="task-detail">
+      {isOpen && t.orphan && (
+        <p class="task-orphan">
+          {t.orphan === 'closed' ? `Su ticket #${t.ticketId} ya está cerrado` : `Su agente, «${t.ticketOwner}», ya no existe`}: lo que hagas con ella (hacerla, decir que no
+          puedes o preguntar) se lo cuenta Foreman a {props.chatAgent ? name(props.chatAgent) : 'el Chat'}, en una conversación nueva. Si ya no hace falta, descártala.
+        </p>
+      )}
       <div class="tags">
         {isOpen ? (
           t.ticketId === null ? (
@@ -254,6 +277,21 @@ function TaskDetail(props: { task: HumanTask; chatAgent: string | null; onChange
                 <span class="meta">{ago(m.createdAt)}</span>
               </div>
               <Markdown text={m.body} />
+              {!!m.options?.length && (
+                <div class="msg-options" role="group" aria-label="Opciones">
+                  {m.options.map((o) =>
+                    m.chosen ? (
+                      <span key={o} class={`badge ${o === m.chosen ? 'chosen' : 'faded'}`}>
+                        {o === m.chosen ? `✓ ${o}` : o}
+                      </span>
+                    ) : (
+                      <button key={o} disabled={!isOpen || busy} onClick={() => choose(m.id, o)}>
+                        {o}
+                      </button>
+                    ),
+                  )}
+                </div>
+              )}
             </li>
           ))}
         </ul>

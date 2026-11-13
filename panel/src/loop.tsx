@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { Markdown } from './markdown.tsx';
-import { api, Chip, STATUS_LABEL, type Loop, type LoopData, type LoopTicket, type LoopTurn, type State } from './shared.tsx';
+import { api, Chip, STATUS_LABEL, type Loop, type LoopData, type LoopMeasure, type LoopMetric, type LoopTicket, type LoopTurn, type State } from './shared.tsx';
 
 const STATUS: Record<Loop['status'], string> = { active: 'En marcha', paused: 'En pausa', done: 'Terminado', stopped: 'Parado' };
 const DECISION = { work: 'Trabajar', wait: 'Esperar', done: 'Encargo cumplido' } as const;
@@ -78,9 +78,18 @@ export function LoopView(props: { state: State; version: number; open: (id: numb
             )
           )}
           <Budget data={data} loop={loop} />
+          {loop.metric && <MetricView metric={loop.metric} measures={data.measures ?? []} />}
           <dl class="loop-terms">
             <dt>Cumplido cuando</dt>
-            <dd>{loop.doneWhen ? <Markdown text={loop.doneWhen} /> : <span class="meta">lo juzga {agent}</span>}</dd>
+            <dd>
+              {loop.doneWhen ? (
+                <Markdown text={loop.doneWhen} />
+              ) : loop.metric ? (
+                <span class="meta">al llegar a la meta: Foreman lo ve solo y lo da por terminado</span>
+              ) : (
+                <span class="meta">lo juzga {agent}</span>
+              )}
+            </dd>
             <dt>Límites</dt>
             <dd>{loop.limits ? <Markdown text={loop.limits} /> : <span class="meta">ninguno aparte de no desplegar</span>}</dd>
             <dt>Por turno</dt>
@@ -122,6 +131,56 @@ export function LoopView(props: { state: State; version: number; open: (id: numb
         </>
       )}
     </main>
+  );
+}
+
+const show = (v: number, unit: string) => `${String(Math.round(v * 1000) / 1000).replace('.', ',')}${unit ? ` ${unit}` : ''}`;
+
+/** The goal as a number: where it is, the target, and how it has moved (oldest to newest). */
+function MetricView(props: { metric: LoopMetric; measures: LoopMeasure[] }) {
+  const m = props.metric;
+  const ok = props.measures.filter((x) => x.ok && x.value !== null).reverse();
+  const last = props.measures[0];
+  const goal = `${m.better === 'lower' ? '≤' : '≥'} ${show(m.target, m.unit)}`;
+  const values = [...ok.map((x) => x.value!), m.target];
+  const lo = Math.min(...values);
+  const hi = Math.max(...values);
+  const W = 240;
+  const H = 44;
+  const y = (v: number) => (hi === lo ? H / 2 : H - 4 - ((v - lo) / (hi - lo)) * (H - 8));
+  const x = (i: number) => (ok.length < 2 ? W / 2 : 4 + (i * (W - 8)) / (ok.length - 1));
+  const reachedNow = last?.ok && last.value !== null && (m.better === 'lower' ? last.value <= m.target : last.value >= m.target);
+  return (
+    <div class="loop-metric">
+      <div>
+        <span class="meta">{m.name}</span>
+        <strong class={`loop-metric-value ${reachedNow ? 'is-reached' : ''}`}>{last?.ok && last.value !== null ? show(last.value, m.unit) : '—'}</strong>
+        <span class="meta">meta {goal}</span>
+      </div>
+      {ok.length > 1 && (
+        <svg class="loop-spark" viewBox={`0 0 ${W} ${H}`} width={W} height={H} role="img" aria-label={`Evolución de ${m.name}: ${ok.map((o) => show(o.value!, m.unit)).join(', ')}`}>
+          <line x1="0" x2={W} y1={y(m.target)} y2={y(m.target)} class="loop-spark-target" />
+          <polyline points={ok.map((o, i) => `${x(i)},${y(o.value!)}`).join(' ')} class="loop-spark-line" />
+          {ok.map((o, i) => (
+            <circle key={o.id} cx={x(i)} cy={y(o.value!)} r={i === ok.length - 1 ? 3 : 2} class="loop-spark-dot">
+              <title>
+                {when(o.at)}: {show(o.value!, m.unit)}
+              </title>
+            </circle>
+          ))}
+        </svg>
+      )}
+      <p class="meta">
+        <code>{m.command}</code>
+        {last ? <> · medido {when(last.at)}</> : ' · se mide antes del próximo turno'}
+      </p>
+      {last && !last.ok && (
+        <details class="loop-metric-error">
+          <summary class="error">La última medida ha fallado</summary>
+          <pre class="check-output">{last.output || '(sin salida)'}</pre>
+        </details>
+      )}
+    </div>
   );
 }
 
@@ -207,6 +266,10 @@ function LoopForm(props: { loop: Loop | null; onSaved: (d: LoopData) => void; on
   const [endsOn, setEndsOn] = useState(l?.endsOn ?? '');
   const [fiveHourPercent, setFive] = useState(l?.fiveHourPercent ?? 60);
   const [ticketsPerTurn, setPerTurn] = useState(l?.ticketsPerTurn ?? 3);
+  const [measured, setMeasured] = useState(!!l?.metric);
+  const [metric, setMetric] = useState<LoopMetric>(l?.metric ?? { name: '', command: '', target: 0, better: 'lower', unit: '' });
+  const [target, setTarget] = useState(l?.metric ? String(l.metric.target).replace('.', ',') : '');
+  const setM = (patch: Partial<LoopMetric>) => setMetric((m) => ({ ...m, ...patch }));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -215,7 +278,7 @@ function LoopForm(props: { loop: Loop | null; onSaved: (d: LoopData) => void; on
     setBusy(true);
     setError('');
     try {
-      await api('/api/loop', { goal, doneWhen, limits, endsOn: endsOn || null, fiveHourPercent, ticketsPerTurn });
+      await api('/api/loop', { goal, doneWhen, limits, endsOn: endsOn || null, fiveHourPercent, ticketsPerTurn, metric: measured ? { ...metric, target } : null });
       props.onSaved(await api<LoopData>('/api/loop'));
     } catch (err) {
       setError((err as Error).message);
@@ -249,6 +312,44 @@ function LoopForm(props: { loop: Loop | null; onSaved: (d: LoopData) => void; on
         </span>
         <textarea rows={2} value={limits} placeholder="No toques la facturación. Pregúntame antes de cambiar el diseño del panel." onInput={(e) => setLimits(e.currentTarget.value)} />
       </label>
+      <fieldset class="loop-metric-form">
+        <label class="check">
+          <input type="checkbox" checked={measured} onChange={(e) => setMeasured(e.currentTarget.checked)} /> Con un objetivo medible
+        </label>
+        <p class="meta">
+          Un comando que imprime un número (cuenta el último). Foreman lo pasa antes de cada turno, el planificador ve cómo va, y el loop termina solo al llegar a la
+          meta.
+        </p>
+        {measured && (
+          <>
+            <div class="loop-form-row">
+              <label>
+                Qué se mide
+                <input value={metric.name} placeholder="Tiempo de carga" onInput={(e) => setM({ name: e.currentTarget.value })} />
+              </label>
+              <label>
+                Hay que
+                <select value={metric.better} onChange={(e) => setM({ better: e.currentTarget.value as LoopMetric['better'] })}>
+                  <option value="lower">bajarlo hasta</option>
+                  <option value="higher">subirlo hasta</option>
+                </select>
+              </label>
+              <label>
+                Meta
+                <span class="loop-input-unit">
+                  <input inputMode="decimal" value={target} placeholder="1" onInput={(e) => setTarget(e.currentTarget.value)} />
+                  <input class="loop-unit" value={metric.unit} placeholder="s" aria-label="Unidad" onInput={(e) => setM({ unit: e.currentTarget.value })} />
+                </span>
+              </label>
+            </div>
+            <label>
+              Comando
+              <input class="mono" value={metric.command} placeholder="npm run -s bench:carga" onInput={(e) => setM({ command: e.currentTarget.value })} />
+              <span class="meta">Se ejecuta con bash en la raíz del proyecto, con 5 minutos como mucho.</span>
+            </label>
+          </>
+        )}
+      </fieldset>
       <div class="loop-form-row">
         <label>
           Tope de la ventana de 5 h
@@ -273,7 +374,7 @@ function LoopForm(props: { loop: Loop | null; onSaved: (d: LoopData) => void; on
       </p>
       {error && <p class="error">{error}</p>}
       <div class="actions">
-        <button class="primary" disabled={busy || !goal.trim()}>
+        <button class="primary" disabled={busy || !goal.trim() || (measured && (!metric.command.trim() || !target.trim()))}>
           {l ? 'Guardar y activar' : 'Activar el loop'}
         </button>
         {props.onCancel && (

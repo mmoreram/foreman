@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { basename, join, relative, sep } from 'node:path';
 import { BusError } from './bus.ts';
 import { agentMcpServers, configFrom, LEGACY_CONFIG_FILE, type Config, type McpServer } from './config.ts';
+import { CATALOG } from './catalog.ts';
 
 /** Where an MCP server is set: for the whole project (`defaults`) or for one agent (its id). */
 export type McpScope = 'defaults' | string;
@@ -168,4 +169,139 @@ export function testMcpServer(server: McpServer, cwd: string, timeoutMs = 20_000
     });
     send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'foreman', version: '0.1.0' } } });
   });
+}
+
+// ── The crew's agents, from the panel ───────────────────────────────────────────────────────────
+
+/** What the panel edits of an agent: as written in the config file (not with the defaults filled). */
+export type AgentForm = { id: string; name: string; description: string; prompt: string; color: string | null; owns: string[]; canMessage: string[]; cwd: string | null; browser: boolean; lan: boolean; catalog: string | null; model: string | null };
+export const AGENT_LIMITS = { name: 40, description: 600, prompt: 20000, owns: 100, path: 300 };
+const HEX = /^#[0-9a-f]{6}$/i;
+
+function editableConfig(configPath: string): any {
+  if (basename(configPath) === LEGACY_CONFIG_FILE)
+    throw new BusError(`este proyecto usa ${LEGACY_CONFIG_FILE}, de antes de Foreman: su configuración no se cambia desde el panel`);
+  if (!existsSync(configPath)) throw new BusError(`no encuentro ${configPath}`);
+  return JSON.parse(readFileSync(configPath, 'utf8'));
+}
+
+/** Checked as Foreman would load it, then written: the server picks it up by itself. */
+function writeChecked(configPath: string, raw: any) {
+  try {
+    configFrom(raw, configPath);
+  } catch (e) {
+    throw new BusError((e as Error).message);
+  }
+  writeFileSync(configPath, JSON.stringify(raw, null, 2) + '\n');
+}
+
+export function agentForm(configPath: string, id: string): AgentForm {
+  const raw = JSON.parse(readFileSync(configPath, 'utf8'));
+  const a = (raw.agents ?? []).find((x: any) => x.id === id);
+  if (!a) throw new BusError(`«${id}» no está en ${basename(configPath)}`);
+  return {
+    id: a.id, name: a.name ?? '', description: a.description ?? '', prompt: a.prompt ?? '', color: a.color ?? null,
+    owns: a.owns ?? [], canMessage: a.canMessage ?? ['*'], cwd: a.cwd ?? null,
+    browser: !!a.browser, lan: !!a.lan, catalog: a.catalog ?? null, model: a.model ?? null,
+  };
+}
+
+/** An id from a name: «Infraestructura y despliegue» → infraestructura-y-despliegue. */
+function agentSlug(name: string): string {
+  const s = name.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30);
+  return /^[a-z]/.test(s) ? s : `agente${s ? `-${s}` : ''}`;
+}
+
+/**
+ * Creates an agent (no id) or changes one, in the project's config file. Only what the panel edits
+ * changes: the rest of the agent (tools, permissions, MCP servers) stays as written. The id never
+ * changes, so its tickets keep their owner. `taken`: ids it can't have (advisors, operators…).
+ */
+export function saveAgent(configPath: string, input: Record<string, unknown>, taken: string[]): AgentForm {
+  const raw = editableConfig(configPath);
+  const text = (k: string) => (typeof input[k] === 'string' ? (input[k] as string).trim() : '');
+  const list = (k: string) =>
+    (Array.isArray(input[k]) ? (input[k] as unknown[]) : typeof input[k] === 'string' ? (input[k] as string).split('\n') : []).map((x) => String(x).trim()).filter(Boolean);
+  const name = text('name');
+  if (!name) throw new BusError('ponle un nombre');
+  if (name.length > AGENT_LIMITS.name) throw new BusError(`el nombre, como mucho ${AGENT_LIMITS.name} caracteres`);
+  const description = text('description');
+  if (!description) throw new BusError('escribe de qué se encarga: es lo que leen los demás para saber qué pedirle');
+  if (description.length > AGENT_LIMITS.description) throw new BusError(`la descripción, como mucho ${AGENT_LIMITS.description} caracteres`);
+  const prompt = text('prompt');
+  if (!prompt) throw new BusError('escribe su papel: quién es y cómo trabaja');
+  if (prompt.length > AGENT_LIMITS.prompt) throw new BusError(`el papel, como mucho ${AGENT_LIMITS.prompt} caracteres`);
+  const color = text('color');
+  if (color && !HEX.test(color)) throw new BusError('el color, como #3d6b8a');
+  const owns = [...new Set(list('owns'))];
+  if (owns.length > AGENT_LIMITS.owns) throw new BusError(`como mucho ${AGENT_LIMITS.owns} rutas`);
+  for (const o of owns) if (o.length > AGENT_LIMITS.path || /\s/.test(o) || o.startsWith('/') || o.split('/').includes('..')) throw new BusError(`«${o}»: una ruta del repo, relativa a la raíz, sin espacios ni «..»`);
+  const canMessage = list('canMessage');
+  raw.agents ??= [];
+  const ids = new Set<string>(raw.agents.map((a: any) => a.id));
+  for (const c of canMessage) if (c !== '*' && !ids.has(c)) throw new BusError(`puede pedir a «${c}», que no es un agente del proyecto`);
+  const id = text('id');
+  let agent: any;
+  if (id) {
+    agent = raw.agents.find((a: any) => a.id === id);
+    if (!agent) throw new BusError(`«${id}» no está en ${basename(configPath)}`);
+  } else {
+    const used = new Set([...ids, ...taken, 'human', 'system']);
+    const base = agentSlug(name);
+    let next = base;
+    for (let i = 2; used.has(next); i++) next = `${base}-${i}`;
+    agent = { id: next };
+    raw.agents.push(agent);
+  }
+  Object.assign(agent, { name, description, prompt });
+  if (color) agent.color = color;
+  else delete agent.color;
+  if (owns.length) agent.owns = owns;
+  else delete agent.owns;
+  if (!canMessage.length || (canMessage.length === 1 && canMessage[0] === '*')) delete agent.canMessage;
+  else agent.canMessage = canMessage;
+  // Foreman's browser: only when the form says so, so older panels leave it as it is.
+  if (typeof input.browser === 'boolean') {
+    if (input.browser) agent.browser = true;
+    else delete agent.browser;
+  }
+  // The local network (lan.ts), the same way.
+  if (typeof input.lan === 'boolean') {
+    if (input.lan) agent.lan = true;
+    else delete agent.lan;
+  }
+  writeChecked(configPath, raw);
+  return agentForm(configPath, agent.id);
+}
+
+/**
+ * Adds a role from Foreman's catalog (catalog.ts) to the project: a copy, with `catalog` saying
+ * where it came from. Its id is the catalog's if free.
+ */
+export function addFromCatalog(configPath: string, catalogId: string, taken: string[]): AgentForm {
+  const c = CATALOG.find((x) => x.id === catalogId);
+  if (!c) throw new BusError(`el catálogo no tiene «${catalogId}»`);
+  const raw = editableConfig(configPath);
+  raw.agents ??= [];
+  const used = new Set<string>([...raw.agents.map((a: any) => a.id), ...taken, 'human', 'system']);
+  let id = c.id;
+  for (let i = 2; used.has(id); i++) id = `${c.id}-${i}`;
+  raw.agents.push({ id, name: c.name, description: c.description, model: c.model, ...(c.browser ? { browser: true } : {}), catalog: c.id, prompt: c.prompt });
+  writeChecked(configPath, raw);
+  return agentForm(configPath, id);
+}
+
+/**
+ * Takes an agent out of the config file. Not one the project leans on (a planner, the deploy or
+ * docs agent), nor one with tickets still open: those would be left with nobody.
+ */
+export function removeAgent(configPath: string, id: string, openTickets: number) {
+  const raw = editableConfig(configPath);
+  if (!(raw.agents ?? []).some((a: any) => a.id === id)) throw new BusError(`«${id}» no está en ${basename(configPath)}`);
+  if ((raw.planners ?? []).includes(id)) throw new BusError(`«${id}» es planificador: quítalo antes de planners`);
+  for (const k of ['deployAgent', 'deployFixAgent', 'loopAgent', 'docsAgent']) if (raw[k] === id) throw new BusError(`«${id}» es el ${k} del proyecto: cámbialo antes`);
+  if (openTickets) throw new BusError(`«${id}» tiene ${openTickets} ticket${openTickets > 1 ? 's' : ''} abierto${openTickets > 1 ? 's' : ''}: ciérralos o pásaselos a otro antes`);
+  raw.agents = raw.agents.filter((a: any) => a.id !== id);
+  for (const a of raw.agents) if (Array.isArray(a.canMessage)) a.canMessage = a.canMessage.filter((c: string) => c !== id);
+  writeChecked(configPath, raw);
 }

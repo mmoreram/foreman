@@ -63,6 +63,84 @@ if (args.includes('foreman nuevo proyecto')) {
   process.exit(0);
 }
 
+// Fantasmas (ghosts.ts): every run answers with --json-schema. Preparing, the people, a type, a
+// ghost (it drives its browser over MCP) and the report, each picked by the run's --name.
+if (args.includes('--json-schema')) {
+  const name = flag('--name') ?? '';
+  const say = (structured) => {
+    console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-ghost', tools: [] }));
+    console.log(JSON.stringify({ type: 'result', is_error: false, result: 'ok', structured_output: structured }));
+    process.exit(0);
+  };
+  if (process.env.FAKE_CLAUDE_LOG)
+    appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ ghost: name, args, prompt, cwd: process.cwd(), env: { FOREMAN_GHOST_RUN: process.env.FOREMAN_GHOST_RUN ?? null } }) + '\n');
+  const type = (n, count, extra = {}) => ({
+    name: n, who: `Quien es ${n}`, wants: 'Comprar flores', knows: 'Poco', limits: 'Prisa', patterns: 'Escanea',
+    goals: [{ goal: 'Comprar un ramo', success: 'Ve «Pedido hecho»' }], count, device: 'desktop', network: 'normal', patience: 20, language: 'es-ES', model: 'haiku', ...extra,
+  });
+  if (name.includes('preparar')) {
+    if (prompt.includes('PREPARAR-MAL')) say(null);
+    say({
+      title: 'Tanda de prueba',
+      summary: 'Una floristería.',
+      pitch: 'Flores a domicilio.',
+      env: { url: 'http://127.0.0.1:{port}/', start: process.env.FAKE_GHOST_START ?? '', setup: '', allow: ['https://cdn.example.com/x', 'no-es-url'], notes: 'Aislada.', perGhost: false },
+      types: [type('Con prisa', 2, { device: 'mobile' }), type('Con calma', 1)],
+    });
+  }
+  if (name.includes('personas')) {
+    const n = Number(prompt.match(/Crea (\d+) personas/)?.[1] ?? 1);
+    say({ people: Array.from({ length: n }, (_, i) => ({ name: `Persona ${i + 1}`, age: 30 + i, bio: 'Vive en Madrid.', quirk: 'Lee poco.' })) });
+  }
+  if (name.includes('tipo')) say(type(prompt.match(/Cámbialo así: (.*)/)?.[1] ?? prompt.match(/descripción: (.*)/)?.[1] ?? 'Nuevo', 3));
+  if (name.includes('informe')) {
+    // A model that answers badly: what isn't an object is dropped, nothing breaks.
+    if (prompt.includes('INFORME-RARO')) say({ headline: 'Raro', report: 'x', findings: [null, 5, { title: 'Bien', kind: 'rarísimo', detail: 'd', runs: 'no', evidence: [null] }], actions: [null, { title: 'Una', findings: 'x' }] });
+    const runs = [...prompt.matchAll(/### Fantasma (\d+)/g)].map((m) => Number(m[1]));
+    say({
+      headline: `Probado por ${runs.length}`,
+      report: '## Informe\n\nTodo claro.',
+      findings: [
+        { title: 'El error no dice qué campo', kind: 'fallo', detail: 'Dato no válido.', runs: [...runs, 999], evidence: [{ run: runs[0], step: 3 }, { run: 999, step: 1 }] },
+        { title: 'Le gusta el color', kind: 'opinion', detail: 'Opina.', runs: [runs[0]], evidence: [] },
+      ],
+      actions: [
+        { title: 'Decir qué campo falla', why: 'A todos', findings: [0, 7], priority: 'alta', message: 'Que el error diga el campo.' },
+        { title: 'Revisar colores', why: 'Uno', findings: [1], priority: 'baja', message: 'Mirar los colores.' },
+      ],
+    });
+  }
+  if (process.env.FOREMAN_GHOST_RUN) {
+    // A ghost: looks, clicks the first link, notes something, and gives its verdict.
+    const servers = JSON.parse(flag('--mcp-config')).mcpServers;
+    const server = Object.values(servers)[0];
+    const mcp = spawn(server.command, server.args, { env: { ...process.env, ...server.env }, stdio: ['pipe', 'pipe', 'inherit'] });
+    let buf = '';
+    const waiting = new Map();
+    mcp.stdout.on('data', (d) => {
+      buf += d;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const msg = JSON.parse(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+        waiting.get(msg.id)?.(msg);
+      }
+    });
+    let id = 1;
+    const rpc = (method, params) => new Promise((resolve) => { const n = id++; waiting.set(n, resolve); mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: n, method, params }) + '\n'); });
+    const call = async (tool, a) => (await rpc('tools/call', { name: tool, arguments: a })).result;
+    await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake', version: '0' } });
+    const tools = (await rpc('tools/list', {})).result.tools.map((t) => t.name);
+    const seen = (await call('mirar', {})).content[0].text;
+    const link = seen.match(/\[(\d+)\] enlace/)?.[1];
+    if (link) await call('pulsar', { ref: Number(link) });
+    await call('anotar', { tipo: 'friccion', texto: 'No encuentro el precio' });
+    mcp.stdin.end();
+    say({ goals: [{ goal: 'Comprar un ramo', result: link ? 'logrado' : 'no', how: `Vi: ${seen.split('\n')[0]}` }], feeling: `Herramientas: ${tools.join(',')}`, opinions: ['Más color'] });
+  }
+  say(null);
+}
+
 // A one-off question (askClaude): no bus, one answer.
 if (!args.includes('--mcp-config')) {
   const windows = { five_hour: { utilization: 0.3, resetsAt: 1793238000, status: 'allowed' } };
@@ -83,6 +161,14 @@ if (AGENT?.startsWith('hang')) {
   console.log(JSON.stringify({ type: 'system', subtype: 'init', model: 'fake', session_id: `sess-hang-${TICKET}` }));
   setInterval(() => {}, 1000);
   await new Promise(() => {});
+}
+
+// An action (actions.ts): one step, and its answer. «lenta» in the prompt: it takes a while.
+if (process.env.FOREMAN_ACTION) {
+  if (prompt.includes('lenta')) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_CLAUDE_SLOW_MS ?? 4000)));
+  console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'git status' } }] } }));
+  console.log(JSON.stringify({ type: 'result', is_error: false, result: `Acción ${process.env.FOREMAN_ACTION} hecha. ${prompt.split('\n').pop()}` }));
+  process.exit(0);
 }
 
 // Foreman's server: «foreman», or «agent-bus» in a project with an agent-bus.json. Others it is given are left alone.

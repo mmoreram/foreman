@@ -1,12 +1,16 @@
+import { ChecksCard, LessonsCard } from './autonomy.tsx';
 import { AdvisorsSettings } from './advisors.tsx';
-import { useEffect, useState } from 'preact/hooks';
-import { api, Chip, type State } from './shared.tsx';
+import { BrainsCard } from './brains.tsx';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { api, Chip, SidePanel, useScrollLock, type State } from './shared.tsx';
 import { ButtonsSettings } from './buttons.tsx';
 import { MachinesSettings } from './machines.tsx';
 
 type ServerLine = { name: string; kind: 'stdio' | 'http' | 'sse'; target: string; env: string[] };
 type Known = ServerLine & { from: string };
 type Settings = {
+  /** The project's checks (src/checks.ts), as its config file has them. */
+  checks?: { name: string; run: string; timeout: number; agents?: string[]; paths?: string[] }[];
   configPath: string;
   configFile: string;
   editable: boolean;
@@ -16,59 +20,150 @@ type Settings = {
 };
 type TestResult = { ok: true; tools: string[] } | { ok: false; error: string };
 
-/** The project's settings, starting with the MCP servers its agents get besides Foreman's. */
-export function SettingsView(props: { state: State; version: number; panel?: preact.ComponentChildren }) {
+/** The sections of the settings window, grouped as its menu shows them. */
+export const SETTINGS_SECTIONS: [string, [string, string][]][] = [
+  ['Proyecto', [['proyecto', 'Proyecto'], ['panel', 'Panel y funcionamiento'], ['reiniciar', 'Reiniciar Foreman']]],
+  ['Equipo', [['consejeros', 'Consejeros'], ['maquinas', 'Máquinas'], ['mcp', 'Servidores MCP'], ['cerebros', 'Cerebros montados']]],
+  ['Calidad', [['comprobaciones', 'Comprobaciones'], ['lecciones', 'Lecciones']]],
+  ['Atajos', [['comandos', 'Comandos']]],
+];
+const SECTION_IDS = SETTINGS_SECTIONS.flatMap(([, items]) => items.map(([id]) => id));
+
+/**
+ * The project's settings: a window floating over whatever view was open, with the section in the
+ * middle and the menu of sections on the right. Like the config side panels, only × or Esc close it.
+ */
+export function SettingsView(props: { state: State; version: number; section?: string | null; close: () => void; panel?: preact.ComponentChildren }) {
   const [data, setData] = useState<Settings | null>(null);
   const [error, setError] = useState('');
+  const section = props.section && SECTION_IDS.includes(props.section) ? props.section : 'proyecto';
   useEffect(() => {
     api<Settings>('/api/settings').then(setData, (e) => setError((e as Error).message));
   }, [props.version]);
-  if (!data) return <main class="settings"><p class="meta">{error || 'Cargando…'}</p></main>;
-  const p = data.project;
+  useScrollLock(true);
+  useEffect(() => {
+    const esc = (e: KeyboardEvent) => {
+      // A side panel or a ticket opened from here closes first.
+      if (e.key !== 'Escape' || document.querySelector('aside.side-panel, aside.detail')) return;
+      props.close();
+    };
+    document.addEventListener('keydown', esc);
+    return () => document.removeEventListener('keydown', esc);
+  }, [props.close]);
+  const body = useRef<HTMLDivElement>(null);
+  const nav = useRef<HTMLElement>(null);
+  useEffect(() => {
+    body.current?.scrollTo(0, 0);
+    // On a phone the menu is one row that scrolls sideways: the section open stays in sight.
+    nav.current?.querySelector('a.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [section]);
 
   return (
-    <main class="settings">
-      {props.panel}
-      <section class="settings-card">
-        <h2>Proyecto</h2>
-        <dl class="settings-terms">
-          <dt>Nombre</dt>
-          <dd>
-            <ProjectName name={props.state.project.name} configFile={data.configFile} />
-          </dd>
-          <dt>Carpeta</dt>
-          <dd>
-            <code>{p.root}</code>
-          </dd>
-          <dt>Configuración</dt>
-          <dd>
-            <code>{data.configFile}</code>
-            {!data.editable && <span class="meta"> · de antes de Foreman: aquí solo se puede ver, se cambia a mano</span>}
-          </dd>
-          <dt>Planificadores</dt>
-          <dd>{p.planners.length ? p.planners.map((id) => <Chip id={id} key={id} />) : <span class="meta">ninguno</span>}</dd>
-          <dt>Zona horaria</dt>
-          <dd>{p.timezone}</dd>
-          <dt>Guía</dt>
-          <dd>{p.guide ? <code>{p.guide}</code> : <span class="meta">sin guía</span>}</dd>
-          <dt>Especificaciones</dt>
-          <dd>{p.specs.length ? p.specs.map((s) => <code key={s}>{s} </code>) : <span class="meta">ninguna carpeta</span>}</dd>
-          <dt>TODO</dt>
-          <dd>
-            <code>{p.todoFile}</code>
-          </dd>
-        </dl>
-        <p class="meta">
-          La forma de decidir de cada agente está en la pestaña Agentes. Lo demás se cambia en <code>{data.configFile}</code>: Foreman lo
-          relee solo.
-        </p>
-      </section>
-      <RestartSettings state={props.state} />
-      <AdvisorsSettings state={props.state} />
-      <MachinesSettings state={props.state} />
-      <ButtonsSettings state={props.state} />
-      <McpSettings data={data} onChange={setData} />
-    </main>
+    <>
+      <div class="settings-backdrop" aria-hidden="true" />
+      <div class="settings-window" role="dialog" aria-modal="true" aria-label="Configuración">
+        <div class="settings-window-head">
+          <h2>
+            Configuración <span class="meta">· {props.state.project.name}</span>
+          </h2>
+          <button onClick={props.close} aria-label="Cerrar">
+            ×
+          </button>
+        </div>
+        <div class="settings-window-body">
+          <div class="settings-content" ref={body}>
+            {!data ? <p class="meta">{error || 'Cargando…'}</p> : <SettingsSection {...props} section={section} data={data} setData={setData} />}
+          </div>
+          <nav class="settings-nav" aria-label="Secciones" ref={nav}>
+            {SETTINGS_SECTIONS.map(([group, items]) => (
+              <div class="settings-nav-group" key={group}>
+                <span class="settings-nav-title">{group}</span>
+                {items.map(([id, label]) => (
+                  <a href={`#/settings/${id}`} class={id === section ? 'active' : ''} aria-current={id === section ? 'page' : undefined} key={id}>
+                    {label}
+                  </a>
+                ))}
+              </div>
+            ))}
+          </nav>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function SettingsSection(props: { section: string; data: Settings; setData: (s: Settings) => void; state: State; version: number; panel?: preact.ComponentChildren }) {
+  const { data, state } = props;
+  const p = data.project;
+  switch (props.section) {
+    case 'panel':
+      return <>{props.panel}</>;
+    case 'reiniciar':
+      return <RestartSettings state={state} />;
+    case 'consejeros':
+      return <AdvisorsSettings state={state} />;
+    case 'maquinas':
+      return <MachinesSettings state={state} />;
+    case 'mcp':
+      return <McpSettings data={data} onChange={props.setData} />;
+    case 'cerebros':
+      return (
+        <section class="settings-card">
+          <h2>Cerebros montados</h2>
+          <BrainsCard project={state.project.id} />
+        </section>
+      );
+    case 'comprobaciones':
+      return (
+        <section class="settings-card">
+          <h2>Comprobaciones</h2>
+          <ChecksCard checks={data.checks ?? []} configFile={data.configFile} />
+        </section>
+      );
+    case 'lecciones':
+      return (
+        <section class="settings-card">
+          <h2>Lecciones</h2>
+          <LessonsCard version={props.version} />
+        </section>
+      );
+    case 'comandos':
+      return <ButtonsSettings state={state} />;
+  }
+  return (
+    <section class="settings-card">
+      <h2>Proyecto</h2>
+      <dl class="settings-terms">
+        <dt>Nombre</dt>
+        <dd>
+          <ProjectName name={state.project.name} configFile={data.configFile} />
+        </dd>
+        <dt>Carpeta</dt>
+        <dd>
+          <code>{p.root}</code>
+        </dd>
+        <dt>Configuración</dt>
+        <dd>
+          <code>{data.configFile}</code>
+          {!data.editable && <span class="meta"> · de antes de Foreman: aquí solo se puede ver, se cambia a mano</span>}
+        </dd>
+        <dt>Planificadores</dt>
+        <dd>{p.planners.length ? p.planners.map((id) => <Chip id={id} key={id} />) : <span class="meta">ninguno</span>}</dd>
+        <dt>Zona horaria</dt>
+        <dd>{p.timezone}</dd>
+        <dt>Guía</dt>
+        <dd>{p.guide ? <code>{p.guide}</code> : <span class="meta">sin guía</span>}</dd>
+        <dt>Especificaciones</dt>
+        <dd>{p.specs.length ? p.specs.map((s) => <code key={s}>{s} </code>) : <span class="meta">ninguna carpeta</span>}</dd>
+        <dt>TODO</dt>
+        <dd>
+          <code>{p.todoFile}</code>
+        </dd>
+      </dl>
+      <p class="meta">
+        La forma de decidir de cada agente está en la pestaña Agentes. Lo demás se cambia en <code>{data.configFile}</code>: Foreman lo relee solo.
+      </p>
+    </section>
   );
 }
 
@@ -296,13 +391,16 @@ function AddServer(props: {
   const [env, setEnv] = useState('');
   const [url, setUrl] = useState('');
   const server = () => (remote ? { url } : { command, args: args.split(/\s+/).filter(Boolean), env });
-  if (!open)
-    return (
-      <button class="mcp-add-open" onClick={() => setOpen(true)}>
-        ＋ Añadir otro a mano
-      </button>
-    );
+  const opener = (
+    <button class="mcp-add-open" onClick={() => setOpen(true)}>
+      ＋ Añadir otro a mano
+    </button>
+  );
+  if (!open) return opener;
   return (
+    <>
+    {opener}
+    <SidePanel config title="Añadir un servidor MCP" close={() => setOpen(false)}>
     <form
       class="mcp-add"
       onSubmit={async (e) => {
@@ -310,7 +408,6 @@ function AddServer(props: {
         if (await props.onSave({ scope, name, server: server() })) setOpen(false);
       }}
     >
-      <h3>Añadir un servidor</h3>
       <div class="mcp-add-row">
         <label>
           Para
@@ -368,6 +465,8 @@ function AddServer(props: {
         </button>
       </div>
     </form>
+    </SidePanel>
+    </>
   );
 }
 

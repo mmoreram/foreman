@@ -1,66 +1,63 @@
+import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { api, Chip, duration, useDropdown, type PanelButton, type State } from './shared.tsx';
+import { ago, api, Chip, duration, type PanelButton, type State } from './shared.tsx';
 
 /**
  * Commands a planner put on the top bar (set_button), each running one command on this machine,
- * all under one «Comandos ▾» so they don't crowd the bar. One still to approve shows dashed and
- * opens what it would run; an approved one runs on click. The button itself says when one is
- * running, failed last time, or waits for your review.
+ * all under one «Comandos» so they don't crowd the bar. They open in a window in the middle of the
+ * screen: each with what it does, the exact command, how it went last time and its button. One
+ * still to approve opens what it would run. The button on the bar says when one is running,
+ * failed last time, or waits for your review.
  */
 export function BarButtons(props: { state: State }) {
   const buttons = props.state.buttons ?? [];
-  const menu = useDropdown('.commands-menu, .commands-button', 320);
+  const [open, setOpen] = useState(false);
   const [reviewing, setReviewing] = useState<string | null>(null);
-  const [shown, setShown] = useState<{ id: string; left: number; top: number } | null>(null);
-  const [error, setError] = useState('');
-  // Runs pressed from this tab: their result opens when they finish.
+  // A run that finished with the window closed: its result, as a note in the corner.
+  const [toast, setToast] = useState<string | null>(null);
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  // Runs pressed from this tab: their result shows when they finish.
   const pressed = useRef(new Map<string, string>());
+  const openRef = useRef(open);
+  openRef.current = open;
 
-  const show = (id: string) => {
-    const r = menu.button.current?.getBoundingClientRect();
-    if (r) setShown({ id, left: Math.max(8, Math.min(r.left, window.innerWidth - 428)), top: r.bottom + 6 });
-  };
   useEffect(() => {
     for (const b of buttons) {
       const at = pressed.current.get(b.id);
       if (at && b.lastRun?.startedAt === at && b.lastRun.finishedAt) {
         pressed.current.delete(b.id);
-        show(b.id);
+        if (!openRef.current) setToast(b.id);
       }
     }
   }, [buttons]);
   // A good result goes away by itself; a failure stays until it's closed.
-  const current = shown && buttons.find((b) => b.id === shown.id);
+  const current = toast ? buttons.find((b) => b.id === toast) : null;
   useEffect(() => {
     if (!current?.lastRun?.ok) return;
-    const t = setTimeout(() => setShown(null), 6000);
+    const t = setTimeout(() => setToast(null), 6000);
     return () => clearTimeout(t);
   }, [current?.lastRun?.finishedAt]);
   useEffect(() => {
-    if (!shown) return;
-    const close = (e: MouseEvent) => !(e.target as Element).closest?.('.bar-result, .commands-button, .commands-menu') && setShown(null);
-    const esc = (e: KeyboardEvent) => e.key === 'Escape' && setShown(null);
-    document.addEventListener('mousedown', close);
+    if (!open) return;
+    const esc = (e: KeyboardEvent) => e.key === 'Escape' && !reviewing && setOpen(false);
+    const away = () => setOpen(false);
     document.addEventListener('keydown', esc);
-    return () => {
-      document.removeEventListener('mousedown', close);
-      document.removeEventListener('keydown', esc);
-    };
-  }, [shown?.id]);
+    addEventListener('hashchange', away);
+    return () => (document.removeEventListener('keydown', esc), removeEventListener('hashchange', away));
+  }, [open, reviewing]);
 
   if (!buttons.length) return null;
 
   const press = async (b: PanelButton) => {
     if (b.confirm && !confirm(`¿${b.label}?\n\n${b.help}`)) return;
-    setError('');
-    setShown(null);
+    setErrors((e) => ({ ...e, [b.id]: '' }));
+    setToast(null);
     try {
       const after = await api<PanelButton[]>(`/api/buttons/${b.id}/run`, {});
       const run = after.find((x) => x.id === b.id)?.lastRun;
       if (run) pressed.current.set(b.id, run.startedAt);
     } catch (e) {
-      setError(`${b.label}: ${(e as Error).message}`);
-      show(b.id);
+      setErrors((x) => ({ ...x, [b.id]: (e as Error).message }));
     }
   };
 
@@ -78,71 +75,94 @@ export function BarButtons(props: { state: State }) {
   return (
     <>
       <button
-        ref={menu.button}
-        class={`commands-button ${failed || error ? 'failed' : ''}`}
-        aria-expanded={menu.open}
-        aria-haspopup="menu"
+        class={`commands-button ${failed ? 'failed' : ''}`}
+        aria-expanded={open}
+        aria-haspopup="dialog"
         title={`Comandos del proyecto, los pone un planificador.${summary.length ? `\n${summary.join('\n')}` : ''}`}
-        onClick={menu.toggle}
+        onClick={() => setOpen(!open)}
       >
         {running.length ? <span class="spinner" aria-label="un comando en marcha" /> : <PromptIcon />}
         <span class="commands-label">Comandos</span>
-        {(failed || error) && !running.length ? (
+        {failed && !running.length ? (
           <span class="bar-button-fail" aria-label="alguno falló la última vez">
             !
           </span>
         ) : proposed ? (
           <span class="dot" aria-label="alguno por revisar" />
         ) : null}
-        <span aria-hidden="true">▾</span>
       </button>
-      {menu.open && (
-        <div class="more-menu commands-menu" role="menu" style={menu.style}>
-          {buttons.map((b) => {
-            const on = isRunning(b);
-            const bad = !on && isFailed(b);
-            return (
-              <button
-                role="menuitem"
-                class={`command ${b.status === 'proposed' ? 'proposed' : ''} ${bad ? 'failed' : ''}`}
-                key={b.id}
-                disabled={on}
-                onClick={() => {
-                  menu.setOpen(false);
-                  if (b.status === 'proposed') setReviewing(b.id);
-                  else if (bad && shown?.id !== b.id) show(b.id);
-                  else press(b);
-                }}
-                title={b.status === 'proposed' ? `Propuesto por ${b.by}: revísalo antes de usarlo.` : `$ ${b.command}`}
-              >
-                <span class="command-name">
-                  {on && <span class="spinner" aria-hidden="true" />}
-                  {b.label}
-                  {b.status === 'proposed' && <span class="bar-button-note">revisar</span>}
-                  {bad && <span class="bar-button-note fail">falló: ver por qué</span>}
-                  {on && <span class="bar-button-note">en marcha · {duration(b.lastRun!.startedAt, null)}</span>}
-                </span>
-                <span class="command-help">{b.help}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-      {error && shown && !current?.lastRun?.finishedAt && (
-        <div class="bar-result failed" role="status" style={{ left: `${shown.left}px`, top: `${shown.top}px` }}>
-          <div class="bar-result-head">
-            <strong>✗ {error}</strong>
-            <button class="link" onClick={() => (setError(''), setShown(null))} aria-label="Cerrar">
-              ×
-            </button>
-          </div>
-        </div>
-      )}
-      {current?.lastRun?.finishedAt && shown && (
-        <ButtonResult button={current} at={shown} close={() => setShown(null)} again={() => press(current)} />
-      )}
-      {review && <ButtonReview button={review} close={() => setReviewing(null)} />}
+      {open &&
+        createPortal(
+          <div class="fb-modal-back" onClick={(e) => e.target === e.currentTarget && setOpen(false)}>
+            <div class="fb-modal commands-modal" role="dialog" aria-label="Comandos">
+              <div class="fb-modal-head">
+                <h2>
+                  <PromptIcon /> Comandos
+                </h2>
+                <span class="meta">Los pone un planificador y se ejecutan en tu máquina, con tu usuario.</span>
+                <button class="fb-modal-x" onClick={() => setOpen(false)} aria-label="Cerrar">
+                  ×
+                </button>
+              </div>
+              <div class="fb-modal-body">
+                {buttons.map((b) => (
+                  <CommandRow
+                    key={b.id}
+                    button={b}
+                    error={errors[b.id] ?? ''}
+                    running={isRunning(b)}
+                    run={() => press(b)}
+                    review={() => setReviewing(b.id)}
+                  />
+                ))}
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+      {current?.lastRun?.finishedAt && !open && createPortal(<ButtonResult button={current} close={() => setToast(null)} again={() => press(current)} />, document.body)}
+      {review && createPortal(<ButtonReview button={review} close={() => setReviewing(null)} />, document.body)}
     </>
+  );
+}
+
+/** One command in the window: what it does, what it runs, its button and how it went last time. */
+function CommandRow(props: { button: PanelButton; error: string; running: boolean; run: () => void; review: () => void }) {
+  const { button: b } = props;
+  const run = b.lastRun;
+  const done = run?.finishedAt ? run : null;
+  const out = done?.output.trim() ?? '';
+  return (
+    <div class={`command-row ${b.status === 'proposed' ? 'proposed' : ''} ${done && !done.ok ? 'failed' : ''}`}>
+      <div class="command-main">
+        <span class="command-name">
+          {b.label}
+          {b.status === 'proposed' && <span class="st wait">Por revisar</span>}
+          {props.running && <span class="st run">En marcha · {duration(run!.startedAt, null)}</span>}
+        </span>
+        <span class="command-help">{b.help}</span>
+        <code class="command-cmd" title={b.cwd === '.' ? 'En la raíz del proyecto' : `En ${b.cwd}`}>
+          $ {b.command}
+        </code>
+        {done && (
+          <details class="command-last" open={!done.ok}>
+            <summary>
+              <span class={`st ${done.ok ? 'ok' : 'bad'}`}>{done.ok ? 'Bien' : done.timedOut ? 'Parado' : 'Falló'}</span>
+              {done.ok ? 'la última vez' : done.timedOut ? `pasó de ${b.timeoutSeconds} s` : `código ${done.exitCode ?? '?'}`} · {duration(done.startedAt, done.finishedAt)} · {ago(done.finishedAt!)}
+            </summary>
+            {out ? <pre>{out}</pre> : <p class="meta">No escribió nada.</p>}
+          </details>
+        )}
+        {props.error && <p class="error">{props.error}</p>}
+      </div>
+      {b.status === 'proposed' ? (
+        <button onClick={props.review}>Revisar</button>
+      ) : (
+        <button class={done && !done.ok ? '' : 'primary'} disabled={props.running} onClick={props.run}>
+          {props.running ? 'En marcha…' : done && !done.ok ? 'Reintentar' : 'Ejecutar'}
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -155,12 +175,13 @@ function PromptIcon() {
   );
 }
 
-function ButtonResult(props: { button: PanelButton; at: { left: number; top: number }; close: () => void; again: () => void }) {
+/** A command that finished with the window closed: a note in the top right corner. */
+function ButtonResult(props: { button: PanelButton; close: () => void; again: () => void }) {
   const { button: b } = props;
   const run = b.lastRun!;
   const out = run.output.trim();
   return (
-    <div class={`bar-result ${run.ok ? 'ok' : 'failed'}`} role="status" style={{ left: `${props.at.left}px`, top: `${props.at.top}px` }}>
+    <div class={`bar-result corner ${run.ok ? 'ok' : 'failed'}`} role="status">
       <div class="bar-result-head">
         <strong>
           {run.ok ? '✓' : '✗'} {b.label}

@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.ts';
-import { claudeMcpServers, setMcpServer, settingsView, testMcpServer } from '../src/settings.ts';
+import { agentForm, claudeMcpServers, removeAgent, saveAgent, setMcpServer, settingsView, testMcpServer } from '../src/settings.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRAPLING = { command: '/home/x/.local/bin/scrapling', args: ['mcp'] };
@@ -105,4 +105,42 @@ test('configuración: «Probar» arranca el servidor y lista sus herramientas, o
   assert.ok(!silent.ok && /No ha respondido/.test(silent.error));
   const remote = await testMcpServer({ type: 'http', url: 'https://example.com/mcp' }, root);
   assert.ok(!remote.ok && /no se prueban/.test(remote.error));
+});
+
+test('agentes desde el panel: se cambian, se crean y se quitan en el foreman.json, sin tocar lo demás ni su id', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'foreman-agents-'));
+  const path = join(dir, 'foreman.json');
+  writeFileSync(
+    path,
+    JSON.stringify({
+      planners: ['lead'],
+      agents: [
+        { id: 'lead', name: 'Lead', description: 'Planifica', prompt: 'x' },
+        { id: 'deploy', name: 'Deploy', description: 'Despliega', prompt: 'Despliega en el servidor', allowedTools: ['Bash(npm:*)'], model: 'sonnet' },
+      ],
+    }),
+  );
+  const form = saveAgent(path, { id: 'deploy', name: 'Infraestructura', description: 'Prepara la infraestructura en el repo', prompt: 'Nunca entras en el servidor', owns: 'deploy/**\ninfra/**\n', canMessage: ['lead'], color: '#2f5f8a' }, []);
+  assert.deepEqual([form.id, form.name, form.owns, form.canMessage], ['deploy', 'Infraestructura', ['deploy/**', 'infra/**'], ['lead']]);
+  const raw = JSON.parse(readFileSync(path, 'utf8'));
+  assert.deepEqual(raw.agents[1].allowedTools, ['Bash(npm:*)'], 'lo que el panel no edita, intacto');
+  assert.equal(raw.agents[1].model, 'sonnet');
+  assert.equal(loadConfig(path).agents[1].name, 'Infraestructura');
+
+  assert.throws(() => saveAgent(path, { id: 'deploy', name: 'X', description: 'x', prompt: 'x', canMessage: ['nadie'] }, []), /no es un agente/);
+  assert.throws(() => saveAgent(path, { id: 'deploy', name: 'X', description: 'x', prompt: 'x', owns: ['../fuera'] }, []), /sin espacios ni «\.\.»/);
+  assert.throws(() => saveAgent(path, { name: 'X', description: '', prompt: 'x' }, []), /de qué se encarga/);
+
+  const nuevo = saveAgent(path, { name: 'Seguridad', description: 'Audita', prompt: 'x' }, ['seguridad']);
+  assert.equal(nuevo.id, 'seguridad-2', 'un id libre: ni de consejeros ni de máquinas');
+  assert.deepEqual(agentForm(path, 'seguridad-2').canMessage, ['*']);
+
+  assert.throws(() => removeAgent(path, 'lead', 0), /es planificador/);
+  assert.throws(() => removeAgent(path, 'deploy', 2), /tiene 2 tickets abiertos/);
+  removeAgent(path, 'seguridad-2', 0);
+  assert.deepEqual(loadConfig(path).agents.map((a) => a.id), ['lead', 'deploy']);
+
+  const legacy = join(dir, 'agent-bus.json');
+  writeFileSync(legacy, readFileSync(path, 'utf8'));
+  assert.throws(() => saveAgent(legacy, { id: 'deploy', name: 'X', description: 'x', prompt: 'x' }, []), /de antes de Foreman/);
 });

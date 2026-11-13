@@ -125,7 +125,8 @@ function inline(text: string): ComponentChildren[] {
     else if (m[3] !== undefined || m[4] !== undefined) out.push(<strong>{inline(m[3] ?? m[4])}</strong>);
     else if (m[5] !== undefined || m[6] !== undefined) out.push(<em>{inline(m[5] ?? m[6])}</em>);
     else if (m[7] !== undefined) {
-      const local = localLink?.(m[8]);
+      // An address of the panel itself (#/chat/c/3): it only moves within the panel, in this tab.
+      const local = /^#\/[\w/-]+$/.test(m[8]) ? m[8] : localLink?.(m[8]);
       const href = local ? null : safeHref(m[8]);
       out.push(
         local ? (

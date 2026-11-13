@@ -1,6 +1,13 @@
 #!/bin/sh
-# Foreman's SSH_ASKPASS: ssh runs it when the machine asks for a password (or a key's passphrase).
-# Foreman passes the saved password only to the ssh it starts, in FOREMAN_SSH_SECRET; without one,
-# it says no, and ssh gives up instead of waiting for a keyboard nobody is at.
-[ -n "$FOREMAN_SSH_SECRET" ] || exit 1
-printf '%s\n' "$FOREMAN_SSH_SECRET"
+# Foreman's SSH_ASKPASS: ssh runs it when the machine asks for a password, or a key for its
+# passphrase (the prompt says which). Foreman passes them only to the ssh it starts
+# (FOREMAN_SSH_SECRET, FOREMAN_SSH_PASSPHRASE); without one, it says no, and ssh gives up instead
+# of waiting for a keyboard nobody is at.
+case "$1" in
+  *passphrase*|*Passphrase*)
+    [ -n "$FOREMAN_SSH_PASSPHRASE" ] || exit 1
+    printf '%s\n' "$FOREMAN_SSH_PASSPHRASE" ;;
+  *)
+    [ -n "$FOREMAN_SSH_SECRET" ] || exit 1
+    printf '%s\n' "$FOREMAN_SSH_SECRET" ;;
+esac

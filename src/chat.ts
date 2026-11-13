@@ -1,11 +1,14 @@
-import { sshBans } from './machines.ts';
+import { brainsNote } from './brains.ts';
+import { lanNote } from './lan.ts';
+import { machinesNote, sshBans } from './machines.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createWriteStream, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { BusError, type Bus, type ChatConversation, type ChatMessage } from './bus.ts';
+import { BusError, chatWakes, FOREMAN, type Bus, type ChatConversation, type ChatMessage } from './bus.ts';
 import { HUMAN, type AgentConfig, type Config } from './config.ts';
 import { describeTool, killTree, mcpSetup, runEnv, runError, todoRule } from './dispatcher.ts';
 import { SUBAGENT_STEP, subagentArgs } from './subagents.ts';
+import { UsageMeter } from './usage.ts';
 
 const CHAT_PROTOCOL = `
 ## Cómo trabajas aquí: el chat del panel
@@ -14,7 +17,8 @@ Ahora no estás en un ticket: la persona te escribe directamente desde Foreman B
 
 - Responde, explica, revisa y haz cambios pequeños si te los pide.
 - Para ver cómo va el trabajo, usa list_tickets y get_ticket.
-- Si te pide trabajo de otro agente, o algo largo que conviene seguir en el tablero, ábrelo con create_ticket (sin padre: eres planificador) y dile qué tickets has abierto. Esos tickets siguen su curso en el tablero; no te despertarán en este chat.
+- Si te pide trabajo de otro agente, o algo largo que conviene seguir en el tablero, ábrelo con create_ticket (sin padre: eres planificador) y dile qué tickets has abierto. Esos tickets siguen su curso en el tablero. Cuando se cierra uno que abriste en esta conversación, Foreman lo apunta aquí («Aviso del tablero»): no te despierta, lo lees con el siguiente mensaje.
+- Si cuando se cierren unos tickets hay algo que hacer (seguir con el paso siguiente, revisar lo hecho, contarle a la persona cómo ha quedado), pon un aviso con watch_tickets: los tickets, si esperas a todos o al primero, y qué harás entonces. Al cerrarse te despierta en esta conversación con sus resultados, aunque la persona no escriba. Úsalo cuando haya algo que hacer después, no para todo lo que abras; y díselo a la persona en tu respuesta. Si ya no hace falta, quítalo con unwatch_tickets.
 - Aquí no uses complete, ask_human ni ask_requester: si necesitas una decisión o un dato de la persona, pregúntaselo en tu respuesta y termina el turno.
 - Si necesitas varios datos de la persona a la vez, o que elija entre opciones conocidas (fechas, cantidades, una de varias alternativas, los datos para dar de alta algo), añade un formulario a tu respuesta con chat_form: le sale debajo y te llega con las respuestas campo a campo. Para una sola pregunta, pregúntala sin más. Nunca pidas secretos en un formulario.
 - Si necesitas que la persona haga algo ella misma (iniciar sesión, ejecutar un comando en su máquina, crear una clave, pagar), ponle una tarea con task_for_human, sin ticket_id: le sale en Mis tareas con los pasos y los comandos exactos. Díselo en tu respuesta. Cuando la cierre (o te pida más información, o no pueda), te llega como un mensaje suyo aquí: si pide información, respóndele con task_reply. Nunca le pidas que te pegue secretos.
@@ -83,12 +87,20 @@ export class Chat {
 
   /** A conversation, its messages and whether it is answering. */
   view(conversationId: number) {
-    return { conversation: this.bus.chatConversation(conversationId), messages: this.bus.chat(conversationId), running: this.status(conversationId) };
+    return { conversation: this.bus.chatConversation(conversationId), messages: this.bus.chat(conversationId), watches: this.bus.chatWatches(conversationId), running: this.status(conversationId) };
   }
 
   /** Something reached the Chat from outside (a task the person closed, a form): answer it. */
   poke() {
     this.onChange();
+    this.pumpPending();
+  }
+
+  /**
+   * Answers the conversations with something waiting. Tickets close in the agents' MCP servers,
+   * other processes: the server calls this every few seconds so the watches they fire wake it.
+   */
+  pumpPending() {
     const agent = this.agent();
     if (agent) for (const id of this.bus.chatPending(agent.id)) this.pump(id);
   }
@@ -144,7 +156,8 @@ export class Chat {
     } catch {
       return;
     }
-    if (!unseen.length) return;
+    // Notes alone (a ticket closed) wait for the next message: only the person or a watch wake it.
+    if (!unseen.some(chatWakes)) return;
     this.bus.markChatSeen(conversationId, unseen[unseen.length - 1].id);
     this.run(agent, conversationId, unseen);
   }
@@ -170,7 +183,7 @@ export class Chat {
       '--output-format', 'stream-json',
       '--verbose',
       '--name', `foreman chat ${agent.id} ${conversationId}`,
-      '--append-system-prompt', `# Tu rol: ${agent.name} (agente «${agent.id}»)\n\n${agent.prompt}\n${CHAT_PROTOCOL}\n- ${todoRule(this.config)}\n`,
+      '--append-system-prompt', `# Tu rol: ${agent.name} (agente «${agent.id}»)\n\n${agent.prompt}\n${CHAT_PROTOCOL}\n- ${todoRule(this.config)}\n${machinesNote(this.bus)}${brainsNote(this.config)}${this.bus.lessonsNote()}${agent.lan ? lanNote((t) => `mcp__${this.config.mcpName}__${t}`) : ''}`,
       '--mcp-config', mcp.mcpConfig,
       '--strict-mcp-config',
       '--permission-mode', agent.permissionMode ?? defaults.permissionMode ?? 'auto',
@@ -195,7 +208,7 @@ export class Chat {
       // Its own process group, so cancelling takes with it what it left in the background (killTree).
       detached: true,
     });
-    const prompt = unseen.map((m) => m.body).join('\n\n');
+    const prompt = unseen.map((m) => (m.author === FOREMAN ? `(Aviso del tablero, no es de la persona) ${m.body}` : m.body)).join('\n\n');
     // A claude that exits before reading its prompt must not take the server down with it.
     child.stdin!.on('error', () => {});
     child.stdin!.end(prompt);
@@ -209,6 +222,8 @@ export class Chat {
     let sessionId: string | null = null;
     let stderr = '';
     let pending = '';
+    const meter = new UsageMeter();
+    this.bus.tapMeter(meter, { source: 'chat', agent: agent.id, where: 'Chat', href: `#/chat/c/${conversationId}`, steps: true }, describeTool);
     let cut: string | null = null;
     const onLine = (line: string) => {
       if (!line.trim()) return;
@@ -218,6 +233,7 @@ export class Chat {
       } catch {
         return;
       }
+      meter.feed(event);
       if (event.type === 'result') {
         out = event;
         // Answered: if it doesn't exit, it's waiting on something it left running (see limits.resultGraceSeconds).
@@ -255,6 +271,7 @@ export class Chat {
       if (settled) killTree(child, 'SIGKILL');
       log.end();
       onLine(pending);
+      this.bus.recordUsage({ source: 'chat', agent: agent.id, ref: String(conversationId) }, meter);
       this.runs.delete(conversationId);
       this.bus.endChatTurn(chatMessage);
       const form = this.bus.takeChatForm(chatMessage);

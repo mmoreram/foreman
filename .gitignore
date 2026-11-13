@@ -1,4 +1,27 @@
+# Dependencias y compilados
 node_modules/
 panel/dist/
+*.tsbuildinfo
+
+# Datos de Foreman (base de datos, logs, descargas), si se usa sobre este mismo repo
 .foreman/
 .agent-bus/
+
+# Capturas que hacen los agentes al probar el panel
+.shots-*/
+.foreman-shots/
+
+# Instrucciones personales para Claude Code (las comunes están en CLAUDE.md)
+CLAUDE.local.md
+
+# Secretos y ficheros locales
+.env
+.env.*
+*.log
+npm-debug.log*
+
+# Sistema y editores
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

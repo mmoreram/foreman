@@ -8,12 +8,15 @@
 - -G host: prints hostname and port, as ssh does.
 - FAKE_SSH_PASSWORD: the machine asks for this password, through SSH_ASKPASS.
 - FAKE_SSH_USER: the only user it lets in (user@host; without one, the local user).
+- FAKE_SSH_KEYAUTH: keys count. A key given with -i gets in if its .pub is in
+  FAKE_SSH_HOME/.ssh/authorized_keys (asking its passphrase through SSH_ASKPASS if it has one);
+  otherwise it falls back to the password, unless PreferredAuthentications=publickey.
 - FAKE_SSH_HOSTKEY: the machine's key line; without it in a UserKnownHostsFile, it won't connect.
 """
 import os, pty, subprocess, sys
 
 args = sys.argv[1:]
-opts, sock, master, host, rest = {}, None, False, None, []
+opts, sock, master, host, rest, identity = {}, None, False, None, [], None
 i = 0
 while i < len(args):
     a = args[i]
@@ -24,6 +27,8 @@ while i < len(args):
     elif a in ('-S', '-p', '-i'):
         if a == '-S':
             sock = args[i + 1]
+        if a == '-i':
+            identity = args[i + 1]
         i += 2
     elif a == '-M':
         master = True
@@ -66,8 +71,33 @@ if not master and sock:
     r = subprocess.run(['sh', '-c', command], cwd=home, env=env, input=sys.stdin.buffer.read())
     sys.exit(r.returncode)
 
+def key_in():
+    """The -i key, if keys count and the machine has it (and its passphrase, if any, is right)."""
+    if not (os.environ.get('FAKE_SSH_KEYAUTH') and identity and opts.get('PubkeyAuthentication') != 'no'):
+        return False
+    try:
+        pub = ' '.join(open(identity + '.pub').read().split()[:2])
+        authorized = [' '.join(l.split()[:2]) for l in open(os.path.join(home, '.ssh', 'authorized_keys'))]
+    except OSError:
+        return False
+    if pub not in authorized:
+        return False
+    if subprocess.run(['ssh-keygen', '-y', '-P', '', '-f', identity], capture_output=True).returncode == 0:
+        return True
+    askpass = os.environ.get('SSH_ASKPASS')
+    if not askpass:
+        return False
+    r = subprocess.run([askpass, f"Enter passphrase for key '{identity}': "], capture_output=True, text=True)
+    given = r.stdout.rstrip('\n') if r.returncode == 0 else ''
+    return subprocess.run(['ssh-keygen', '-y', '-P', given, '-f', identity], capture_output=True).returncode == 0
+
+keyed = key_in()
+if os.environ.get('FAKE_SSH_KEYAUTH') and not keyed and opts.get('PreferredAuthentications') == 'publickey':
+    sys.stderr.write(f'{host}: Permission denied (publickey).\n')
+    sys.exit(255)
+
 password = os.environ.get('FAKE_SSH_PASSWORD')
-if password:
+if password and not keyed:
     given = ''
     askpass = os.environ.get('SSH_ASKPASS')
     if askpass and os.environ.get('SSH_ASKPASS_REQUIRE') == 'force':

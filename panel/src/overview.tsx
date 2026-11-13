@@ -1,16 +1,22 @@
 import { Fragment } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
-import { ago, duration, Logo, useTheme, type Quota, type QuotaWindow } from './shared.tsx';
+import { BrainIcon, BrainScreen, BrainsScreen } from './brains.tsx';
+import { ago, duration, PEOPLE, useTheme, type Live, type LiveStep, type Quota, type QuotaWindow } from './shared.tsx';
+import { UsageView } from './usage.tsx';
+import { Dock, Palette, Pulse, Sidebar, TopBar, TOKENS_TITLE, pace, useDockMin, usePaletteKey, type IconName, type PaletteItem, type YouItem } from './shell.tsx';
 
 /**
- * The screen at /: every project at once, for when several are running. What needs the person
- * first, across all of them; then each project: who is working on what, the board in numbers,
- * and the last 24 hours of runs, one lane per agent.
+ * The root of the panel (/): what spans every project. A side bar with the sections and the
+ * projects; Inicio (#/), with a door to each section and what needs the person; Proyectos
+ * (#/proyectos), every project at once with its lanes; and Cerebros (#/cerebros), which are
+ * global (brains.tsx).
  */
 
 type Counts = { backlog: number; doing: number; blocked: number; waiting: number; done: number };
 type RunSpan = { agent: string; ticketId: number; status: string; startedAt: string; endedAt: string | null };
 type ProjectOverview = {
+  /** Lessons proposed by the crew, waiting for the person. Missing from a server before them. */
+  lessons?: { id: number; text: string; agent: string; at: string }[];
   id: string;
   name: string;
   agents: { id: string; name: string; color: string }[];
@@ -27,21 +33,39 @@ type ProjectOverview = {
   reports: number;
   loop: string | null;
   nextSchedule: { id: number; title: string; at: string } | null;
+  week?: { date: string; time: string; title: string; agent: string }[];
+  advisors?: { id: string; name: string; color: string; running: boolean }[];
+  machines?: { id: string; name: string; color: string; state: string }[];
+  /** Steps and pace (no runs). Missing from a server not yet restarted. */
+  live?: Omit<Live, 'runs'>;
 };
-type Overview = { projects: ProjectOverview[]; quota: Quota | null };
+type BrainSummary = { id: string; name: string; sources: number; ready: number; held: number; mounts: string[] };
+type Overview = { projects: ProjectOverview[]; brains?: BrainSummary[]; quota: Quota | null };
+type Pending = { project: ProjectOverview; at: string; href: string; ref: string; title: string; detail: string | null; kind: string; who: string };
 
 const DAY = 24 * 3600_000;
 const MAX_PENDING = 8;
 const link = (p: { id: string }, hash: string) => `/p/${p.id}/#/${hash}`;
+/** Root views; any other hash is an old link to the plain panel (/#/board), which was the first project's. */
+const ROOT_VIEW = /^#\/(proyectos|cerebros|uso)(\/|$)|^#\/?$/;
+
+function useRoute(): string {
+  const [hash, setHash] = useState(location.hash);
+  useEffect(() => {
+    const on = () => setHash(location.hash);
+    window.addEventListener('hashchange', on);
+    return () => window.removeEventListener('hashchange', on);
+  }, []);
+  return hash.replace(/^#\/?/, '');
+}
 
 export function OverviewScreen() {
   const [data, setData] = useState<Overview | null>(null);
   const [error, setError] = useState('');
   const [, tick] = useState(0);
-  // The theme picked in a project's panel (same origin, same choice).
-  useTheme();
+  const [theme, nextTheme] = useTheme();
+  const route = useRoute();
   useEffect(() => {
-    document.title = 'Foreman · Todos los proyectos';
     let stop = false;
     const load = () =>
       !document.hidden &&
@@ -49,8 +73,7 @@ export function OverviewScreen() {
         .then((r) => r.json())
         .then((d: Overview) => {
           if (stop) return;
-          // An old link to the plain panel (/#/board) was the first project's: it still is.
-          if (/^#\/./.test(location.hash) && d.projects[0]) return location.replace(`/p/${d.projects[0].id}/${location.hash}`);
+          if (location.hash && !ROOT_VIEW.test(location.hash) && d.projects[0]) return location.replace(`/p/${d.projects[0].id}/${location.hash}`);
           setData(d);
           setError('');
         }, () => !stop && setError('No llego al servidor de Foreman. ¿Está en marcha?'));
@@ -67,13 +90,466 @@ export function OverviewScreen() {
     };
   }, []);
 
+  const section = route.split('/')[0] || 'inicio';
+  useEffect(() => {
+    document.title = `Foreman · ${section === 'proyectos' ? 'Proyectos' : section === 'cerebros' ? 'Cerebros' : section === 'uso' ? 'Uso de la IA' : 'Inicio'}`;
+  }, [section]);
+
   const projects = data?.projects ?? [];
-  const working = projects.reduce((n, p) => n + p.running.length + (p.chat ? 1 : 0), 0);
-  const pending = projects.flatMap((p) => [
-    ...p.waiting.map((w) => ({ project: p, at: w.at, href: link(p, `board/t/${w.id}`), ref: `#${w.id}`, title: w.title, detail: w.question, kind: 'pregunta' as const, who: w.owner })),
-    ...p.tasks.map((t) => ({ project: p, at: t.at, href: link(p, `tasks/f/${t.id}`), ref: `T${t.id}`, title: t.title, detail: null, kind: t.blocking ? ('tarea que bloquea' as const) : ('tarea' as const), who: t.agent })),
+  const pending: Pending[] = projects.flatMap((p) => [
+    ...p.waiting.map((w) => ({ project: p, at: w.at, href: link(p, `board/t/${w.id}`), ref: `#${w.id}`, title: w.title, detail: w.question, kind: 'pregunta', who: w.owner })),
+    ...p.tasks.map((t) => ({ project: p, at: t.at, href: link(p, `tasks/f/${t.id}`), ref: `T${t.id}`, title: t.title, detail: null, kind: t.blocking ? 'tarea que bloquea' : 'tarea', who: t.agent })),
+    ...(p.lessons ?? []).map((l) => ({ project: p, at: l.at, href: link(p, 'settings'), ref: `L${l.id}`, title: l.text, detail: null, kind: 'lección por revisar', who: l.agent })),
   ]);
   pending.sort((a, b) => a.at.localeCompare(b.at));
+
+  const brainId = section === 'cerebros' ? route.split('/')[1] : '';
+  const [sideOpen, setSideOpen] = useState(false);
+  const [palette, setPalette] = useState(false);
+  const [dockMin, toggleDock] = useDockMin();
+  usePaletteKey(() => setPalette(true));
+  const live = mergeLive(projects);
+  const you: YouItem[] = pending.map((x) => ({
+    key: `${x.project.id}${x.ref}`,
+    kind: x.kind === 'pregunta' ? 'ask' : 'task',
+    title: x.title,
+    who: `${x.project.id}/${x.who}`,
+    detail: x.detail,
+    at: x.at,
+    where: x.project.name,
+    go: () => (location.href = x.href),
+  }));
+  const working = projects.reduce((n, p) => n + p.running.length, 0);
+  const title = section === 'proyectos' ? 'Proyectos' : section === 'cerebros' ? 'Cerebros' : section === 'uso' ? 'Uso de la IA' : 'Inicio';
+  const sub = data ? `${projects.length} ${projects.length === 1 ? 'proyecto' : 'proyectos'} · ${working ? `${working} ${working === 1 ? 'agente trabajando' : 'agentes trabajando'}` : 'nadie trabajando'}` : '';
+  const items: PaletteItem[] = [
+    { label: 'Inicio', hint: 'vista', icon: 'home', run: () => (location.hash = '#/') },
+    { label: 'Proyectos', hint: 'vista', icon: 'projects', run: () => (location.hash = '#/proyectos') },
+    { label: 'Cerebros', hint: 'vista', icon: 'brain', run: () => (location.hash = '#/cerebros') },
+    { label: 'Uso de la IA', hint: 'vista', icon: 'usage', run: () => (location.hash = '#/uso') },
+    ...projects.map((p) => ({ label: p.name, hint: 'proyecto', icon: 'board' as IconName, run: () => (location.href = `/p/${p.id}/`) })),
+    { label: 'Nuevo proyecto', hint: 'acción', icon: 'plus', run: () => (location.href = '/new/') },
+    { label: 'Cambiar el tema', hint: 'ajustes', icon: 'theme', run: nextTheme },
+    { label: dockMin ? 'Abrir la franja en directo' : 'Plegar la franja en directo', hint: 'panel', icon: dockMin ? 'up' : 'down', run: toggleDock },
+  ];
+  return (
+    <div class={`fb-app with-dock ${dockMin ? 'dock-min' : ''} ${sideOpen ? 'side-open' : ''}`}>
+      <Sidebar
+        root={section === 'proyectos' ? 'proyectos' : section === 'cerebros' ? 'cerebros' : section === 'uso' ? 'uso' : 'inicio'}
+        rootWaiting={pending.length}
+        projects={projects.map((p) => ({ id: p.id, name: p.name, running: p.running.length + (p.chat ? 1 : 0), waiting: p.waiting.length + p.tasks.length }))}
+        quota={data?.quota ?? null}
+        theme={theme}
+        nextTheme={nextTheme}
+        palette={() => (setSideOpen(false), setPalette(true))}
+        close={() => setSideOpen(false)}
+      />
+      <TopBar title={title} sub={sub} menu={() => setSideOpen(true)}>
+        <Pulse series={pace(live)} />
+        <Pulse series={live?.tokensPerMinute ?? []} unit="tokens/min" title={TOKENS_TITLE} />
+        <a class="ov-new hide-narrow" href="/new/">
+          + Nuevo proyecto
+        </a>
+      </TopBar>
+      <main class="home-main">
+        {error && <p class="error">{error}</p>}
+        {section === 'uso' ? (
+          <UsageView root />
+        ) : section === 'cerebros' ? (
+          brainId ? (
+            <BrainScreen id={decodeURIComponent(brainId)} key={brainId} />
+          ) : (
+            <BrainsScreen />
+          )
+        ) : section === 'proyectos' ? (
+          <ProjectsView data={data} pending={pending} />
+        ) : (
+          <HomeView data={data} pending={pending} />
+        )}
+      </main>
+      <Dock
+        live={live}
+        you={you}
+        min={dockMin}
+        toggle={toggleDock}
+        openStep={(st) => st.project && (location.href = st.href ? `/p/${st.project}/${st.href}` : `/p/${st.project}/#/board/t/${st.ticketId}`)}
+        projectName={(id) => projects.find((p) => p.id === id)?.name ?? id}
+      />
+      {palette && <Palette items={items} close={() => setPalette(false)} />}
+    </div>
+  );
+}
+
+/**
+ * Every project's live strip as one: steps merged by time, and the pace by «project/agent», so two
+ * projects with an agent of the same id don't add up. Registers those keys for the names and colours.
+ */
+function mergeLive(projects: ProjectOverview[]): Live | null {
+  const withLive = projects.filter((p) => p.live);
+  if (!withLive.length) return null;
+  const minutes = withLive[0].live!.minutes;
+  const perMinute: Record<string, number[]> = {};
+  const tokensPerMinute = new Array(minutes).fill(0);
+  const steps: LiveStep[] = [];
+  const current: Record<number, LiveStep> = {};
+  let today = 0;
+  for (const p of withLive) {
+    for (const a of p.agents) PEOPLE.set(`${p.id}/${a.id}`, { name: a.name, color: a.color });
+    PEOPLE.set(`${p.id}/human`, { name: 'Tú', color: '#888' });
+    for (const [a, arr] of Object.entries(p.live!.perMinute)) perMinute[`${p.id}/${a}`] = arr;
+    (p.live!.tokensPerMinute ?? []).forEach((v, i) => (tokensPerMinute[i] += v));
+    for (const st of p.live!.steps) steps.push({ ...st, agent: `${p.id}/${st.agent}`, project: p.id });
+    // The live strip only counts who is working: across projects, any distinct key will do.
+    for (const st of Object.values(p.live!.current)) current[Object.keys(current).length] = { ...st, agent: `${p.id}/${st.agent}` };
+    today += p.live!.today;
+  }
+  steps.sort((a, b) => b.at.localeCompare(a.at));
+  return { at: new Date().toISOString(), minutes, steps: steps.slice(0, 14), perMinute, tokensPerMinute, today, current, runs: [] };
+}
+
+function NavIcon(props: { d: string }) {
+  return (
+    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <path d={props.d} />
+    </svg>
+  );
+}
+
+
+// ── Inicio ──────────────────────────────────────────────────────────────────────────────────────
+
+const SUGGESTIONS = ['¿Qué quedó pendiente hoy?', '¿Qué necesita mi atención?', 'Resúmeme lo que se ha hecho esta semana'];
+
+function HomeView(props: { data: Overview | null; pending: Pending[] }) {
+  const { data, pending } = props;
+  if (!data) return <p class="meta">Cargando…</p>;
+  const projects = data.projects;
+  if (!projects.length)
+    return (
+      <div class="home-hero">
+        <h1>Foreman</h1>
+        <p>
+          Todavía no hay proyectos. <a href="/new/">Crea el primero</a>.
+        </p>
+      </div>
+    );
+  const brains = data.brains ?? [];
+  const running = projects.flatMap((p) => p.running.map((r) => ({ ...r, project: p })));
+  const agents = projects.reduce((n, p) => n + p.agents.length, 0);
+  const working = projects.reduce((n, p) => n + p.running.length + (p.chat ? 1 : 0), 0);
+  const open = projects.reduce((n, p) => n + p.counts.backlog + p.counts.doing + p.counts.blocked + p.counts.waiting, 0);
+  const advisors = projects.flatMap((p) => (p.advisors ?? []).map((a) => ({ ...a, project: p })));
+  const machines = projects.flatMap((p) => (p.machines ?? []).map((m) => ({ ...m, project: p })));
+  const color = (p: ProjectOverview, id: string) => p.agents.find((a) => a.id === id)?.color ?? '#888';
+  const name = (p: ProjectOverview, id: string) => p.agents.find((a) => a.id === id)?.name ?? id;
+  const byActivity = [...projects].sort((a, b) => activity(b) - activity(a));
+
+  return (
+    <div class="home-inicio">
+      <div class="home-hero">
+        <h1>¿Qué quieres hacer?</h1>
+        <Ask projects={projects} />
+      </div>
+
+      <div class="doors">
+        <Door href="#/proyectos" icon={<NavIcon d="M4 6h16M4 12h16M4 18h10" />} title="Proyectos" sub="El tablero de cada uno, con su equipo" tone="a">
+          <Stats items={[[projects.length, projects.length === 1 ? 'proyecto' : 'proyectos'], [open, 'tickets abiertos']]} />
+          <ul class="door-list">
+            {byActivity.slice(0, 3).map((p) => (
+              <li key={p.id}>
+                <a href={`/p/${p.id}/`}>{p.name}</a>
+                <span class="meta">{p.paused ? 'en pausa' : p.running.length || p.chat ? 'trabajando' : p.counts.waiting ? `${p.counts.waiting} esperan` : 'quieto'}</span>
+              </li>
+            ))}
+          </ul>
+        </Door>
+        <Door href="#/cerebros" icon={<BrainIcon />} title="Cerebros" sub="Lo que saben tus agentes: webs, documentos y carpetas" tone="b">
+          <Stats items={[[brains.length, brains.length === 1 ? 'cerebro' : 'cerebros'], [brains.reduce((n, b) => n + b.ready, 0), 'fuentes']]} />
+          <ul class="door-list">
+            {brains.slice(0, 3).map((b) => (
+              <li key={b.id}>
+                <a href={`#/cerebros/${b.id}`}>{b.name}</a>
+                <span class={b.held ? 'warn' : 'meta'}>{b.held ? `${b.held} retenida${b.held > 1 ? 's' : ''}` : `${b.ready} fuentes`}</span>
+              </li>
+            ))}
+            {!brains.length && <li class="meta">Crea uno y móntalo en un proyecto.</li>}
+          </ul>
+        </Door>
+        <Door href="#/proyectos" icon={<NavIcon d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0" />} title="Equipo" sub="Los agentes, por tickets" tone="c">
+          <Stats items={[[agents, 'agentes'], [working, 'trabajando']]} />
+          <ul class="door-list">
+            {running.slice(0, 3).map((r) => (
+              <li key={`${r.project.id}-${r.runId}`}>
+                <span class="ov-agent" style={{ '--c': color(r.project, r.agent) } as any}>
+                  {name(r.project, r.agent)}
+                </span>
+                <a href={link(r.project, `board/t/${r.ticketId}`)} class="door-ellipsis">
+                  {r.title}
+                </a>
+                <span class="meta">{duration(r.startedAt, null)}</span>
+              </li>
+            ))}
+            {!running.length && <li class="meta">Nadie trabajando ahora.</li>}
+          </ul>
+        </Door>
+        <Door href="#/proyectos" icon={<NavIcon d="M4 5h16v10H4zM8 19h8M12 15v4" />} title="Consejeros y máquinas" sub="Quien piensa contigo y lo que hay en tus servidores" tone="d">
+          <Stats items={[[advisors.length, 'consejeros'], [machines.length, 'máquinas']]} />
+          <ul class="door-list">
+            {machines.slice(0, 2).map((m) => (
+              <li key={`${m.project.id}-${m.id}`}>
+                <span class={`home-state ${m.state}`} aria-hidden="true" />
+                <a href={`/p/${m.project.id}/#/board/m/${m.id}`}>{m.name}</a>
+                <span class="meta">{m.state === 'on' ? 'conectada' : m.state === 'off' ? 'desconectada' : m.state}</span>
+              </li>
+            ))}
+            {advisors.slice(0, 3 - Math.min(2, machines.length)).map((a) => (
+              <li key={`${a.project.id}-${a.id}`}>
+                <span class="ov-agent" style={{ '--c': a.color } as any}>
+                  {a.name}
+                </span>
+                <span class="meta">
+                  {a.project.name}
+                  {a.running ? ' · pensando' : ''}
+                </span>
+              </li>
+            ))}
+            {!advisors.length && !machines.length && <li class="meta">Ninguno todavía: se añaden en la Configuración de cada proyecto.</li>}
+          </ul>
+        </Door>
+      </div>
+
+      <div class="home-row">
+        <Week projects={projects} />
+        <section class="home-box">
+          <h2>Necesitan tu atención</h2>
+          {pending.length ? (
+            <ul class="home-pending">
+              {pending.slice(0, 6).map((x) => (
+                <li key={`${x.project.id}${x.ref}`}>
+                  <a href={x.href}>
+                    <span class="ref">{x.ref}</span>
+                    <span class="home-pending-title">{x.title}</span>
+                  </a>
+                  <span class="meta">
+                    {x.project.name} · {x.kind} · {ago(x.at)}
+                  </span>
+                </li>
+              ))}
+              {pending.length > 6 && (
+                <li class="meta">
+                  Y {pending.length - 6} más en <a href="#/proyectos">Proyectos</a>.
+                </li>
+              )}
+            </ul>
+          ) : (
+            <p class="meta">Todo al día: nada espera tu decisión.</p>
+          )}
+        </section>
+        <Today projects={projects} pending={pending.length} />
+      </div>
+    </div>
+  );
+}
+
+const activity = (p: ProjectOverview) => p.running.length * 100 + (p.chat ? 50 : 0) + p.counts.waiting * 10 + Object.values(p.today.runs).reduce((a, b) => a + b, 0);
+
+function Door(props: { href: string; icon: preact.ComponentChildren; title: string; sub: string; tone: string; children: preact.ComponentChildren }) {
+  return (
+    <section class={`door tone-${props.tone}`}>
+      <a class="door-head" href={props.href}>
+        <span class="door-icon">{props.icon}</span>
+        <span>
+          <span class="door-title">{props.title}</span>
+          <span class="door-sub">{props.sub}</span>
+        </span>
+        <span class="door-go" aria-hidden="true">
+          ›
+        </span>
+      </a>
+      {props.children}
+    </section>
+  );
+}
+
+function Stats(props: { items: [number, string][] }) {
+  return (
+    <div class="door-stats">
+      {props.items.map(([n, label]) => (
+        <span key={label}>
+          <strong>{n}</strong>
+          {label}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/** A question for a project's Chat, which opens there with the answer coming. */
+function Ask(props: { projects: ProjectOverview[] }) {
+  const [project, setProject] = useState(() => {
+    try {
+      return localStorage.getItem('foreman-home-project') ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [body, setBody] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const target = props.projects.find((p) => p.id === project) ?? props.projects[0];
+  const send = async (text: string) => {
+    if (!text.trim() || !target) return;
+    setBusy(true);
+    try {
+      const res = await fetch(`/p/${target.id}/api/chat`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-foreman': '1' }, body: JSON.stringify({ body: text }) });
+      const c = await res.json();
+      if (!res.ok) throw new Error(c.error ?? res.statusText);
+      location.href = `/p/${target.id}/#/chat/c/${c.id}`;
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+    }
+  };
+  const pick = (id: string) => {
+    setProject(id);
+    try {
+      localStorage.setItem('foreman-home-project', id);
+    } catch {}
+  };
+  return (
+    <div class="ask">
+      <form
+        class="ask-box"
+        onSubmit={(e) => {
+          e.preventDefault();
+          send(body);
+        }}
+      >
+        <textarea
+          rows={2}
+          value={body}
+          placeholder={`Pídele algo al Chat de ${target?.name ?? 'un proyecto'}…`}
+          onInput={(e) => setBody(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              send(body);
+            }
+          }}
+          aria-label="Mensaje para el Chat"
+        />
+        <div class="ask-bar">
+          {props.projects.length > 1 && (
+            <select value={target?.id} onChange={(e) => pick(e.currentTarget.value)} aria-label="Proyecto">
+              {props.projects.map((p) => (
+                <option value={p.id} key={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          )}
+          <button class="primary ask-send" disabled={busy || !body.trim()} aria-label="Enviar">
+            ↑
+          </button>
+        </div>
+      </form>
+      <div class="ask-suggestions">
+        {SUGGESTIONS.map((s) => (
+          <button key={s} onClick={() => send(s)} disabled={busy}>
+            {s}
+          </button>
+        ))}
+      </div>
+      {error && <p class="error">{error}</p>}
+    </div>
+  );
+}
+
+const WEEKDAY = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
+const isoDay = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+/** The autopilot's next seven days, every project together. */
+function Week(props: { projects: ProjectOverview[] }) {
+  const days = Array.from({ length: 7 }, (_, i) => new Date(Date.now() + i * DAY));
+  const items = props.projects.flatMap((p) => (p.week ?? []).map((w) => ({ ...w, project: p }))).sort((a, b) => `${a.date}${a.time}`.localeCompare(`${b.date}${b.time}`));
+  const [day, setDay] = useState<string | null>(null);
+  const shown = day ? items.filter((x) => x.date === day) : items;
+  return (
+    <section class="home-box">
+      <h2>Esta semana</h2>
+      <div class="week">
+        {days.map((d, i) => {
+          const key = isoDay(d);
+          const n = items.filter((x) => x.date === key).length;
+          return (
+            <button key={key} class={`week-day ${i === 0 ? 'today' : ''} ${day === key ? 'on' : ''}`} onClick={() => setDay(day === key ? null : key)} aria-pressed={day === key}>
+              <span class="week-name">{WEEKDAY[d.getDay()]}</span>
+              <span class="week-num">{d.getDate()}</span>
+              <span class="week-dots" aria-label={`${n} programados`}>
+                {Array.from({ length: Math.min(n, 3) }, (_, j) => (
+                  <i key={j} />
+                ))}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      {shown.length ? (
+        <ul class="week-list">
+          {shown.slice(0, 4).map((x, i) => (
+            <li key={i}>
+              <span class="week-when">
+                {day ? '' : `${WEEKDAY[new Date(`${x.date}T12:00`).getDay()]} `}
+                {x.time}
+              </span>
+              <a href={link(x.project, 'autopilot')} class="door-ellipsis">
+                {x.title}
+              </a>
+              <span class="meta">{x.project.name}</span>
+            </li>
+          ))}
+          {shown.length > 4 && <li class="meta">Y {shown.length - 4} más.</li>}
+        </ul>
+      ) : (
+        <p class="meta">{day ? 'Nada programado ese día.' : 'Nada programado. El autopilot de cada proyecto abre tickets solo, a su hora.'}</p>
+      )}
+    </section>
+  );
+}
+
+function Today(props: { projects: ProjectOverview[]; pending: number }) {
+  const sum = (f: (p: ProjectOverview) => number) => props.projects.reduce((n, p) => n + f(p), 0);
+  const runs = (p: ProjectOverview) => Object.values(p.today.runs).reduce((a, b) => a + b, 0);
+  const top = [...props.projects].sort((a, b) => runs(b) - runs(a))[0];
+  const rows: [string, preact.ComponentChildren, string?][] = [
+    ['Tickets abiertos', sum((p) => p.today.opened)],
+    ['Tickets cerrados', sum((p) => p.today.closed)],
+    ['Ejecuciones de agentes', sum(runs)],
+    ['Fallaron', sum((p) => p.today.failed), sum((p) => p.today.failed) ? 'warn' : ''],
+    ['Esperan tu respuesta', props.pending, props.pending ? 'wait' : ''],
+    ['Proyecto más activo', top && runs(top) ? <a href={`/p/${top.id}/`}>{top.name}</a> : '—'],
+  ];
+  return (
+    <section class="home-box">
+      <h2>Hoy</h2>
+      <dl class="today-list">
+        {rows.map(([label, value, cls]) => (
+          <Fragment key={label}>
+            <dt>{label}</dt>
+            <dd class={cls}>{value}</dd>
+          </Fragment>
+        ))}
+      </dl>
+    </section>
+  );
+}
+
+// ── Proyectos: every project at once ────────────────────────────────────────────────────────────
+
+function ProjectsView(props: { data: Overview | null; pending: Pending[] }) {
+  const { data, pending } = props;
+  const projects = data?.projects ?? [];
+  const working = projects.reduce((n, p) => n + p.running.length + (p.chat ? 1 : 0), 0);
   // A wall screen shows the oldest few; the rest, counted by project.
   const shown = pending.slice(0, MAX_PENDING);
   const rest = new Map<ProjectOverview, number>();
@@ -81,29 +557,24 @@ export function OverviewScreen() {
 
   return (
     <div class="ov">
-      <header class="ov-head">
-        <h1>
-          <Logo />
-          Foreman
-        </h1>
-        <p class="ov-summary">
-          {data ? (
-            <>
-              {projects.length} {projects.length === 1 ? 'proyecto' : 'proyectos'} · {working ? `${working} ${working === 1 ? 'agente trabajando' : 'agentes trabajando'}` : 'nadie trabajando ahora'}
-              {pending.length > 0 && ` · ${pending.length} ${pending.length === 1 ? 'cosa te espera' : 'cosas te esperan'}`}
-            </>
-          ) : (
-            'Cargando…'
-          )}
-        </p>
+      <div class="home-page-head">
+        <div>
+          <h1>Proyectos</h1>
+          <p class="meta">
+            {data ? (
+              <>
+                {projects.length} {projects.length === 1 ? 'proyecto' : 'proyectos'} · {working ? `${working} ${working === 1 ? 'agente trabajando' : 'agentes trabajando'}` : 'nadie trabajando ahora'}
+                {pending.length > 0 && ` · ${pending.length} ${pending.length === 1 ? 'cosa te espera' : 'cosas te esperan'}`}
+              </>
+            ) : (
+              'Cargando…'
+            )}
+          </p>
+        </div>
         {data?.quota && <Quotas quota={data.quota} />}
-        <a class="ov-new" href="/new/">
-          Nuevo proyecto
-        </a>
-      </header>
-      {error && <p class="error ov-error">{error}</p>}
+      </div>
 
-      <main class="ov-main">
+      <div class="ov-main">
         {pending.length > 0 && (
           <section class="ov-pending" aria-labelledby="ov-pending-title">
             <h2 id="ov-pending-title">Te esperan</h2>
@@ -150,7 +621,7 @@ export function OverviewScreen() {
             <ProjectBlock project={p} key={p.id} />
           ))}
         </div>
-      </main>
+      </div>
     </div>
   );
 }

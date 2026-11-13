@@ -282,7 +282,7 @@ export async function reviewPage(bus: Bus, config: Config, url: string, text: st
   const cached = bus.db.prepare('SELECT verdict, fragment, reason FROM web_checks WHERE hash = ? AND created_at > ?').get(hash, since);
   if (cached) return { verdict: cached.verdict === 'clean' ? 'clean' : 'suspicious', fragment: (cached.fragment as string) ?? null, reason: (cached.reason as string) ?? null };
   const { prompt } = reviewPrompt(text, url);
-  const verdict = parseVerdict(await askClaude(bus, config, prompt, { model: 'haiku', timeoutMs: 90_000 }));
+  const verdict = parseVerdict(await askClaude(bus, config, prompt, { model: 'haiku', timeoutMs: 90_000, purpose: 'revisar una web' }));
   if (!verdict) return { verdict: 'suspicious', fragment: null, reason: 'No se ha podido revisar (el revisor no contestó bien).' };
   bus.db.prepare('INSERT OR REPLACE INTO web_checks (hash, verdict, fragment, reason, created_at) VALUES (?, ?, ?, ?, ?)').run(hash, verdict.verdict, verdict.fragment, verdict.reason, new Date().toISOString());
   return verdict;

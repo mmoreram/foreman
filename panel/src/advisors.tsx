@@ -20,7 +20,7 @@ import {
   type WebBlock,
   type SpecDoc,
   type State,
-  useDropdown,
+  SidePanel,
 } from './shared.tsx';
 
 /** A chess pawn: the mark of an advisor, someone who thinks with you rather than works the board. */
@@ -33,98 +33,6 @@ export function Pawn(props: { size?: number }) {
       <path d="M6.4 7.5h3.2c.1 1.9.8 3.4 2.2 4.6H4.2c1.4-1.2 2.1-2.7 2.2-4.6z" fill="currentColor" />
       <rect x="2.8" y="12.4" width="10.4" height="2.4" rx="1" fill="currentColor" />
     </svg>
-  );
-}
-
-/** Its tab on the top bar: its pawn in its colour, with its name only while you're in it (the rest say it on hover). */
-export function AdvisorTab(props: { advisor: AdvisorSummary; active: boolean; wide?: boolean }) {
-  const a = props.advisor;
-  const title = a.running
-    ? `${a.name} está respondiendo`
-    : a.proposals
-      ? `${a.name} propone pedirle algo al Chat: espera tu permiso`
-      : a.unread
-        ? `${a.name}: ${a.unread === 1 ? 'una respuesta sin leer' : `${a.unread} conversaciones con respuestas sin leer`}`
-        : `Habla con ${a.name}`;
-  return (
-    <a href={`#/advisor/${a.id}`} class={`advisor-tab ${props.active ? 'active' : ''} ${props.wide ? 'wide-only' : ''}`} style={{ '--c': a.color } as any} title={title} aria-label={title} aria-current={props.active ? 'page' : undefined}>
-      <Pawn size={15} />
-      {props.active && <span class="advisor-tab-name">{a.name}</span>}
-      {a.running > 0 ? <span class="spinner" aria-hidden="true" /> : a.proposals > 0 ? <span class="advisor-asks" aria-hidden="true">!</span> : a.unread > 0 ? <span class="advisor-unread" aria-hidden="true" /> : null}
-    </a>
-  );
-}
-
-/**
- * The advisors on the top bar. Up to four, all as pawns; with more, three pawns (the first ones,
- * with the one you're in always among them) and the rest under «+N ▾», with their names. On a
- * narrower screen the third pawn goes into the menu too.
- */
-export function AdvisorBar(props: { advisors: AdvisorSummary[]; active: string | null }) {
-  const menu = useDropdown('.advisor-more-menu, .advisor-more', 260);
-  const all = props.advisors;
-  if (!all.length) return null;
-  const SHOWN = 3;
-  let shown = all.length <= SHOWN + 1 ? all : all.slice(0, SHOWN);
-  const current = all.find((a) => a.id === props.active);
-  if (current && !shown.includes(current)) shown = [...shown.slice(0, SHOWN - 1), current];
-  const rest = all.filter((a) => !shown.includes(a));
-  // The one that goes into the menu on a narrower screen: the last pawn, unless it's the one you're in.
-  const third = rest.length ? shown.filter((a) => a !== current)[SHOWN - 1] ?? shown.filter((a) => a !== current).at(-1) : undefined;
-  const running = rest.some((a) => a.running > 0);
-  const unread = rest.some((a) => a.unread > 0);
-  const asks = rest.some((a) => a.proposals > 0);
-  return (
-    <nav class="advisor-tabs" aria-label="Consejeros">
-      {shown.map((a) => (
-        <AdvisorTab advisor={a} active={a.id === props.active} key={a.id} wide={a === third} />
-      ))}
-      {rest.length > 0 && (
-        <>
-          <button
-            ref={menu.button}
-            class="advisor-more"
-            aria-expanded={menu.open}
-            aria-haspopup="menu"
-            title={`${rest.length} consejeros más${running ? ': alguno está respondiendo' : asks ? ': alguno espera tu permiso' : unread ? ': alguno tiene respuestas sin leer' : ''}`}
-            onClick={menu.toggle}
-          >
-            <span class="advisor-more-count">+{rest.length}</span>
-            {third && <span class="advisor-more-count narrow">+{rest.length + 1}</span>}
-            {running ? <span class="spinner" aria-hidden="true" /> : asks ? <span class="advisor-asks" aria-hidden="true">!</span> : unread ? <span class="advisor-unread" aria-hidden="true" /> : null}
-            <span aria-hidden="true">▾</span>
-          </button>
-          {menu.open && (
-            <div class="more-menu advisor-more-menu" role="menu" style={menu.style}>
-              {(third ? [third, ...rest] : rest).map((a) => (
-                <a
-                  role="menuitem"
-                  href={`#/advisor/${a.id}`}
-                  key={a.id}
-                  class={a === third ? 'narrow-only' : ''}
-                  style={{ '--c': a.color } as any}
-                  onClick={() => menu.setOpen(false)}
-                >
-                  <span class="advisor-more-name">
-                    <Pawn size={15} />
-                    {a.name}
-                  </span>
-                  {a.running > 0 ? (
-                    <span class="spinner" aria-label="respondiendo" />
-                  ) : a.proposals > 0 ? (
-                    <span class="advisor-asks" aria-label="espera tu permiso">
-                      !
-                    </span>
-                  ) : a.unread > 0 ? (
-                    <span class="advisor-unread" aria-label="sin leer" />
-                  ) : null}
-                </a>
-              ))}
-            </div>
-          )}
-        </>
-      )}
-    </nav>
   );
 }
 
@@ -314,6 +222,7 @@ export function AdvisorView(props: {
   const [pane, setPane] = useState<'doc' | 'chat'>('doc');
   const suffix = props.doc ? `/d/${encodeURIComponent(props.doc)}` : '';
   const [view, setView] = useState<View | null>(null);
+  const [configuring, setConfiguring] = useState(false);
   const [error, setError] = useState('');
   const [sending, setSending] = useState(false);
   const draftKey = `advisor-draft${BASE}:${props.advisor}:${current ?? 'new'}`;
@@ -439,7 +348,11 @@ export function AdvisorView(props: {
             <strong>{a.name}</strong>
             <span class="meta">Consejero · {a.model[0].toUpperCase() + a.model.slice(1)}</span>
           </div>
+          <button class="icon-button advisor-gear" onClick={() => setConfiguring(true)} title={`Configurar ${a.name}`} aria-label={`Configurar ${a.name}`}>
+            ⚙
+          </button>
         </div>
+        {configuring && <AdvisorEditor state={props.state} id={a.id} close={() => setConfiguring(false)} />}
         {docs && docs.length > 0 && (
           <nav class="advisor-docs" aria-label="Documentos que ha escrito">
             <h3>Documentos</h3>
@@ -670,36 +583,40 @@ const TEMPLATES: { label: string; name: string; role: string }[] = [
   },
 ];
 
-type Draft = { id?: string; name: string; role: string; model: string; color: string; chatMode: ChatMode };
+type Draft = { id?: string; name: string; role: string; model: string; color: string; chatMode: ChatMode; lan: boolean };
 
-/** For Configuración: the project's advisors, to add, change and take out. */
-export function AdvisorsSettings(props: { state: State }) {
+/**
+ * An advisor's settings, in their side panel: the one place to change it, opened from Configuración
+ * and from its own view.
+ */
+export function AdvisorEditor(props: { state: State; id: string | null; close: () => void }) {
   const advisors = props.state.advisors ?? [];
   const [editing, setEditing] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-
-  const open = async (id?: string) => {
+  useEffect(() => {
     setError('');
-    if (!id) {
+    if (!props.id) {
       // The first colour no other advisor has.
       const color = COLORS.find((c) => !advisors.some((a) => a.color.toLowerCase() === c)) ?? COLORS[advisors.length % COLORS.length];
-      return setEditing({ name: '', role: '', model: 'opus', color, chatMode: 'ask' });
+      return setEditing({ name: '', role: '', model: 'opus', color, chatMode: 'ask', lan: false });
     }
-    try {
-      const a = (await api<Advisor[]>('/api/advisors')).find((x) => x.id === id);
-      if (a) setEditing({ id: a.id, name: a.name, role: a.role, model: a.model, color: a.color, chatMode: a.chatMode });
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  };
+    api<Advisor[]>('/api/advisors').then(
+      (list) => {
+        const a = list.find((x) => x.id === props.id);
+        if (!a) return setError('Ese consejero ya no existe.');
+        setEditing({ id: a.id, name: a.name, role: a.role, model: a.model, color: a.color, chatMode: a.chatMode, lan: !!a.lan });
+      },
+      (e) => setError((e as Error).message),
+    );
+  }, [props.id]);
   const save = async () => {
     if (!editing) return;
     setBusy(true);
     setError('');
     try {
       const a = await api<Advisor>('/api/advisors', editing);
-      setEditing(null);
+      props.close();
       if (!editing.id) location.hash = `/advisor/${a.id}`;
     } catch (e) {
       setError((e as Error).message);
@@ -707,48 +624,22 @@ export function AdvisorsSettings(props: { state: State }) {
       setBusy(false);
     }
   };
-  const remove = async (a: AdvisorSummary) => {
-    if (!confirm(`¿Quitar a ${a.name}? Se borran también todas sus conversaciones. Los documentos que escribió se quedan.`)) return;
+  const remove = async () => {
+    if (!editing?.id || !confirm(`¿Quitar a ${editing.name}? Se borran también todas sus conversaciones. Los documentos que escribió se quedan.`)) return;
     try {
-      await api(`/api/advisors/${a.id}/remove`, {});
+      await api(`/api/advisors/${editing.id}/remove`, {});
+      props.close();
+      if (location.hash.startsWith(`#/advisor/${editing.id}`)) location.hash = '/board';
     } catch (e) {
       setError((e as Error).message);
     }
   };
   const set = (patch: Partial<Draft>) => setEditing((d) => (d ? { ...d, ...patch } : d));
-
   return (
-    <section class="settings-card">
-      <h2>
-        <Pawn /> Consejeros
-      </h2>
-      <p class="meta">
-        Agentes que no trabajan en el tablero: hablas con ellos en conversaciones guardadas para pensar el producto y decidir. Leen el código, las specs, el TODO y los tickets, buscan en la web y solo escriben documentos en las carpetas de specs. Cada uno sale arriba, en la barra. Como mucho {MAX_ADVISORS}.
-      </p>
-      {advisors.map((a) => (
-        <div class="advisor-setting" key={a.id} style={{ '--c': a.color } as any}>
-          <span class="advisor-mark">
-            <Pawn />
-          </span>
-          <strong>{a.name}</strong>
-          <span class="meta">
-            {a.model} · {a.chatMode === 'free' ? 'pide al Chat sin preguntar' : 'pide permiso para el Chat'}
-          </span>
-          <a href={`#/advisor/${a.id}`}>Abrir</a>
-          <button class="link" onClick={() => open(a.id)}>
-            Editar
-          </button>
-          <button class="link" onClick={() => remove(a)}>
-            Quitar
-          </button>
-        </div>
-      ))}
-      {!editing && advisors.length < MAX_ADVISORS && (
-        <div class="actions">
-          <button onClick={() => open()}>Añadir un consejero</button>
-        </div>
-      )}
-      {editing && (
+    <SidePanel config title={props.id ? `Configurar ${editing?.name || 'el consejero'}` : 'Nuevo consejero'} close={props.close}>
+      {!editing ? (
+        <p class={error ? 'error' : 'meta'}>{error || 'Cargando…'}</p>
+      ) : (
         <form
           class="advisor-form"
           onSubmit={(e) => {
@@ -824,18 +715,114 @@ export function AdvisorsSettings(props: { state: State }) {
               </span>
             </label>
           </fieldset>
+          <LanSetting on={editing.lan} set={(lan) => set({ lan })} who="el consejero" />
           {error && <p class="error">{error}</p>}
           <div class="actions">
-            <button type="button" onClick={() => setEditing(null)} disabled={busy}>
+            <button type="button" onClick={props.close} disabled={busy}>
               Cancelar
             </button>
+            {editing.id && (
+              <button type="button" class="danger-link" onClick={remove} disabled={busy}>
+                Quitar el consejero
+              </button>
+            )}
             <button class="primary" type="submit" disabled={busy || !editing.name.trim() || !editing.role.trim()}>
               {editing.id ? 'Guardar' : 'Crear'}
             </button>
           </div>
         </form>
       )}
-      {error && !editing && <p class="error">{error}</p>}
+    </SidePanel>
+  );
+}
+
+/** For Configuración: the project's advisors; each one's settings open in its side panel. */
+export function AdvisorsSettings(props: { state: State }) {
+  const advisors = props.state.advisors ?? [];
+  const [editor, setEditor] = useState<string | null>(null);
+  return (
+    <section class="settings-card">
+      <h2>
+        <Pawn /> Consejeros
+      </h2>
+      <p class="meta">
+        Agentes que no trabajan en el tablero: hablas con ellos en conversaciones guardadas para pensar el producto y decidir. Leen el código, las specs, el TODO y los tickets, buscan en la web y solo escriben documentos en las carpetas de specs. Cada uno sale arriba, en la barra. Como mucho {MAX_ADVISORS}.
+      </p>
+      {advisors.map((a) => (
+        <div class="advisor-setting" key={a.id} style={{ '--c': a.color } as any}>
+          <span class="advisor-mark">
+            <Pawn />
+          </span>
+          <strong>{a.name}</strong>
+          <span class="meta">
+            {a.model} · {a.chatMode === 'free' ? 'pide al Chat sin preguntar' : 'pide permiso para el Chat'}
+          </span>
+          <a href={`#/advisor/${a.id}`}>Abrir</a>
+          <button class="link" onClick={() => setEditor(a.id)}>
+            Configurar
+          </button>
+        </div>
+      ))}
+      {advisors.length < MAX_ADVISORS && (
+        <div class="actions">
+          <button onClick={() => setEditor('new')}>Añadir un consejero</button>
+        </div>
+      )}
+      {editor && <AdvisorEditor state={props.state} id={editor === 'new' ? null : editor} close={() => setEditor(null)} />}
     </section>
+  );
+}
+
+/**
+ * «Red local» (src/lan.ts): whether it may read the local network, with the networks this machine
+ * is on and the ones the person adds (for the whole project). Also in an agent's settings.
+ */
+export function LanSetting(props: { on: boolean; set: (on: boolean) => void; who: string }) {
+  const [info, setInfo] = useState<{ networks: { cidr: string; from: string }[]; extra: string[] } | null>(null);
+  const [extra, setExtra] = useState('');
+  const [error, setError] = useState('');
+  const [saved, setSaved] = useState(false);
+  useEffect(() => {
+    if (props.on && !info) api<{ networks: { cidr: string; from: string }[]; extra: string[] }>('/api/lan').then((i) => (setInfo(i), setExtra(i.extra.join(', '))), () => {});
+  }, [props.on]);
+  const saveExtra = async () => {
+    try {
+      const i = await api<{ networks: { cidr: string; from: string }[]; extra: string[] }>('/api/lan', { extra });
+      setInfo(i);
+      setError('');
+      setSaved(true);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  return (
+    <div class="lan-setting">
+      <label class="check">
+        <input type="checkbox" checked={props.on} onChange={(e) => props.set(e.currentTarget.checked)} />
+        <span>
+          <strong>Red local</strong>{' '}
+          <span class="meta">
+            Puede mirar la red de este ordenador, solo leyendo: hacer ping, buscar qué aparatos hay (y si alguno es una Raspberry Pi), ver qué puertos tienen abiertos, resolver nombres como raspberrypi.local y el estado de la página de un aparato. Nunca internet, ni este mismo ordenador, ni envía nada. A {props.who} no le quita la web.
+          </span>
+        </span>
+      </label>
+      {props.on && info && (
+        <div class="lan-nets">
+          <p class="meta">
+            {info.networks.length ? <>Redes que ve: {info.networks.map((n) => `${n.cidr} (${n.from})`).join(' · ')}</> : 'Este ordenador no está en ninguna red local.'}
+          </p>
+          <label>
+            <span class="meta">Otras redes tuyas (privadas, separadas por comas; para todo el proyecto)</span>
+            <span class="lan-extra">
+              <input value={extra} placeholder="192.168.50.0/24" onInput={(e) => (setExtra(e.currentTarget.value), setSaved(false))} />
+              <button type="button" onClick={saveExtra}>
+                {saved ? 'Redes guardadas' : 'Guardar redes'}
+              </button>
+            </span>
+          </label>
+          {error && <p class="error">{error}</p>}
+        </div>
+      )}
+    </div>
   );
 }

@@ -211,6 +211,24 @@ function ResultView(props: { result: ReportTicket['result'] }) {
           <strong>Comprobado:</strong> {res.verified}
         </p>
       )}
+      {res.checks && res.checks.length > 0 && (
+        <details class="report-checks">
+          <summary>
+            <strong>Comprobaciones de Foreman:</strong>{' '}
+            {res.checks.map((c) => (
+              <span key={c.name} class={`check-pill ${c.ok ? 'ok' : 'bad'}`}>
+                {c.ok ? '✓' : '✗'} {c.name} · {Math.max(1, Math.round(c.ms / 1000))} s
+              </span>
+            ))}
+          </summary>
+          {res.checks.map((c) => (
+            <div key={c.name}>
+              <p class="meta">{c.name}</p>
+              <pre class="check-output">{c.output || '(sin salida)'}</pre>
+            </div>
+          ))}
+        </details>
+      )}
       {res.files.length > 0 && (
         <details class="report-files">
           <summary>

@@ -169,15 +169,19 @@ export function DaySummaryBar(props: { state: State; agent: string; setAgent: (i
 }
 
 export function AlertList(props: { alerts: Alert[]; open: (id: number) => void }) {
-  if (!props.alerts.length) return null;
-  const warn = props.alerts.filter((a) => a.level === 'warn').length;
+  // Hidden at once on «Descartar»; the server keeps it hidden while it says the same.
+  const [gone, setGone] = useState<string[]>([]);
+  const alerts = props.alerts.filter((a) => !a.key || !gone.includes(a.key));
+  if (!alerts.length) return null;
+  const dismiss = (key: string) => (setGone((g) => [...g, key]), api('/api/alerts/dismiss', { key }).catch(() => setGone((g) => g.filter((k) => k !== key))));
+  const warn = alerts.filter((a) => a.level === 'warn').length;
   return (
     <details class="alerts" open={warn > 0}>
       <summary>
-        ⚠ {props.alerts.length} {props.alerts.length === 1 ? 'cosa' : 'cosas'} que revisar
+        ⚠ {alerts.length} {alerts.length === 1 ? 'cosa' : 'cosas'} que revisar
       </summary>
       <ul>
-        {props.alerts.map((a, k) => (
+        {alerts.map((a, k) => (
           <li class={a.level} key={k}>
             <Markdown text={a.text} />
             <span class="alert-links">
@@ -186,6 +190,11 @@ export function AlertList(props: { alerts: Alert[]; open: (id: number) => void }
                   <span class="ref">#{id}</span>
                 </button>
               ))}
+              {a.key && (
+                <button class="link alert-dismiss" onClick={() => dismiss(a.key!)} title="No volver a mostrarlo mientras diga lo mismo de los mismos tickets">
+                  Descartar
+                </button>
+              )}
             </span>
           </li>
         ))}

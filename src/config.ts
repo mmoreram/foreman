@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
+import { parseChecks, type Check } from './checks.ts';
 import { parseSubagents, type ProjectSubagent } from './subagents.ts';
 
 export type AgentConfig = {
@@ -32,6 +33,12 @@ export type AgentConfig = {
    * not in the foreman.json; Bus.syncMachineAgents puts them here.
    */
   machine?: string;
+  /** Gives it Foreman's browser (the browse tool, browser.ts): a headless Chrome to try the web like a person. */
+  browser?: boolean;
+  /** Gives it the local network, read only (lan.ts): ping, finding devices, ports, names. */
+  lan?: boolean;
+  /** Set when it was added from Foreman's catalog (catalog.ts): the role it came from. */
+  catalog?: string;
 };
 
 /** One MCP server, in the shape of .mcp.json. */
@@ -158,6 +165,8 @@ export type Config = {
   agents: AgentConfig[];
   /** The project's subagents, on top of Foreman's (see subagents.ts); false takes one of Foreman's out. */
   subagents: Record<string, ProjectSubagent | false>;
+  /** Commands Foreman runs before a ticket that changed files closes as done (checks.ts). */
+  checks: Check[];
 };
 
 const DEFAULT_LIMITS: Limits = {
@@ -270,6 +279,7 @@ export function configFrom(raw: any, file: string): Config {
     limits,
     agents,
     subagents: parseSubagents(raw.subagents),
+    checks: parseChecks(raw.checks),
   };
 }
 
