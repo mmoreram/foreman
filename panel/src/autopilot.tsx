@@ -1,7 +1,12 @@
 import { useEffect, useState } from 'preact/hooks';
 import { Gallery } from './gallery.tsx';
 import { Markdown } from './markdown.tsx';
-import { ago, api, BASE, Chip, PEOPLE, STATUS_LABEL, url, type CalendarOccurrence, type Schedule, type ScheduleRun, type State } from './shared.tsx';
+import { ago, api, BASE, Chip, PEOPLE, STATUS_LABEL, url, type CalendarOccurrence, type Publication, type Schedule, type ScheduleRun, type State } from './shared.tsx';
+
+/** A post's state, in Programados. */
+const PUB_STATUS: Record<Publication['status'], string> = { pending: 'Espera tu aprobación', approved: 'Aprobada', publishing: 'Publicándose', published: 'Publicada', failed: 'Falló' };
+const openPost = (id: number) => (location.hash = `#/instagram/${id}`);
+const pubThumb = (p: Publication) => url(`/api/instagram/${p.id}/images/01.jpg`);
 
 const STATUS: Record<Schedule['status'], string> = { active: 'Activa', paused: 'En pausa', finished: 'Terminada', deleted: 'Borrada' };
 const OUTCOME: Record<ScheduleRun['outcome'], string> = {
@@ -42,17 +47,19 @@ function readPrefs(): Prefs {
 }
 
 /**
- * The autopilot's schedules. A planner creates and edits them from the chat or its tickets;
- * here the person sees them as a list or on a calendar, and pauses, resumes, launches or deletes them.
+ * Programados: everything that happens on its own at its time. The autopilot's schedules (tickets
+ * Foreman opens; a planner creates and edits them from the chat or its tickets, the person pauses,
+ * resumes, launches or deletes them here) and what a plugin publishes (Instagram posts, opened to
+ * look at or approve), as a list or on a calendar.
  */
 export function AutopilotView(props: { state: State; version: number; open: (id: number) => void }) {
-  const [data, setData] = useState<{ timezone: string; schedules: Schedule[] } | null>(null);
+  const [data, setData] = useState<{ timezone: string; schedules: Schedule[]; publications?: Publication[] } | null>(null);
   const [expanded, setExpanded] = useState<number | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
   const [prefs, setPrefsState] = useState(readPrefs);
   const [error, setError] = useState('');
   useEffect(() => {
-    api<{ timezone: string; schedules: Schedule[] }>('/api/schedules').then(setData, (e) => setError(e.message));
+    api<{ timezone: string; schedules: Schedule[]; publications?: Publication[] }>('/api/schedules').then(setData, (e) => setError(e.message));
   }, [props.version]);
   const setPrefs = (p: Partial<Prefs>) => {
     const next = { ...prefs, ...p };
@@ -81,12 +88,14 @@ export function AutopilotView(props: { state: State; version: number; open: (id:
   if (!data) return <p class="empty">{error || 'Cargando…'}</p>;
   const planners = props.state.planners.map((p) => props.state.agents.find((a) => a.id === p)?.name ?? p).join(', ');
   const detail = selected === null ? null : data.schedules.find((s) => s.id === selected);
+  const pubs = data.publications ?? [];
   return (
     <main class={`autopilot ${prefs.view === 'calendar' ? 'calendar-view' : ''} ${detail ? 'has-detail' : ''}`}>
       <p class="meta">
-        Programaciones: tickets que Foreman abre solo, a su hora ({data.timezone}). Se crean y se cambian hablando con {planners || 'un planificador'} en
-        el Chat; aquí puedes pausarlas, lanzarlas ya o borrarlas. Con el proyecto en pausa no se abre nada, y lo que se pierda con Foreman parado se abre
-        una vez al volver si han pasado menos de {props.state.limits.scheduleCatchUpHours ?? 12} h.
+        Lo que pasa solo, a su hora ({data.timezone}). Las <strong>programaciones</strong> son tickets que Foreman abre: se crean y se cambian hablando con{' '}
+        {planners || 'un planificador'} en el Chat, y aquí puedes pausarlas, lanzarlas ya o borrarlas. Con el proyecto en pausa no se abre nada, y lo que se
+        pierda con Foreman parado se abre una vez al volver si han pasado menos de {props.state.limits.scheduleCatchUpHours ?? 12} h.
+        {pubs.length > 0 || props.state.plugins?.instagram ? ' Las publicaciones de Instagram las publica Foreman a su hora, una vez que las apruebas: pulsa una para verla.' : ''}
       </p>
       <div class="segmented" role="group" aria-label="Vista">
         <button aria-pressed={prefs.view === 'list'} onClick={() => setPrefs({ view: 'list' })}>
@@ -97,9 +106,9 @@ export function AutopilotView(props: { state: State; version: number; open: (id:
         </button>
       </div>
       {error && <p class="error">{error}</p>}
-      {!data.schedules.length && <p class="empty">No hay programaciones. Pídele una en el Chat: «cada lunes a las 9:00, planifica la semana».</p>}
+      {!data.schedules.length && !pubs.length && <p class="empty">No hay nada programado. Pídele una programación en el Chat: «cada lunes a las 9:00, planifica la semana».</p>}
       {prefs.view === 'calendar' ? (
-        data.schedules.length > 0 && (
+        (data.schedules.length > 0 || pubs.length > 0 || !!props.state.plugins?.instagram) && (
           <CalendarView
             schedules={data.schedules}
             timezone={data.timezone}
@@ -111,6 +120,35 @@ export function AutopilotView(props: { state: State; version: number; open: (id:
           />
         )
       ) : (
+        <>
+        {pubs.length > 0 && (
+          <section class="pubs">
+            <h3>Publicaciones de Instagram</h3>
+            <ol class="schedules">
+              {pubs.map((p) => (
+                <li class={`schedule pub ${p.status}`} key={`p${p.id}`}>
+                  <div class="schedule-main">
+                    <span class={`badge pub-${p.status}`}>{PUB_STATUS[p.status]}</span>
+                    {p.agent && <Chip id={p.agent} />}
+                    <button class="link schedule-title" onClick={() => openPost(p.id)}>
+                      <strong>{p.title}</strong>
+                    </button>
+                    {p.images > 0 && (
+                      <button class="schedule-thumb" onClick={() => openPost(p.id)} title="Ver el post">
+                        <img src={pubThumb(p)} alt="" loading="lazy" />
+                        {p.images > 1 && <span class="gallery-n">{p.images}</span>}
+                      </button>
+                    )}
+                  </div>
+                  <div class="meta schedule-when">
+                    {p.status === 'pending' ? `Saldría el ${local(p.at, data.timezone)}, si lo apruebas` : `Sale el ${local(p.at, data.timezone)} (${until(p.at)})`}
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </section>
+        )}
+        {pubs.length > 0 && data.schedules.length > 0 && <h3 class="pubs-after">Programaciones</h3>}
         <ol class="schedules">
           {data.schedules.map((s) => (
             <li class={`schedule ${s.status}`} key={s.id}>
@@ -165,6 +203,7 @@ export function AutopilotView(props: { state: State; version: number; open: (id:
             </li>
           ))}
         </ol>
+        </>
       )}
       {detail && <ScheduleDetail s={detail} timezone={data.timezone} version={props.version} act={act} open={openTicket} close={() => setSelected(null)} />}
     </main>
@@ -321,17 +360,19 @@ function CalendarView(props: {
   const [agent, setAgent] = useState('');
   const [hideRecurring, setHideRecurring] = useState(false);
   const [items, setItems] = useState<CalendarOccurrence[] | null>(null);
+  const [pubs, setPubs] = useState<Publication[]>([]);
   const [error, setError] = useState('');
   const { from, to, month } = range(props.mode, cursor);
   useEffect(() => {
-    api<{ occurrences: CalendarOccurrence[] }>(`/api/schedules/calendar?from=${from}&to=${to}`).then(
-      (d) => (setItems(d.occurrences), setError('')),
+    api<{ occurrences: CalendarOccurrence[]; publications?: Publication[] }>(`/api/schedules/calendar?from=${from}&to=${to}`).then(
+      (d) => (setItems(d.occurrences), setPubs(d.publications ?? []), setError('')),
       (e) => setError(e.message),
     );
   }, [from, to, props.version]);
 
   const byId = new Map(props.schedules.map((s) => [s.id, s]));
-  const agents = [...new Set(props.schedules.map((s) => s.template.to))];
+  const agents = [...new Set([...props.schedules.map((s) => s.template.to), ...pubs.map((p) => p.agent).filter((a): a is string => !!a)])];
+  const shownPubs = pubs.filter((p) => !agent || p.agent === agent);
   const shown = (items ?? []).filter((o) => {
     const s = byId.get(o.scheduleId);
     return s && (!agent || s.template.to === agent) && !(hideRecurring && s.when.repeat);
@@ -390,7 +431,11 @@ function CalendarView(props: {
             </div>
           ))}
         {days.map((d) => {
-          const list = shown.filter((o) => o.date === d);
+          // Schedules and posts of the day, by time.
+          const list = [
+            ...shown.filter((o) => o.date === d).map((o) => ({ time: o.time, o, p: null as Publication | null })),
+            ...shownPubs.filter((p) => p.date === d).map((p) => ({ time: p.time, o: null as CalendarOccurrence | null, p })),
+          ].sort((x, y) => x.time.localeCompare(y.time));
           const outside = month !== null && d.slice(0, 7) !== month;
           const cut = props.mode === 'month' ? MONTH_CELL : Infinity;
           return (
@@ -399,9 +444,13 @@ function CalendarView(props: {
                 <span class={`cal-short ${props.mode === 'month' ? 'cal-num' : ''}`}>{fmt(d, props.mode === 'week' ? { weekday: 'short', day: 'numeric' } : { day: 'numeric' })}</span>
                 <span class="cal-date-long">{fmt(d, { weekday: 'long', day: 'numeric', month: 'long' })}</span>
               </div>
-              {list.slice(0, cut).map((o) => (
-                <Occurrence o={o} s={byId.get(o.scheduleId)!} compact={props.mode === 'month'} select={props.select} open={props.open} key={`${o.scheduleId}-${o.at}-${o.state}`} />
-              ))}
+              {list.slice(0, cut).map(({ o, p }) =>
+                p ? (
+                  <PubOccurrence p={p} compact={props.mode === 'month'} key={`p${p.id}`} />
+                ) : (
+                  <Occurrence o={o!} s={byId.get(o!.scheduleId)!} compact={props.mode === 'month'} select={props.select} open={props.open} key={`${o!.scheduleId}-${o!.at}-${o!.state}`} />
+                ),
+              )}
               {list.length > cut && (
                 <button class="link cal-more" onClick={() => (setCursor(d), props.setMode('week'))}>
                   y {list.length - cut} más
@@ -411,8 +460,25 @@ function CalendarView(props: {
           );
         })}
       </div>
-      {items && !shown.length && <p class="empty cal-none">{items.length ? 'Nada con estos filtros en estas fechas.' : 'Nada programado en estas fechas.'}</p>}
+      {items && !shown.length && !shownPubs.length && <p class="empty cal-none">{items.length || pubs.length ? 'Nada con estos filtros en estas fechas.' : 'Nada programado en estas fechas.'}</p>}
     </section>
+  );
+}
+
+/** An Instagram post in the calendar: opens to look at it (and approve it, if it waits). */
+function PubOccurrence(props: { p: Publication; compact: boolean }) {
+  const { p } = props;
+  return (
+    <div class={`occ occ-pub pub-${p.status}`} title={`Instagram · ${p.title} · ${PUB_STATUS[p.status]}`}>
+      <button class="occ-open" onClick={() => openPost(p.id)}>
+        {p.images > 0 && p.status !== 'published' && <img class="occ-thumb" src={pubThumb(p)} alt="" loading="lazy" />}
+        <span class="occ-text">
+          <span class="occ-time">{p.time}</span> <span class="occ-ig">Instagram</span>
+          <span class="occ-title">{p.title}</span>
+          {!props.compact && <span class="occ-meta">{PUB_STATUS[p.status]}</span>}
+        </span>
+      </button>
+    </div>
   );
 }
 

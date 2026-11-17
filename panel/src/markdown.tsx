@@ -79,11 +79,18 @@ function blocks(lines: string[]): VNode[] {
     }
     if (bullet(line) || numbered(line)) {
       const ordered = !bullet(line);
+      // Levels are measured from the list's first line, whatever its indent: a nested list that
+      // still starts indented once its parent's indent is taken off is a list too. (Measuring from
+      // column 0 refused its first item and never moved on: the panel hung on such a message.)
+      const base = (ordered ? numbered(line) : bullet(line))![1].length;
+      const indentOf = (l: string) => l.match(/^\s*/)![0].length;
       const items: string[][] = [];
       while (i < lines.length) {
         const m = ordered ? numbered(lines[i]) : bullet(lines[i]);
-        if (m && m[1].length < 2) items.push([m[2]]);
-        else if (items.length && lines[i].trim() && /^\s+/.test(lines[i])) items[items.length - 1].push(lines[i].replace(/^\s{2,4}/, ''));
+        if (m && m[1].length <= base + 1) items.push([m[2]]);
+        else if (items.length && lines[i].trim() && indentOf(lines[i]) > base) items[items.length - 1].push(lines[i].slice(Math.min(indentOf(lines[i]), base + 2)));
+        // A blank line inside an item, when what follows still belongs to it.
+        else if (items.length && !lines[i].trim() && i + 1 < lines.length && lines[i + 1].trim() && indentOf(lines[i + 1]) > base + 1) items[items.length - 1].push('');
         else break;
         i++;
       }
@@ -103,6 +110,8 @@ function blocks(lines: string[]): VNode[] {
       !(lines[i].includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1]))
     )
       para.push(lines[i++]);
+    // Whatever no rule took still moves on, as text: a line must never be read twice.
+    if (!para.length) para.push(lines[i++]);
     out.push(<p>{para.flatMap((l, k) => (k ? [<br />, ...inline(l)] : inline(l)))}</p>);
   }
   return out;

@@ -156,7 +156,7 @@ Para «lanzar ya» basta con `create_ticket`, que ya existe; por eso no hay una 
 
 ### 1.7 Panel
 
-Una pestaña nueva, **Autopilot**, con una fila por programación:
+Una pestaña nueva, **Autopilot** (desde el 16 de noviembre de 2026, **Programados**: enseña también las publicaciones de Instagram del plugin, ver `specs/plugins.md`), con una fila por programación:
 - estado (activa, en pausa con quién la pausó, terminada);
 - para quién y el título;
 - la regla en palabras;

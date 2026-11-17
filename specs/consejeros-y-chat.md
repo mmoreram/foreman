@@ -20,6 +20,7 @@ Un consejero piensa con la persona y escribe specs, pero no podía hacer que nad
 - El consejero se entera en su siguiente turno de lo que decidió la persona (enviada, retocada con el texto final, descartada o fallida).
 - Límites: 5 propuestas esperando por conversación; en «Libre», 10 al día por consejero, y pasado eso vuelve a pedir permiso.
 - Panel: tarjeta en la conversación del consejero, «!» en su peón mientras espera, modo en su ficha de Configuración y etiqueta del consejero en el mensaje del Chat.
+- Contexto (pedido el 17 de noviembre de 2026): cada conversación de un consejero mide su contexto y compacta como las del Chat (`src/context.ts`, compartido): la píldora junto al título, fuera del scroll, «Compactar ahora» y «Compactar sola» por conversación (columnas `context_*`, `auto_compact` y `compactions` de `advisor_conversations`).
 
 ## Lo que no hace
 

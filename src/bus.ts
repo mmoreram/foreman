@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readSync, closeSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, closeSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { canMessage, HUMAN, type AgentConfig, type Config } from './config.ts';
@@ -9,6 +9,9 @@ import {
 import { checkAnswers, formatAnswers, normalizeForm, type Form, type FormAnswers } from './forms.ts';
 import { findTodo, markTodoDone, readTodo, type TodoRef } from './todo.ts';
 import { BUTTON_LIMITS, normalizeButton, type ButtonRun, type PanelButton } from './buttons.ts';
+import { findArtifact, upsertArtifact, type Artifact } from './artifacts.ts';
+import { LINK_LIMITS, linkImageType, upsertLink, type BarLink } from './links.ts';
+import { Approvals, APPROVALS_SCHEMA } from './plugins.ts';
 import {
   budgetBlock, checkMetric, lastNumber, LOOP_DEFAULTS, LOOP_FAILURES_IN_A_ROW, LOOP_MEASURE_FRESH_MS, LOOP_MIN_GAP_MS, LOOP_QUOTA_FRESH_MS, LOOP_STALLED_TURNS, LOOP_WAIT_DEFAULT_MIN, LOOP_WAIT_RANGE_MIN, reached, showValue, weeklyPace,
   type Loop, type LoopGate, type LoopInput, type LoopMeasure, type LoopMetric, type LoopTurn,
@@ -20,7 +23,31 @@ import { UsageStore, type UsageContext, type UsageMeter } from './usage.ts';
 export type Status = 'backlog' | 'doing' | 'waiting' | 'done';
 export type Outcome = 'done' | 'failed' | 'cancelled';
 /** What a `doing` ticket is waiting on while no agent runs it. `waiting` tickets always wait on the human. */
-export type Awaiting = 'children' | 'requester' | 'human' | 'tickets' | 'task' | 'timer' | 'machine';
+export type Awaiting = 'children' | 'requester' | 'human' | 'tickets' | 'task' | 'timer' | 'machine' | 'spec';
+
+/**
+ * A ticket's specification (specs/especificaciones.md): what it will do and how, with what others
+ * need to work at the same time. Published with publish_spec; the answers to other tickets'
+ * questions are added to it. `readers`: the tickets that relied on it, told when it changes.
+ */
+export type Contract = { text: string; version: number; at: string; readers: number[] };
+
+/** A question one ticket asked another about its specification (ask_spec). */
+export type SpecQuestion = {
+  id: number;
+  fromTicket: number;
+  toTicket: number;
+  agent: string;
+  questions: string;
+  answer: string | null;
+  /** Who answered: the agent itself, or a read-only copy of its conversation. */
+  answeredBy: 'agent' | 'fork' | null;
+  status: 'pending' | 'answered' | 'dropped';
+  /** A copy of the conversation tried and couldn't: it's the agent's to answer. */
+  forkFailed: boolean;
+  createdAt: string;
+  answeredAt: string | null;
+};
 /**
  * How an agent decides when there are options: «ask» asks the person every time; «safe» takes the
  * option it recommends except for anything irreversible or outward (the default, as it always
@@ -33,7 +60,8 @@ export const DECISION_MODES: DecisionMode[] = ['ask', 'safe', 'auto'];
 export const MODELS = ['opus', 'sonnet', 'haiku'] as const;
 export type ModelChoice = (typeof MODELS)[number];
 export const DEFAULT_MODEL: ModelChoice = 'opus';
-export type MessageKind = 'note' | 'question' | 'answer' | 'result' | 'system' | 'step';
+/** «instructions»: what the planner tells the person a stuck ticket needs from her (see passToHuman). */
+export type MessageKind = 'note' | 'question' | 'answer' | 'result' | 'system' | 'step' | 'instructions';
 export type Priority = 'alta' | 'normal' | 'baja';
 export const PRIORITIES: Priority[] = ['alta', 'normal', 'baja'];
 
@@ -70,6 +98,8 @@ export type NewTicket = {
   parentId?: number | null;
   /** Tickets that have to close first: until then the dispatcher leaves it in the backlog. */
   after?: number[];
+  /** Tickets whose specification is enough to start (specs/especificaciones.md): it starts once they publish it. */
+  needsSpec?: number[];
   /** The Chat message this ticket was opened for: it goes into that message's report. */
   chatMessageId?: number | null;
 };
@@ -166,6 +196,21 @@ export const MAX_TICKET_IMAGE_BYTES = 200 * 1024 * 1024;
 
 /** Image types the panel can show and Claude Code's Read can open. No SVG: it can carry scripts. */
 export const IMAGE_TYPES: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
+/** Who sees first a ticket that would wait for the person (see routeToPlanner). */
+export type Unblocker = 'human' | 'planner';
+export const UNBLOCKERS: Unblocker[] = ['human', 'planner'];
+/** Questions and stops the planner can take in a row on one ticket before the next is the person's. */
+const ROUTE_LIMIT = 3;
+const ROUTED_MARK = 'para que lo resuelva por ti';
+/** The title of a planner's ticket that may only explain, never answer: see releaseWaiters. */
+const EXPLAIN_TITLE = 'Instrucciones para la persona: #';
+/** How the planner writes what a stuck ticket needs from the person (pass_to_human). */
+export const INSTRUCTIONS_GUIDE =
+  'Escríbelas para alguien que no ha leído el ticket, en Markdown corto y en este orden: ' +
+  '**Qué necesito de ti** (una frase: la decisión que tiene que tomar o lo que tiene que hacer), ' +
+  '**Para qué** (una o dos frases: qué se desbloquea con ello y por qué no puede decidirlo un agente) y ' +
+  '**Cómo** (los pasos, si hay que hacer algo: dónde, qué mirar; y qué responder: si hay opciones o formulario, cuál recomiendas y por qué). ' +
+  'Sin historial, sin detalles técnicos que no necesite para responder, sin repetir la pregunta entera.';
 export const MAX_IMAGES = 6;
 /** The most runs at the same time the panel offers. They share the repo, so more gets risky. */
 export const MAX_CONCURRENCY = 3;
@@ -214,6 +259,10 @@ export type Ticket = {
    * start, one in doing sleeps. When the last of them closes, it is cleared and the ticket goes on.
    */
   waitFor: number[];
+  /** Tickets whose specification it waits for (needs_spec): one in the backlog doesn't start until they publish it. */
+  specWait: number[];
+  /** Its specification, once published. */
+  contract: Contract | null;
   /** With awaiting «timer»: when it wakes to check on something again (check_back). */
   wakeAt: string | null;
   /** What it said it would check when it wakes. */
@@ -566,9 +615,17 @@ export type ChatConversation = {
   pinned: boolean;
   /** It has answers the person hasn't read. */
   unread: boolean;
+  /** How much of the model's context the conversation takes, as of its last answer; null before the first. */
+  context: { tokens: number; window: number; at: string } | null;
+  /** Compacts by itself at the project's threshold (limits.compactAtPercent); off: only by hand, or at the model's limit. */
+  autoCompact: boolean;
+  /** Each time it was compacted: by hand or by itself, and tokens before and after (the latest 50). */
+  compactions: ChatCompaction[];
   createdAt: string;
   updatedAt: string;
 };
+
+export type ChatCompaction = { at: string; trigger: 'manual' | 'auto'; before: number; after: number };
 
 export type ChatMessage = {
   id: number;
@@ -588,12 +645,21 @@ export type ChatMessage = {
 
 export class BusError extends Error {}
 
+/** Who writes what the supervisor does in a ticket (supervisor.ts). */
+export const SUPERVISOR = 'supervisor';
+/** How many times the supervisor sends one ticket on, at most: past that, the person sees it. */
+export const SUPERVISOR_MAX_CONTINUES = 2;
+/** What the supervisor did: let go of a ticket waiting on closed ones, woke one nobody would, sent one on, or left it to the person. */
+export type SupervisorAction = { id: number; at: string; ticketId: number; kind: 'release' | 'wake' | 'continue' | 'left'; summary: string; ref: number | null };
+/** A ticket waiting on the person that may only need «seguir»: what Haiku reads to decide. */
+export type SupervisorCandidate = { ticket: Ticket; ask: Message; question: Message | null; lastResult: string | null };
+
 /** The author of Foreman's own notes in the Chat (a ticket closed, a watch fired). */
 export const FOREMAN = 'foreman';
 
-/** A Chat message that gets the agent going: the person's, or a watch it asked for. */
+/** A Chat message that gets the agent going: the person's, a watch it asked for, or the Council (council.ts). */
 export function chatWakes(m: { author: string; via: string | null }): boolean {
-  return m.author === HUMAN || (m.author === FOREMAN && m.via === 'watch');
+  return m.author === HUMAN || (m.author === FOREMAN && (m.via === 'watch' || m.via === 'council'));
 }
 
 /** A watch the Chat put on tickets (watch_tickets). */
@@ -1049,6 +1115,16 @@ CREATE TABLE IF NOT EXISTS ghost_steps (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ghost_steps_run ON ghost_steps(run_id, n);
+-- The supervisor (specs/supervisor.md, supervisor.ts): what it did, and what it left to the person.
+CREATE TABLE IF NOT EXISTS supervisor_log (
+  id INTEGER PRIMARY KEY,
+  at TEXT NOT NULL,
+  ticket_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  ref INTEGER
+);
+CREATE INDEX IF NOT EXISTS supervisor_log_ticket ON supervisor_log(ticket_id, kind);
 `;
 
 const now = () => new Date().toISOString();
@@ -1080,6 +1156,8 @@ function toTicket(r: Record<string, any>): Ticket {
     wake: !!r.wake,
     awaiting: r.awaiting,
     waitFor: r.wait_for ? JSON.parse(r.wait_for) : [],
+    specWait: r.spec_wait ? JSON.parse(r.spec_wait) : [],
+    contract: r.contract ? JSON.parse(r.contract) : null,
     wakeAt: r.wake_at ?? null,
     checkBack: r.check_back ?? null,
     sessionId: r.session_id,
@@ -1158,7 +1236,18 @@ function chatTitle(body: string): string {
 }
 
 function toChatConversation(r: Record<string, any>): ChatConversation {
-  return { id: Number(r.id), agent: String(r.agent), title: String(r.title), pinned: !!r.pinned, unread: !!r.unread, createdAt: String(r.created_at), updatedAt: String(r.updated_at) };
+  return {
+    id: Number(r.id),
+    agent: String(r.agent),
+    title: String(r.title),
+    pinned: !!r.pinned,
+    unread: !!r.unread,
+    context: r.context_tokens != null ? { tokens: Number(r.context_tokens), window: Number(r.context_window ?? 200_000), at: String(r.context_at ?? r.updated_at) } : null,
+    autoCompact: r.auto_compact == null ? true : !!r.auto_compact,
+    compactions: r.compactions ? JSON.parse(String(r.compactions)) : [],
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  };
 }
 
 function toChatMessage(r: Record<string, any>): ChatMessage {
@@ -1298,6 +1387,9 @@ export class Bus {
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
+    // The plugins' approvals (plugins.ts, specs/plugins.md).
+    this.db.exec(APPROVALS_SCHEMA);
+    Approvals.migrate(this.db);
     this.migrate();
     this.usageStore = new UsageStore(this.db);
     this.syncMachineAgents();
@@ -1425,6 +1517,22 @@ export class Bus {
     if (!columns.has('lesson_due')) this.db.exec('ALTER TABLE tickets ADD COLUMN lesson_due TEXT');
     // The recipe run that opened it.
     if (!columns.has('recipe_run')) this.db.exec('ALTER TABLE tickets ADD COLUMN recipe_run INTEGER');
+    // Working in parallel on another ticket's specification (specs/especificaciones.md).
+    if (!columns.has('contract')) this.db.exec('ALTER TABLE tickets ADD COLUMN contract TEXT');
+    if (!columns.has('spec_wait')) this.db.exec('ALTER TABLE tickets ADD COLUMN spec_wait TEXT');
+    this.db.exec(`CREATE TABLE IF NOT EXISTS spec_questions (
+      id INTEGER PRIMARY KEY,
+      from_ticket INTEGER NOT NULL,
+      to_ticket INTEGER NOT NULL,
+      agent TEXT NOT NULL,
+      questions TEXT NOT NULL,
+      answer TEXT,
+      answered_by TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      fork_failed INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      answered_at TEXT
+    )`);
     this.migrateSearch();
     this.migrateTasks();
     const taskMessageColumns = new Set(this.db.prepare('PRAGMA table_info(task_messages)').all().map((c) => String(c.name)));
@@ -1437,6 +1545,13 @@ export class Bus {
     if (!chatColumns.has('answers')) this.db.exec('ALTER TABLE chat ADD COLUMN answers TEXT');
     // A message an advisor sent to the Chat: its id (the author stays the person, who allowed it).
     if (!chatColumns.has('via')) this.db.exec('ALTER TABLE chat ADD COLUMN via TEXT');
+    // A conversation's context: how full it is, whether it compacts by itself, and when it was compacted.
+    const convColumns = new Set(this.db.prepare('PRAGMA table_info(chat_conversations)').all().map((c) => String(c.name)));
+    if (!convColumns.has('context_tokens')) this.db.exec('ALTER TABLE chat_conversations ADD COLUMN context_tokens INTEGER');
+    if (!convColumns.has('context_window')) this.db.exec('ALTER TABLE chat_conversations ADD COLUMN context_window INTEGER');
+    if (!convColumns.has('context_at')) this.db.exec('ALTER TABLE chat_conversations ADD COLUMN context_at TEXT');
+    if (!convColumns.has('auto_compact')) this.db.exec('ALTER TABLE chat_conversations ADD COLUMN auto_compact INTEGER NOT NULL DEFAULT 1');
+    if (!convColumns.has('compactions')) this.db.exec('ALTER TABLE chat_conversations ADD COLUMN compactions TEXT');
     const advisorColumns = new Set(this.db.prepare('PRAGMA table_info(advisors)').all().map((c) => String(c.name)));
     if (!advisorColumns.has('chat_mode')) this.db.exec("ALTER TABLE advisors ADD COLUMN chat_mode TEXT NOT NULL DEFAULT 'ask'");
     // Red local (lan.ts): whether it may read the local network.
@@ -1449,8 +1564,16 @@ export class Bus {
     if (!machineColumns.has('advisor_catalog')) this.db.exec('ALTER TABLE machines ADD COLUMN advisor_catalog TEXT');
     if (!machineColumns.has('auth_method')) this.db.exec('ALTER TABLE machines ADD COLUMN auth_method TEXT');
     if (!machineColumns.has('auth_key')) this.db.exec('ALTER TABLE machines ADD COLUMN auth_key TEXT');
+    // Its console was the old shared tmux session («foreman»): renamed to the project's on connecting (specs/maquinas-globales.md).
+    if (!machineColumns.has('tmux_legacy')) this.db.exec('ALTER TABLE machines ADD COLUMN tmux_legacy INTEGER NOT NULL DEFAULT 0');
     const advisorConversationColumns = new Set(this.db.prepare('PRAGMA table_info(advisor_conversations)').all().map((c) => String(c.name)));
     if (!advisorConversationColumns.has('tainted')) this.db.exec('ALTER TABLE advisor_conversations ADD COLUMN tainted TEXT');
+    // Its context, as in the Chat's conversations: how full, whether it compacts by itself, and when it was compacted.
+    if (!advisorConversationColumns.has('context_tokens')) this.db.exec('ALTER TABLE advisor_conversations ADD COLUMN context_tokens INTEGER');
+    if (!advisorConversationColumns.has('context_window')) this.db.exec('ALTER TABLE advisor_conversations ADD COLUMN context_window INTEGER');
+    if (!advisorConversationColumns.has('context_at')) this.db.exec('ALTER TABLE advisor_conversations ADD COLUMN context_at TEXT');
+    if (!advisorConversationColumns.has('auto_compact')) this.db.exec('ALTER TABLE advisor_conversations ADD COLUMN auto_compact INTEGER NOT NULL DEFAULT 1');
+    if (!advisorConversationColumns.has('compactions')) this.db.exec('ALTER TABLE advisor_conversations ADD COLUMN compactions TEXT');
     const commandColumns = new Set(this.db.prepare('PRAGMA table_info(machine_commands)').all().map((c) => String(c.name)));
     if (!commandColumns.has('actor')) this.db.exec('ALTER TABLE machine_commands ADD COLUMN actor TEXT');
     if (!machineColumns.has('user')) {
@@ -2041,23 +2164,31 @@ export class Bus {
     this.db.prepare('UPDATE tickets SET explanation = ? WHERE id = ?').run(JSON.stringify(e), ticketId);
   }
 
-  /** The question each waiting ticket is waiting on, for the panel's «why is it stopped». */
-  /** The question each waiting ticket is waiting on, with its message id and how many images it shows. */
-  waitingQuestions(): Record<number, { text: string; at: string; author: string; messageId: number; images: number }> {
-    const out: Record<number, { text: string; at: string; author: string; messageId: number; images: number }> = {};
+  /**
+   * The question each waiting ticket is waiting on, with its message id and how many images it shows.
+   * With the planner's instructions after it, their text instead (`instructions`): it's what she reads first.
+   */
+  waitingQuestions(): Record<number, { text: string; at: string; author: string; messageId: number; images: number; instructions?: boolean }> {
+    const out: Record<number, { text: string; at: string; author: string; messageId: number; images: number; instructions?: boolean }> = {};
     for (const r of this.db
       .prepare(
-        `SELECT m.id, m.ticket_id, m.body, m.created_at, m.author, m.attachments FROM messages m JOIN tickets t ON t.id = m.ticket_id
-         WHERE t.status = 'waiting' AND m.kind = 'question' ORDER BY m.id`,
+        `SELECT m.id, m.ticket_id, m.kind, m.body, m.created_at, m.author, m.attachments FROM messages m JOIN tickets t ON t.id = m.ticket_id
+         WHERE t.status = 'waiting' AND m.kind IN ('question', 'instructions') ORDER BY m.id`,
       )
-      .all())
-      out[Number(r.ticket_id)] = {
+      .all()) {
+      const id = Number(r.ticket_id);
+      if (r.kind === 'instructions') {
+        if (out[id]) out[id] = { ...out[id], text: String(r.body), at: String(r.created_at), author: String(r.author), instructions: true };
+        continue;
+      }
+      out[id] = {
         text: String(r.body),
         at: String(r.created_at),
         author: String(r.author),
         messageId: Number(r.id),
         images: r.attachments ? JSON.parse(String(r.attachments)).length : 0,
       };
+    }
     return out;
   }
 
@@ -2167,7 +2298,8 @@ export class Bus {
   }
 
   /** A new conversation, with the person's first message. Returns it. */
-  startChat(input: { agent: string; body: string; title?: string; via?: string }): ChatConversation {
+  /** A new conversation. Its first message is the person's, or Foreman's (`author`: the Council opens some). */
+  startChat(input: { agent: string; body: string; title?: string; via?: string; author?: string }): ChatConversation {
     const body = input.body?.trim();
     if (!body) throw new BusError('el mensaje está vacío');
     return this.tx(() => {
@@ -2177,7 +2309,7 @@ export class Bus {
           .prepare('INSERT INTO chat_conversations (agent, title, created_at, updated_at) VALUES (?, ?, ?, ?)')
           .run(input.agent, chatTitle(input.title ?? body), at, at).lastInsertRowid,
       );
-      this.addChat({ conversationId: id, author: HUMAN, body, via: input.via });
+      this.addChat({ conversationId: id, author: input.author === FOREMAN ? FOREMAN : HUMAN, body, via: input.via });
       return this.chatConversation(id);
     });
   }
@@ -2213,6 +2345,26 @@ export class Bus {
     if (!t) throw new BusError('el título está vacío');
     if (t.length > 80) throw new BusError('el título va en 80 caracteres como mucho');
     this.db.prepare('UPDATE chat_conversations SET title = ? WHERE id = ?').run(t, id);
+  }
+
+  /** How much context the conversation takes now (from its last answer, or a compaction). */
+  setChatContext(id: number, tokens: number, window: number | null) {
+    this.db
+      .prepare('UPDATE chat_conversations SET context_tokens = ?, context_window = COALESCE(?, context_window), context_at = ? WHERE id = ?')
+      .run(Math.max(0, Math.round(tokens)), window, now(), id);
+  }
+
+  /** It was compacted: noted (the latest 50), and its context is what's left. */
+  addChatCompaction(id: number, c: Omit<ChatCompaction, 'at'>) {
+    const conv = this.chatConversation(id);
+    const list = [...conv.compactions, { ...c, at: now() }].slice(-50);
+    this.db.prepare('UPDATE chat_conversations SET compactions = ? WHERE id = ?').run(JSON.stringify(list), id);
+    this.setChatContext(id, c.after, null);
+  }
+
+  setChatAutoCompact(id: number, on: boolean) {
+    this.chatConversation(id);
+    this.db.prepare('UPDATE chat_conversations SET auto_compact = ? WHERE id = ?').run(on ? 1 : 0, id);
   }
 
   /** Pinned ones stay at the top of the list. */
@@ -2275,12 +2427,17 @@ export class Bus {
     this.db.prepare('UPDATE chat_conversations SET seen_id = MAX(seen_id, ?) WHERE id = ?').run(id, conversationId);
   }
 
+  /** Gives back messages as not given to the agent (its answer failed and will be asked again). */
+  unmarkChatSeen(conversationId: number, beforeId: number) {
+    this.db.prepare('UPDATE chat_conversations SET seen_id = MIN(seen_id, ?) WHERE id = ?').run(beforeId, conversationId);
+  }
+
   /** The agent's conversations with something of the person's it hasn't been given yet. */
   chatPending(agent: string): number[] {
     return this.db
       .prepare(
         `SELECT c.id FROM chat_conversations c WHERE c.agent = ?
-           AND EXISTS (SELECT 1 FROM chat m WHERE m.conversation_id = c.id AND m.id > c.seen_id AND (m.author = ? OR (m.author = ? AND m.via = 'watch'))) ORDER BY c.id`,
+           AND EXISTS (SELECT 1 FROM chat m WHERE m.conversation_id = c.id AND m.id > c.seen_id AND (m.author = ? OR (m.author = ? AND m.via IN ('watch', 'council')))) ORDER BY c.id`,
       )
       .all(agent, HUMAN, FOREMAN)
       .map((r) => Number(r.id));
@@ -2387,6 +2544,109 @@ export class Bus {
     if (!b) return;
     b.lastRun = run;
     this.saveButtons(list);
+  }
+
+  // ── Top bar links ────────────────────────────────────────────────────
+
+  /** The top bar's links (see links.ts), in their order. */
+  links(): BarLink[] {
+    try {
+      return JSON.parse(this.setting('links') ?? '[]');
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Adds one, or changes the one with that id. `image`: a path in the repo for its image (an agent
+   * gives it that way), or "" to take it off; the panel uploads it with setLinkImage instead.
+   */
+  setLink(raw: Record<string, unknown>, by: string): { link: BarLink; added: boolean } {
+    const { list, link, added } = upsertLink(this.links(), raw, by);
+    if (link.imageOnly && !link.image && !(typeof raw.image === 'string' && raw.image.trim())) throw new BusError('«solo la imagen» necesita una imagen');
+    this.setSetting('links', JSON.stringify(list));
+    if (typeof raw.image === 'string') {
+      if (!raw.image.trim()) this.setLinkImage(link.id, null);
+      else {
+        const [c] = this.checkRepoImages([raw.image]);
+        this.setLinkImage(link.id, readFileSync(c.real));
+      }
+    }
+    return { link: this.links().find((l) => l.id === link.id)!, added };
+  }
+
+  /** Where the links' images are, by the project's database. */
+  private linksDir(): string {
+    return join(dirname(this.config.db), 'links');
+  }
+
+  /** Puts (or with null, takes off) a link's image: PNG, JPEG, GIF or WebP, up to 512 KB. */
+  setLinkImage(id: string, data: Buffer | null): BarLink {
+    const list = this.links();
+    const l = list.find((x) => x.id === id);
+    if (!l) throw new BusError(`no hay ningún enlace «${id}»: mira list_links`);
+    const old = l.image ? join(this.linksDir(), l.image) : null;
+    if (data) {
+      const kind = linkImageType(data);
+      if (!kind) throw new BusError('la imagen tiene que ser PNG, JPEG, GIF o WebP');
+      if (data.length > LINK_LIMITS.imageBytes) throw new BusError(`la imagen pesa más de ${LINK_LIMITS.imageBytes / 1024} KB: es para un botón pequeño`);
+      mkdirSync(this.linksDir(), { recursive: true });
+      // Named by its content: a new image is a new address, so no browser keeps the old one.
+      const name = `${id}-${createHash('sha256').update(data).digest('hex').slice(0, 10)}.${kind.ext}`;
+      writeFileSync(join(this.linksDir(), name), data);
+      l.image = name;
+    } else {
+      l.image = null;
+      l.imageOnly = false;
+    }
+    if (old && old !== (l.image ? join(this.linksDir(), l.image) : null)) rmSync(old, { force: true });
+    this.setSetting('links', JSON.stringify(list));
+    return l;
+  }
+
+  /** A link's image, for the panel. */
+  linkImage(id: string): { data: Buffer; type: string } | null {
+    const l = this.links().find((x) => x.id === id);
+    if (!l?.image) return null;
+    const file = join(this.linksDir(), l.image);
+    if (!existsSync(file)) return null;
+    const data = readFileSync(file);
+    return { data, type: linkImageType(data)?.type ?? 'application/octet-stream' };
+  }
+
+  removeLink(id: string): BarLink {
+    const list = this.links();
+    const l = list.find((x) => x.id === id);
+    if (!l) throw new BusError(`no hay ningún enlace «${id}»: mira list_links`);
+    if (l.image) rmSync(join(this.linksDir(), l.image), { force: true });
+    this.setSetting('links', JSON.stringify(list.filter((x) => x.id !== id)));
+    return l;
+  }
+
+  // ── Artifacts ────────────────────────────────────────────────────────
+
+  /** The project's artifacts (see artifacts.ts), the newest first. */
+  artifacts(): Artifact[] {
+    try {
+      return JSON.parse(this.setting('artifacts') ?? '[]');
+    } catch {
+      return [];
+    }
+  }
+
+  /** Adds one, or changes the one with the same url or id. */
+  setArtifact(raw: Record<string, unknown>, by: string): { artifact: Artifact; added: boolean } {
+    const { list, artifact, added } = upsertArtifact(this.artifacts(), raw, by);
+    this.setSetting('artifacts', JSON.stringify(list));
+    return { artifact, added };
+  }
+
+  /** Takes one out, by its id or its url. */
+  removeArtifact(key: string): Artifact {
+    const list = this.artifacts();
+    const a = findArtifact(list, key);
+    this.setSetting('artifacts', JSON.stringify(list.filter((x) => x.id !== a.id)));
+    return a;
   }
 
   // ── Autopilot ────────────────────────────────────────────────────────
@@ -3077,6 +3337,18 @@ export class Bus {
     return null;
   }
 
+  /**
+   * The plan's usage is one for every project (the person's subscription), but each project keeps
+   * the last figure its own runs saw. `serve` hands every project the freshest one, so one that has
+   * been idle doesn't show (or decide on) an old figure. True if it was older.
+   */
+  adoptQuota(q: Quota): boolean {
+    const own = this.quota();
+    if (own && own.at >= q.at) return false;
+    this.db.prepare("INSERT INTO settings (key, value) VALUES ('quota', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(q));
+    return true;
+  }
+
   /** Stores the usage from a `rate_limit_event` of `claude -p --output-format stream-json`. */
   setQuota(info: any) {
     const windows = info?.unifiedWindows ?? {};
@@ -3119,6 +3391,24 @@ export class Bus {
     this.db
       .prepare(`UPDATE tickets SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
       .run(...keys.map((k) => fields[k]), now(), id);
+  }
+
+  /**
+   * What a plugin has to tell the ticket that asked it for something (specs/plugins.md): a note
+   * from the system, or with `wake`, the person's words that its agent has to act on (a post she
+   * turned down, with why). Waking reopens a closed ticket and answers one that waits.
+   */
+  pluginNote(ticketId: number, body: string, wake: boolean) {
+    this.tx(() => {
+      const t = this.ticketOrNull(ticketId);
+      if (!t) return;
+      if (!wake) return void this.addMessage(t.id, 'system', 'system', body);
+      this.addMessage(t.id, HUMAN, 'note', body);
+      const go = t.sessionId ? { status: 'doing', wake: 1, awaiting: null, runs_since_human: 0, check_backs: 0 } : { status: 'backlog', wake: 0, awaiting: null, runs_since_human: 0, check_backs: 0 };
+      if (t.status === 'done') this.update(t.id, { ...go, outcome: null, archived_at: null });
+      else if (t.status === 'waiting') this.update(t.id, go);
+      else this.wake(t);
+    });
   }
 
   /** Something new reached a ticket an agent is working on: run it again. */
@@ -3255,8 +3545,16 @@ export class Bus {
       .prepare("SELECT * FROM tickets WHERE wait_for IS NOT NULL AND status != 'done' AND EXISTS (SELECT 1 FROM json_each(wait_for) WHERE value = ?)")
       .all(closed.id)
       .map(toTicket);
+    // A planner's ticket that may only explain (routeToPlanner) closed any way but passToHuman: what it
+    // said can't wake the stuck ticket, which goes to the person, with that as its instructions.
+    const explainOnly = closed.from === 'system' && closed.title.startsWith(EXPLAIN_TITLE);
     for (const w of waiters) {
       const left = w.waitFor.filter((id) => id !== closed.id && this.ticketOrNull(id)?.status !== 'done');
+      if (explainOnly) {
+        if (summary.trim()) this.addMessage(w.id, closed.owner, 'instructions', summary.trim());
+        this.update(w.id, { wait_for: left.length ? JSON.stringify(left) : null, status: 'waiting', awaiting: 'human', wake: 0 });
+        continue;
+      }
       this.addMessage(
         w.id,
         'system',
@@ -3270,9 +3568,290 @@ export class Bus {
       }
       this.update(w.id, { wait_for: null });
       // With subtickets still open it keeps sleeping: the last of those wakes it.
-      if (w.status === 'doing')
-        this.update(w.id, this.openChildren(w.id) ? { awaiting: 'children' } : this.blockingTasks(w.id) ? { awaiting: 'task' } : { wake: 1, awaiting: null });
+      if (w.status === 'doing') this.goOnIfFree(this.ticket(w.id));
     }
+    this.releaseSpecWaiters(closed);
+  }
+
+  // ── Specifications: working in parallel (specs/especificaciones.md) ──────────────────────────
+
+  /** A ticket in doing that waited on something: it sleeps on what's left, or wakes. */
+  private goOnIfFree(t: Ticket) {
+    if (t.status !== 'doing') return;
+    this.update(
+      t.id,
+      t.waitFor.length
+        ? { awaiting: 'tickets' }
+        : this.openChildren(t.id)
+          ? { awaiting: 'children' }
+          : this.blockingTasks(t.id)
+            ? { awaiting: 'task' }
+            : t.specWait.length || this.pendingQuestionsFrom(t.id).length
+              ? { awaiting: 'spec', wake: 0 }
+              : { wake: 1, awaiting: null },
+    );
+  }
+
+  private toQuestion = (r: Record<string, any>): SpecQuestion => ({
+    id: Number(r.id),
+    fromTicket: Number(r.from_ticket),
+    toTicket: Number(r.to_ticket),
+    agent: r.agent,
+    questions: r.questions,
+    answer: r.answer ?? null,
+    answeredBy: r.answered_by ?? null,
+    status: r.status,
+    forkFailed: !!r.fork_failed,
+    createdAt: r.created_at,
+    answeredAt: r.answered_at ?? null,
+  });
+
+  specQuestion(id: number): SpecQuestion | null {
+    const r = this.db.prepare('SELECT * FROM spec_questions WHERE id = ?').get(id);
+    return r ? this.toQuestion(r) : null;
+  }
+
+  /** Questions about tickets, by who asked, to whom, or all still waiting. */
+  specQuestions(filter: { from?: number; to?: number; status?: SpecQuestion['status'] } = {}): SpecQuestion[] {
+    const where: string[] = [];
+    const args: (string | number)[] = [];
+    if (filter.from != null) where.push('from_ticket = ?'), args.push(filter.from);
+    if (filter.to != null) where.push('to_ticket = ?'), args.push(filter.to);
+    if (filter.status) where.push('status = ?'), args.push(filter.status);
+    return this.db
+      .prepare(`SELECT * FROM spec_questions ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id`)
+      .all(...args)
+      .map(this.toQuestion);
+  }
+
+  private pendingQuestionsFrom(ticketId: number) {
+    return this.specQuestions({ from: ticketId, status: 'pending' });
+  }
+
+  /** The specification as an agent reads it. */
+  private contractText(t: Ticket): string {
+    return `Especificación de #${t.id} «${t.title}» (${t.owner}, versión ${t.contract!.version}):\n\n${t.contract!.text}`;
+  }
+
+  /** Adds a reader to a ticket's specification (it relied on it: told if it changes). */
+  private addReader(t: Ticket, reader: number) {
+    if (!t.contract || t.contract.readers.includes(reader)) return;
+    this.update(t.id, { contract: JSON.stringify({ ...t.contract, readers: [...t.contract.readers, reader] }) });
+  }
+
+  /**
+   * What a copy of a conversation has to do, for serve: tickets others wait on that have no
+   * specification yet, and questions nobody has answered. Only for tickets that already have a
+   * conversation (a session) to copy; the rest their agent does on its first turn.
+   */
+  specWork(): { kind: 'spec' | 'answer'; ticket: Ticket; question: SpecQuestion | null }[] {
+    const out: { kind: 'spec' | 'answer'; ticket: Ticket; question: SpecQuestion | null }[] = [];
+    const awaited = new Set<number>();
+    for (const r of this.db.prepare("SELECT spec_wait FROM tickets WHERE spec_wait IS NOT NULL AND status != 'done'").all())
+      for (const n of JSON.parse(String(r.spec_wait))) awaited.add(Number(n));
+    for (const n of awaited) {
+      const t = this.ticketOrNull(n);
+      if (t && t.status !== 'done' && !t.contract && t.sessionId) out.push({ kind: 'spec', ticket: t, question: null });
+    }
+    for (const q of this.specQuestions({ status: 'pending' })) {
+      const t = this.ticketOrNull(q.toTicket);
+      if (t && t.status !== 'done' && t.sessionId && !q.forkFailed) out.push({ kind: 'answer', ticket: t, question: q });
+    }
+    return out;
+  }
+
+  /**
+   * `waiter` needs the specification of `n`: if it is published, it gets it now (false); if not,
+   * `n` is asked for it in its ticket (true: the caller adds `n` to its spec_wait).
+   */
+  private askForSpec(waiter: Ticket, n: number): boolean {
+    const other = this.ticket(n);
+    if (other.contract) {
+      this.addMessage(waiter.id, 'system', 'result', this.contractText(other));
+      this.addReader(other, waiter.id);
+      return false;
+    }
+    this.addMessage(
+      n,
+      'system',
+      'note',
+      `#${waiter.id} «${waiter.title}» (${waiter.owner}) trabaja en paralelo contigo y necesita tu especificación para empezar: qué vas a hacer y cómo, con lo que necesita saber (nombres, rutas, formatos, decisiones). Publícala con publish_spec antes de nada; después sigue con lo tuyo.`,
+    );
+    return true;
+  }
+
+  /**
+   * The person changes how a ticket waits for another (from the panel): until it closes
+   * (`close`, wait_for) or only for its specification (`spec`, spec_wait).
+   */
+  changeWait(input: { ticketId: number; target: number; mode: 'close' | 'spec' }): Ticket {
+    return this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      if (t.status === 'done') throw new BusError(`el ticket #${t.id} ya está cerrado`);
+      const n = Number(input.target);
+      const waits = t.waitFor.includes(n) ? 'close' : t.specWait.includes(n) ? 'spec' : null;
+      if (!waits) throw new BusError(`el ticket #${t.id} no espera a #${n}`);
+      if (waits === input.mode) return t;
+      if (input.mode === 'spec') {
+        const waitFor = t.waitFor.filter((x) => x !== n);
+        const specWait = this.askForSpec(t, n) ? [...t.specWait, n] : t.specWait;
+        this.update(t.id, { wait_for: waitFor.length ? JSON.stringify(waitFor) : null, spec_wait: specWait.length ? JSON.stringify(specWait) : null });
+        this.addMessage(t.id, HUMAN, 'note', `Ya no espera a que se cierre #${n}: le basta con su especificación${specWait.includes(n) ? '' : ', que ya tiene'}.`);
+      } else {
+        this.checkWaits(t.id, [n]);
+        const specWait = t.specWait.filter((x) => x !== n);
+        this.update(t.id, { wait_for: JSON.stringify([...t.waitFor, n]), spec_wait: specWait.length ? JSON.stringify(specWait) : null });
+        this.addMessage(t.id, HUMAN, 'note', `Ya no le basta con la especificación de #${n}: espera a que se cierre.`);
+      }
+      this.goOnIfFree(this.ticket(t.id));
+      return this.ticket(t.id);
+    });
+  }
+
+  /** Tickets that wait for this one's specification. */
+  specWaiters(ticketId: number): Ticket[] {
+    return this.db
+      .prepare("SELECT * FROM tickets WHERE spec_wait IS NOT NULL AND status != 'done' AND EXISTS (SELECT 1 FROM json_each(spec_wait) WHERE value = ?)")
+      .all(ticketId)
+      .map(toTicket);
+  }
+
+  /**
+   * Publishes (or changes) a ticket's specification, at once: whoever waited for it is let go now,
+   * whoever relied on an earlier version is told (and woken, if it's in doing).
+   */
+  publishSpec(input: { agent: string; ticketId: number; text: unknown; by?: 'agent' | 'fork' }): Ticket {
+    const text = String(input.text ?? '').trim();
+    if (!text) throw new BusError('la especificación está vacía: qué vas a hacer y cómo, con lo que otros necesitan saber (nombres, rutas, formatos, decisiones)');
+    if (text.length > 20_000) throw new BusError('la especificación es demasiado larga (20.000 caracteres): lo detallado, en un fichero de specs, y aquí lo esencial');
+    return this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      if (input.by !== 'fork') this.assertOwner(t, input.agent);
+      if (t.status === 'done') throw new BusError(`el ticket #${t.id} ya está cerrado`);
+      const before = t.contract;
+      const contract: Contract = { text, version: (before?.version ?? 0) + 1, at: now(), readers: before?.readers ?? [] };
+      this.update(t.id, { contract: JSON.stringify(contract) });
+      const fresh = this.ticket(t.id);
+      if (input.by === 'fork')
+        this.addMessage(
+          t.id,
+          'system',
+          'note',
+          `Mientras trabajabas, una copia de tu conversación ha publicado tu especificación, porque ${this.ticketList(this.specWaiters(t.id).map((w) => w.id)) || 'otro ticket'} la esperaba:\n\n${text}\n\nRespétala. Si no puedes, cámbiala con publish_spec y explica qué cambia (se avisará a quien la usa).`,
+        );
+      else this.addMessage(t.id, 'system', 'system', before ? `Especificación cambiada (versión ${contract.version}).` : 'Especificación publicada.');
+      // Those that relied on the earlier version: the new one, and a nudge to check it.
+      for (const id of before ? before.readers : []) {
+        const r = this.ticketOrNull(id);
+        if (!r || r.status === 'done') continue;
+        this.addMessage(r.id, 'system', 'note', `#${t.id} ha cambiado su especificación. Revisa si afecta a lo que estás haciendo.\n\n${this.contractText(fresh)}`);
+        this.wake(r);
+      }
+      this.releaseSpecWaitersOf(fresh);
+      return this.ticket(t.id);
+    });
+  }
+
+  /** Lets go of the tickets that waited for this one's specification, now that it has one. */
+  private releaseSpecWaitersOf(t: Ticket) {
+    for (const w of this.specWaiters(t.id)) {
+      const left = w.specWait.filter((id) => id !== t.id);
+      this.update(w.id, { spec_wait: left.length ? JSON.stringify(left) : null });
+      this.addMessage(w.id, 'system', 'result', `${this.contractText(t)}${left.length ? `\n\nSigue esperando la especificación de ${this.ticketList(left)}.` : ''}`);
+      this.addReader(this.ticket(t.id), w.id);
+      this.goOnIfFree(this.ticket(w.id));
+    }
+  }
+
+  /** A ticket closed: whoever waited for its specification, or an answer from it, goes on. */
+  private releaseSpecWaiters(closed: Ticket) {
+    for (const w of this.specWaiters(closed.id)) {
+      const left = w.specWait.filter((id) => id !== closed.id);
+      this.update(w.id, { spec_wait: left.length ? JSON.stringify(left) : null });
+      this.addMessage(w.id, 'system', 'result', `#${closed.id} «${closed.title}» se ha cerrado sin publicar su especificación. Decide con lo que haya (su resultado está en el ticket).`);
+      this.goOnIfFree(this.ticket(w.id));
+    }
+    for (const q of this.specQuestions({ to: closed.id, status: 'pending' })) {
+      this.db.prepare("UPDATE spec_questions SET status = 'dropped', answered_at = ? WHERE id = ?").run(now(), q.id);
+      this.addMessage(q.fromTicket, 'system', 'result', `#${closed.id} se ha cerrado sin contestar tus preguntas${closed.contract ? `. Su especificación:\n\n${this.contractText(closed)}` : '.'}`);
+      this.goOnIfFree(this.ticket(q.fromTicket));
+    }
+  }
+
+  /**
+   * One ticket asks another about its specification. It sleeps until it is answered (or the other
+   * closes): an ending of its turn, like wait_for. What's already in the other's specification it
+   * gets now, with the question.
+   */
+  askSpec(input: { agent: string; ticketId: number; target: unknown; questions: unknown }): SpecQuestion {
+    const questions = String(input.questions ?? '').trim();
+    if (!questions) throw new BusError('di qué necesitas saber: preguntas concretas (A, B, C)');
+    return this.tx(() => {
+      const t = this.ticket(input.ticketId);
+      this.assertOwner(t, input.agent);
+      const target = this.ticketOrNull(Number(input.target));
+      if (!target) throw new BusError(`no existe el ticket #${input.target}`);
+      if (target.id === t.id) throw new BusError('no te puedes preguntar a ti mismo');
+      if (target.status === 'done') throw new BusError(`#${target.id} ya está cerrado: mira su resultado con get_ticket`);
+      const id = Number(
+        this.db.prepare('INSERT INTO spec_questions (from_ticket, to_ticket, agent, questions, created_at) VALUES (?, ?, ?, ?, ?)').run(t.id, target.id, input.agent, questions, now())
+          .lastInsertRowid,
+      );
+      this.addMessage(t.id, input.agent, 'note', `Preguntas a #${target.id} sobre su especificación (P${id}):\n\n${questions}`);
+      this.addMessage(
+        target.id,
+        'system',
+        'note',
+        `#${t.id} «${t.title}» (${t.owner}) necesita saber esto de tu ticket para trabajar en paralelo (pregunta P${id}):\n\n${questions}\n\nContéstalo con answer_spec (question_id ${id}) antes de seguir con lo tuyo: lo que contestes pasa a tu especificación.`,
+      );
+      this.update(t.id, { status: 'doing', awaiting: 'spec', wake: 0 });
+      return this.specQuestion(id)!;
+    });
+  }
+
+  /**
+   * Answers a question: by the asked ticket's agent (answer_spec), or by a read-only copy of its
+   * conversation (`fork`, from serve). The answer goes into its specification and to who asked.
+   */
+  answerSpec(input: { questionId: number; answer: unknown; agent?: string; by: 'agent' | 'fork' }): SpecQuestion {
+    const answer = String(input.answer ?? '').trim();
+    if (!answer) throw new BusError('la respuesta está vacía');
+    return this.tx(() => {
+      const q = this.specQuestion(input.questionId);
+      if (!q) throw new BusError(`no existe la pregunta P${input.questionId}`);
+      const target = this.ticket(q.toTicket);
+      if (input.by === 'agent') this.assertOwner(target, input.agent ?? '');
+      if (q.status !== 'pending') throw new BusError(`la pregunta P${q.id} ya está ${q.status === 'answered' ? 'contestada' : 'cerrada'}`);
+      this.db.prepare("UPDATE spec_questions SET status = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ?").run(answer, input.by, now(), q.id);
+      // Into the specification: a commitment, not a chat.
+      const added = `### Respuesta a #${q.fromTicket} (P${q.id})\n\n> ${q.questions.replace(/\n/g, '\n> ')}\n\n${answer}`;
+      const contract: Contract = target.contract
+        ? { ...target.contract, text: `${target.contract.text}\n\n${added}`, version: target.contract.version + 1, at: now() }
+        : { text: added, version: 1, at: now(), readers: [] };
+      if (!contract.readers.includes(q.fromTicket)) contract.readers = [...contract.readers, q.fromTicket];
+      this.update(target.id, { contract: JSON.stringify(contract) });
+      if (input.by === 'fork')
+        this.addMessage(
+          target.id,
+          'system',
+          'note',
+          `Mientras trabajabas, una copia de tu conversación ha contestado en tu nombre a #${q.fromTicket} (P${q.id}):\n\n> ${q.questions.replace(/\n/g, '\n> ')}\n\n${answer}\n\nYa es parte de tu especificación: respétalo. Si no puedes, cámbiala con publish_spec y explica qué cambia (se avisará a #${q.fromTicket}).`,
+        );
+      else this.addMessage(target.id, 'system', 'system', `Contestada la pregunta P${q.id} de #${q.fromTicket}.`);
+      this.addMessage(q.fromTicket, target.owner, 'answer', `Respuesta de #${target.id} «${target.title}» (P${q.id}):\n\n${answer}`);
+      this.goOnIfFree(this.ticket(q.fromTicket));
+      return this.specQuestion(q.id)!;
+    });
+  }
+
+  /**
+   * A copy couldn't answer: the agent will, on its next turn (the question is in its ticket). It
+   * isn't woken by force: it may be asleep on its own waits.
+   */
+  specForkFailed(questionId: number) {
+    const q = this.specQuestion(questionId);
+    if (!q || q.status !== 'pending') return;
+    this.db.prepare('UPDATE spec_questions SET fork_failed = 1 WHERE id = ?').run(q.id);
   }
 
   private assertAgent(id: string) {
@@ -3298,6 +3877,7 @@ export class Bus {
     if (from !== 'system' && !canMessage(this.config, from, to)) throw new BusError(`«${from}» no puede abrir tickets a «${to}»`);
     return this.tx(() => {
       const after = input.after?.length ? this.checkWaits(null, input.after) : [];
+      const needsSpec = input.needsSpec?.length ? this.checkWaits(null, input.needsSpec).filter((n) => !after.includes(n)) : [];
       let depth = 0;
       const parentId = input.parentId ?? null;
       if (input.todo) {
@@ -3336,6 +3916,14 @@ export class Bus {
           .run(title, JSON.stringify(spec), priority, input.todo ? JSON.stringify(input.todo) : null, from, to, parentId, depth, at, at)
           .lastInsertRowid,
       );
+      if (needsSpec.length) {
+        // What's already published comes now; the rest it waits for, and they're asked for it.
+        const waiting = needsSpec.filter((n) => this.askForSpec(this.ticket(id), n));
+        if (waiting.length) {
+          this.update(id, { spec_wait: JSON.stringify(waiting) });
+          this.addMessage(id, 'system', 'system', `No empieza hasta tener la especificación de ${this.ticketList(waiting)}.`);
+        }
+      }
       if (after.length) {
         this.update(id, { wait_for: JSON.stringify(after) });
         this.addMessage(id, 'system', 'system', `No empieza hasta que se cierren ${this.ticketList(after)}.`);
@@ -3387,6 +3975,7 @@ export class Bus {
       this.assertOwner(t, input.agent);
       const images = input.images?.length ? this.copyRepoImages(t.id, input.images) : undefined;
       this.addMessage(t.id, input.agent, 'question', input.question, form ? undefined : input.options, form ? { form } : undefined, images);
+      if (this.routeToPlanner(t, 'question', input.question, { options: form ? undefined : input.options, form, images: images?.length ?? 0 })) return;
       this.update(t.id, { status: 'waiting', awaiting: 'human', wake: 0 });
     });
   }
@@ -3461,9 +4050,9 @@ export class Bus {
       if (t.status === 'done') throw new BusError(`el ticket #${t.id} ya está cerrado`);
       if (input.to === t.owner) throw new BusError(`el ticket #${t.id} ya es de «${t.owner}»`);
       if (t.reassigns >= this.config.limits.maxReassigns) {
-        this.addMessage(t.id, input.agent, 'question',
-          `Nadie lo reconoce como suyo: se ha reasignado ${t.reassigns} veces. «${input.agent}» propone «${input.to}»: ${input.reason}\n\n¿De quién es?`);
-        this.update(t.id, { status: 'waiting', awaiting: 'human', wake: 0 });
+        const q = `Nadie lo reconoce como suyo: se ha reasignado ${t.reassigns} veces. «${input.agent}» propone «${input.to}»: ${input.reason}\n\n¿De quién es?`;
+        this.addMessage(t.id, input.agent, 'question', q);
+        if (!this.routeToPlanner(t, 'stuck', q, { explainOnly: true })) this.update(t.id, { status: 'waiting', awaiting: 'human', wake: 0 });
         return this.ticket(t.id);
       }
       this.addMessage(t.id, 'system', 'system', `Reasignado de «${t.owner}» a «${input.to}»: ${input.reason}`);
@@ -4537,16 +5126,16 @@ ${rows.map((r) => `- ${String(r.text).replace(/\s*\n\s*/g, ' ')}`).join('\n')}
     this.db.prepare('UPDATE tickets SET archived_at = NULL WHERE id = ?').run(this.ticket(ticketId).id);
   }
 
-  /** Archived tickets, last archived first, optionally matching a text. */
+  /** Closed tickets, archived or still on the board, last closed first, optionally matching a text. */
   history(filter: { q?: string; owner?: string; limit?: number; offset?: number } = {}): { tickets: Ticket[]; total: number } {
     const q = filter.q?.trim() ? `%${filter.q.trim()}%` : null;
     const owner = filter.owner || null;
-    const where = `archived_at IS NOT NULL AND (? IS NULL OR owner = ? OR from_agent = ?)
+    const where = `status = 'done' AND (? IS NULL OR owner = ? OR from_agent = ?)
       AND (? IS NULL OR ('#' || id) LIKE ? OR title LIKE ? OR spec LIKE ? OR body LIKE ?)`;
     const params = [owner, owner, owner, q, q, q, q, q];
     const total = Number(this.db.prepare(`SELECT COUNT(*) AS n FROM tickets WHERE ${where}`).get(...params)!.n);
     const tickets = this.db
-      .prepare(`SELECT * FROM tickets WHERE ${where} ORDER BY archived_at DESC, updated_at DESC LIMIT ? OFFSET ?`)
+      .prepare(`SELECT * FROM tickets WHERE ${where} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`)
       .all(...params, filter.limit ?? 100, filter.offset ?? 0)
       .map(toTicket);
     return { tickets, total };
@@ -4564,13 +5153,15 @@ ${rows.map((r) => `- ${String(r.text).replace(/\s*\n\s*/g, ' ')}`).join('\n')}
       .all()
       .map(toTicket)
       // A backlog ticket opened with «after» waits for those to close before it starts.
-      .filter((t) => this.config.agents.some((a) => a.id === t.owner) && !(t.status === 'backlog' && t.waitFor.length));
+      .filter((t) => this.config.agents.some((a) => a.id === t.owner) && !(t.status === 'backlog' && (t.waitFor.length || t.specWait.length)));
   }
 
   /** Hand a ticket back to the human with an explanation, e.g. when a limit is hit. */
   escalate(ticketId: number, reason: string) {
     this.tx(() => {
       this.addMessage(ticketId, 'system', 'question', reason);
+      // A limit is a brake: the planner only explains it, it can't lift it for the person.
+      if (this.routeToPlanner(this.ticket(ticketId), 'stuck', reason, { explainOnly: true })) return;
       this.update(ticketId, { status: 'waiting', awaiting: 'human', wake: 0 });
     });
   }
@@ -4626,6 +5217,8 @@ ${rows.map((r) => `- ${String(r.text).replace(/\s*\n\s*/g, ' ')}`).join('\n')}
       if (t.waitFor.length) return this.update(t.id, { awaiting: 'tickets' });
       if (this.blockingTasks(t.id)) return this.update(t.id, { awaiting: 'task' });
       if (t.wakeAt) return this.update(t.id, { awaiting: 'timer' });
+      // Waiting for another ticket's specification or an answer from it (ask_spec).
+      if (t.specWait.length || this.pendingQuestionsFrom(t.id).length) return this.update(t.id, { awaiting: 'spec' });
 
       // A run that was cut (too long or stuck) usually just needs another go: retry it,
       // resuming the session so the agent carries on, and only bother the human if it keeps happening.
@@ -4651,6 +5244,8 @@ ${rows.map((r) => `- ${String(r.text).replace(/\s*\n\s*/g, ' ')}`).join('\n')}
             : 'El agente terminó sin cerrar el ticket ni pedir nada.';
       const last = out.result ? `\n\nSu última respuesta:\n${out.result}` : '';
       this.addMessage(t.id, 'system', 'question', `${why}${last}\n\nResponde para que siga, o cierra el ticket.`);
+      // Cuts first have their own way to the planner (escalateCut); past it, it only explains them to the person.
+      if (this.routeToPlanner(t, 'stuck', `${why}${last}`, { explainOnly: out.status === 'timeout' })) return;
       this.update(t.id, { status: 'waiting', awaiting: 'human' });
     });
   }
@@ -4677,7 +5272,7 @@ ${rows.map((r) => `- ${String(r.text).replace(/\s*\n\s*/g, ' ')}`).join('\n')}
       context: `Mira #${t.id} con get_ticket: su conversación y sus ejecuciones (los pasos de cada una dicen en qué se le iba el tiempo).${last}`,
       doneWhen: [
         `Sabes por qué #${t.id} no termina (demasiado grande, un comando que se queda colgado, algo que espera y no llega…).`,
-        `Lo has desbloqueado: con instrucciones concretas en tu cierre (le llegan a ${t.owner} al despertar), o dividiéndolo, pasándoselo a otro agente o cerrándolo; o, si solo la persona puede decidir, preguntándoselo con ask_human.`,
+        `Lo has desbloqueado: con instrucciones concretas en tu cierre (le llegan a ${t.owner} al despertar), o dividiéndolo, pasándoselo a otro agente o cerrándolo; o, si solo la persona puede decidir, con pass_to_human (ticket_id: ${t.id}) y unas instrucciones para ella. ${INSTRUCTIONS_GUIDE}`,
       ],
       limits: `No hagas tú el trabajo de #${t.id}: desbloquéalo.`,
       priority: 'alta',
@@ -4685,6 +5280,280 @@ ${rows.map((r) => `- ${String(r.text).replace(/\s*\n\s*/g, ' ')}`).join('\n')}
     this.addMessage(t.id, 'system', 'note', `${out.error ?? 'La ejecución se cortó.'} Se ha cortado ${cuts} veces seguidas: se lo he pasado a ${planner} (#${look.id}) para que vea qué pasa y te diga cómo seguir. Este ticket espera a #${look.id}.`);
     this.update(t.id, { wait_for: JSON.stringify([look.id]), awaiting: 'tickets', wake: 0 });
     return true;
+  }
+
+  // ── Who unblocks: the planner, and the person with its instructions ──
+
+  /**
+   * What the first planner does with a ticket that would wait for the person: «human» (the default),
+   * it only writes her instructions; «planner», it decides it if it can, and writes them if not.
+   */
+  // ── The supervisor (supervisor.ts, specs/supervisor.md) ──────────────
+
+  supervisorOn(): boolean {
+    return this.setting('supervisor') !== 'off';
+  }
+
+  setSupervisor(on: boolean) {
+    this.setSetting('supervisor', on ? 'on' : 'off');
+  }
+
+  supervisorLog(limit = 60): SupervisorAction[] {
+    return this.db
+      .prepare('SELECT * FROM supervisor_log ORDER BY id DESC LIMIT ?')
+      .all(limit)
+      .map((r: any) => ({ id: Number(r.id), at: String(r.at), ticketId: Number(r.ticket_id), kind: r.kind, summary: String(r.summary), ref: r.ref == null ? null : Number(r.ref) }));
+  }
+
+  private logSupervisor(ticketId: number, kind: SupervisorAction['kind'], summary: string, ref: number | null = null) {
+    this.db.prepare('INSERT INTO supervisor_log (at, ticket_id, kind, summary, ref) VALUES (?, ?, ?, ?, ?)').run(now(), ticketId, kind, summary, ref);
+    // It shows in the live strip like any step (the pulse).
+    try {
+      this.db
+        .prepare('INSERT INTO pulse (at, source, agent, place, href, summary, tokens) VALUES (?, ?, ?, ?, ?, ?, 0)')
+        .run(now(), 'supervisor', 'Supervisor', `#${ticketId}`, `#/board/t/${ticketId}`, summary);
+    } catch {}
+  }
+
+  /**
+   * What fell through the cracks, put right without deciding anything: tickets waiting on ones
+   * already closed (or gone), and tickets in «doing» that nothing will ever wake (their subtickets,
+   * tasks or timer are done, or they were left without a run). `running`: the tickets with a run now.
+   * Nothing that only went quiet a moment ago: `staleMs` without a change first.
+   */
+  supervisorTidy(running: Set<number>, staleMs = 15 * 60_000): SupervisorAction[] {
+    const done: SupervisorAction[] = [];
+    const stale = new Date(Date.now() - staleMs).toISOString();
+    const label = (o: Outcome | null) => (o === 'done' ? 'terminado' : o === 'failed' ? 'fallido' : 'cancelado');
+    const note = (t: Ticket, kind: SupervisorAction['kind'], summary: string) => {
+      this.logSupervisor(t.id, kind, summary);
+      done.push(this.supervisorLog(1)[0]);
+    };
+    // Waking: like a release, it keeps sleeping on what is still open (subtickets, a blocking task).
+    const goOn = (t: Ticket) => this.update(t.id, this.openChildren(t.id) ? { awaiting: 'children' } : this.blockingTasks(t.id) ? { awaiting: 'task' } : { wake: 1, awaiting: null });
+    const open = this.db.prepare("SELECT * FROM tickets WHERE status != 'done' AND archived_at IS NULL AND deploy IS NULL ORDER BY id").all().map(toTicket);
+    for (const t of open) {
+      this.tx(() => {
+        // Waiting on tickets closed or gone: releaseWaiters didn't let it go.
+        if (t.waitFor.length) {
+          const gone = t.waitFor.filter((id) => {
+            const w = this.ticketOrNull(id);
+            return !w || w.status === 'done';
+          });
+          if (!gone.length) return;
+          const left = t.waitFor.filter((id) => !gone.includes(id));
+          const lines = gone.map((id) => {
+            const w = this.ticketOrNull(id);
+            if (!w) return `#${id} ya no existe.`;
+            const result = this.lastResult(id)?.trim();
+            return `#${id} «${w.title}», al que esperaba, está ${label(w.outcome)}.${result ? `\n\n${result.slice(0, 1500)}` : ''}`;
+          });
+          this.addMessage(
+            t.id,
+            SUPERVISOR,
+            'result',
+            `${lines.join('\n\n')}${left.length ? `\n\nSigue esperando a ${this.ticketList(left)}.` : '\n\nYa no espera a nada más: sigue.'}`,
+          );
+          this.update(t.id, { wait_for: left.length ? JSON.stringify(left) : null });
+          if (!left.length && t.status === 'doing' && !running.has(t.id)) goOn(t);
+          note(t, 'release', `Esperaba a ${gone.map((id) => `#${id}`).join(', ')}, ya ${gone.length === 1 ? 'cerrado' : 'cerrados'}: ${left.length ? 'sigue esperando al resto' : 'lo suelto'}`);
+          return;
+        }
+        if (t.status !== 'doing' || t.wake || running.has(t.id) || t.updatedAt > stale) return;
+        let why: string | null = null;
+        if (t.awaiting === 'children' && !this.openChildren(t.id)) why = 'Sus subtickets ya están cerrados';
+        else if (t.awaiting === 'task' && !this.blockingTasks(t.id)) why = 'La tarea que esperaba ya no está abierta';
+        else if (t.awaiting === 'timer' && t.wakeAt && t.wakeAt <= stale) why = 'Su temporizador venció y no se despertó';
+        else if (t.awaiting === 'tickets') why = 'Ya no espera a ningún ticket';
+        else if (!t.awaiting) why = 'Estaba en marcha sin nadie trabajando en él';
+        if (!why) return;
+        this.addMessage(t.id, SUPERVISOR, 'note', `${why}: lo despierto para que siga.`);
+        goOn(t);
+        note(t, 'wake', `${why}: lo despierto`);
+      });
+    }
+    return done;
+  }
+
+  /**
+   * Tickets waiting on the person that may only need «seguir»: what the person would see (the
+   * question, or the planner's instructions) and nothing the supervisor must never touch: a
+   * deploy, a machine's permission, a form (data only she has), a ticket at the runs limit or cut
+   * again and again (brakes on spending that she lifts), one already sent on twice, or one whose
+   * question was already judged hers. Only after `quietMs`, so the person sees it first.
+   */
+  supervisorCandidates(quietMs = 5 * 60_000): SupervisorCandidate[] {
+    const quiet = new Date(Date.now() - quietMs).toISOString();
+    const out: SupervisorCandidate[] = [];
+    for (const t of this.db.prepare("SELECT * FROM tickets WHERE status = 'waiting' AND awaiting = 'human' AND archived_at IS NULL AND deploy IS NULL ORDER BY id").all().map(toTicket)) {
+      const messages = this.messages(t.id);
+      const question = [...messages].reverse().find((m) => m.kind === 'question') ?? null;
+      const instructions = [...messages].reverse().find((m) => m.kind === 'instructions') ?? null;
+      const ask = [question, instructions].filter((m): m is Message => !!m).sort((a, b) => b.id - a.id)[0];
+      if (!ask || ask.createdAt > quiet) continue;
+      // Something after it (the person wrote, a note): it isn't simply waiting.
+      if (messages[messages.length - 1].id !== ask.id && messages.slice(messages.indexOf(ask) + 1).some((m) => m.author === HUMAN)) continue;
+      if (question?.approval || question?.form) continue;
+      if (t.runsSinceHuman >= this.config.limits.maxRunsPerTicket) continue;
+      if (question && /Ya se ha cortado \d+ veces|Nadie lo reconoce como suyo/.test(question.body)) continue;
+      const sent = Number(this.db.prepare("SELECT COUNT(*) AS n FROM supervisor_log WHERE ticket_id = ? AND kind = 'continue'").get(t.id)!.n);
+      if (sent >= SUPERVISOR_MAX_CONTINUES) continue;
+      if (this.db.prepare("SELECT 1 FROM supervisor_log WHERE ticket_id = ? AND kind = 'left' AND ref = ?").get(t.id, ask.id)) continue;
+      out.push({ ticket: t, ask, question, lastResult: this.lastResult(t.id) });
+    }
+    return out;
+  }
+
+  /**
+   * The supervisor sends a ticket on, as the person would with «seguir»; but it doesn't reset the
+   * runs limit (runs_since_human): that brake stays the person's. Only if it still waits on the
+   * same thing (`ref`, the question or instructions it read). Returns whether it did.
+   */
+  supervisorContinue(input: { ticketId: number; ref: number; body: string; why: string }): boolean {
+    return this.tx(() => {
+      const t = this.ticketOrNull(input.ticketId);
+      if (!t || t.status !== 'waiting' || t.awaiting !== 'human') return false;
+      const last = [...this.messages(t.id)].reverse().find((m) => m.kind === 'question' || m.kind === 'instructions' || m.author === HUMAN);
+      if (last?.id !== input.ref) return false;
+      const body = input.body.trim();
+      if (!body) return false;
+      this.addMessage(t.id, SUPERVISOR, 'answer', body);
+      this.update(t.id, t.sessionId ? { status: 'doing', wake: 1, awaiting: null, check_backs: 0 } : { status: 'backlog', wake: 0, awaiting: null, check_backs: 0 });
+      this.logSupervisor(t.id, 'continue', `Le he dicho que siga: ${input.why}`.slice(0, 300), input.ref);
+      return true;
+    });
+  }
+
+  /** The supervisor read it and it is the person's: noted, so it isn't asked again about the same question. */
+  supervisorLeave(input: { ticketId: number; ref: number; why: string }) {
+    this.logSupervisor(input.ticketId, 'left', `Es tuyo: ${input.why}`.slice(0, 300), input.ref);
+  }
+
+  unblocker(): Unblocker {
+    return this.setting('unblocker') === 'planner' ? 'planner' : 'human';
+  }
+
+  setUnblocker(who: Unblocker) {
+    if (!UNBLOCKERS.includes(who)) throw new BusError(`quién desbloquea: ${UNBLOCKERS.join(' o ')}`);
+    if (who === 'planner' && !this.config.planners.some((p) => this.config.agents.some((a) => a.id === p)))
+      throw new BusError('este proyecto no tiene planificador («planners» en su configuración)');
+    this.setSetting('unblocker', who);
+  }
+
+  /**
+   * Nothing waits for the person without the first planner seeing it first: a question for her
+   * (ask_human), a run that failed or stopped without closing, a limit. It gets a ticket of its own
+   * and the stuck one waits for it. With «planner» unblocking it decides what it can (its summary
+   * wakes the asker); what it can't, and everything with «human» or past ROUTE_LIMIT answers in a
+   * row, it hands to the person with instructions (passToHuman). Not for the planner's own tickets,
+   * deploys or command approvals. False when it goes straight to the person.
+   */
+  private routeToPlanner(
+    t: Ticket,
+    kind: 'question' | 'stuck',
+    text: string,
+    extra: { options?: string[]; form?: Form | null; images?: number; explainOnly?: boolean } = {},
+  ): boolean {
+    const planner = this.config.planners[0];
+    if (!planner || !this.config.agents.some((a) => a.id === planner) || t.owner === planner || t.deploy) return false;
+    const planName = this.config.agents.find((a) => a.id === planner)?.name ?? planner;
+    let decide = this.unblocker() === 'planner' && !extra.explainOnly;
+    if (decide) {
+      const lastHuman = Number(this.db.prepare('SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE ticket_id = ? AND author = ?').get(t.id, HUMAN)!.n);
+      const routed = Number(
+        this.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE ticket_id = ? AND author = 'system' AND id > ? AND body LIKE ?").get(t.id, lastHuman, `%${ROUTED_MARK}%`)!.n,
+      );
+      if (routed >= ROUTE_LIMIT) {
+        this.addMessage(t.id, 'system', 'note', `${planName} ya ha respondido ${routed} veces seguidas por ti en este ticket: esta vez te toca a ti, con sus instrucciones.`);
+        decide = false;
+      }
+    }
+    const who = this.config.agents.find((a) => a.id === t.owner)?.name ?? t.owner;
+    const asked = [
+      text.trim(),
+      extra.options?.length ? `Opciones que propone: ${extra.options.map((o) => `«${o}»`).join(', ')}.` : '',
+      extra.form
+        ? `Lo pide con un formulario «${extra.form.title}»:\n${extra.form.fields.map((f) => `- ${f.label}${f.required ? ' (obligatorio)' : ''}${f.options?.length ? `: ${f.options.join(' / ')}` : ''}`).join('\n')}`
+        : '',
+      extra.images ? `Con ${extra.images} ${extra.images === 1 ? 'imagen' : 'imágenes'}: míralas en #${t.id}.` : '',
+    ].filter(Boolean).join('\n\n');
+    const what = kind === 'question' ? `La pregunta de ${who}` : 'Lo que pasó';
+    const pass = `pass_to_human (ticket_id: ${t.id}, instructions): #${t.id} pasa a esperar a la persona con tus instrucciones arriba del todo, y su pregunta debajo tal cual. ${INSTRUCTIONS_GUIDE}`;
+    const theirs =
+      'Es de la persona lo que solo sabe o puede hacer ella (una prueba en su navegador o en un aparato, una cuenta, un gusto suyo, un dato que no está en ningún sitio) ' +
+      'y lo irreversible o hacia fuera (desplegar, publicar, borrar datos, escribir a alguien, gastar dinero).';
+    const priority = t.priority === 'alta' ? 'alta' : 'normal';
+    const look = !decide
+      ? this.createTicket({
+          from: 'system',
+          to: planner,
+          title: `${EXPLAIN_TITLE}${t.id}`,
+          why: `#${t.id} «${t.title}» (de ${who}) ${kind === 'question' ? 'le pregunta algo a la persona' : 'se ha parado y la espera'}. Ella no sigue el trabajo de los agentes: sin unas instrucciones tuyas no sabe qué se le pide ni para qué.`,
+          context: `${what}:\n\n${asked}\n\nEl ticket entero, con get_ticket(${t.id}).`,
+          doneWhen: [`Sabes qué se le pide a la persona en #${t.id} y para qué.`, `Se lo has pasado con ${pass}`],
+          limits: `No respondas tú por la persona ni hagas el trabajo de #${t.id}: solo se lo explicas.`,
+          priority,
+        })
+      : kind === 'question'
+        ? this.createTicket({
+            from: 'system',
+            to: planner,
+            title: `Responder por la persona a #${t.id}: pregunta de ${who}`,
+            why: `La persona ha elegido que tú veas antes que ella lo que la para. ${who} le pregunta en #${t.id} «${t.title}»; respóndelo tú si puedes, para que no espere.`,
+            context: `${what}:\n\n${asked}\n\nEl ticket entero, con get_ticket(${t.id}).`,
+            doneWhen: [
+              `Si puedes decidirlo con lo que sabes (el código, las specs, lo que la persona ya dijo en el Chat o en otros tickets), lo decides y cierras este ticket con complete. Tu resumen le llega a ${who} como respuesta: escríbelo para él, con la decisión, por qué y qué hacer.`,
+              `${theirs} Eso se lo pasas con ${pass}`,
+            ],
+            limits: `No hagas tú el trabajo de #${t.id}: solo respondes la pregunta.`,
+            priority,
+          })
+        : this.createTicket({
+            from: 'system',
+            to: planner,
+            title: `Desbloquear #${t.id}: se ha parado`,
+            why: `La persona ha elegido que tú veas antes que ella lo que la para. #${t.id} «${t.title}» (de ${who}) se ha parado y le tocaba a ella decir cómo sigue.`,
+            context: `${what}:\n\n${asked}\n\nMira #${t.id} con get_ticket: su conversación y sus ejecuciones.`,
+            doneWhen: [
+              `Sabes por qué se ha parado #${t.id}.`,
+              `Lo has desbloqueado: con instrucciones concretas en tu cierre (le llegan a ${who} al despertar), o dividiéndolo, pasándoselo a otro agente o cerrándolo. ${theirs} Eso se lo pasas con ${pass}`,
+            ],
+            limits: `No hagas tú el trabajo de #${t.id}: desbloquéalo.`,
+            priority,
+          });
+    this.addMessage(
+      t.id,
+      'system',
+      'note',
+      decide
+        ? `${kind === 'question' ? 'Esta pregunta' : 'Este parón'} lo ve primero ${planName}: se lo he pasado (#${look.id}) ${ROUTED_MARK}. Si no puede decidirlo, te llegará a ti con sus instrucciones.`
+        : `Antes de que te llegue, ${planName} te escribe unas instrucciones (#${look.id}): qué necesita de ti y para qué.`,
+    );
+    this.update(t.id, { status: 'doing', wait_for: JSON.stringify([...t.waitFor, look.id]), awaiting: 'tickets', wake: 0 });
+    return true;
+  }
+
+  /**
+   * The planner hands to the person what was routed to it: its instructions go on the stuck ticket
+   * (the panel shows them first), which waits for her with its question as it was, form and all;
+   * the planner's ticket closes.
+   */
+  passToHuman(input: { agent: string; ticketId: number; instructions: string }): Ticket {
+    return this.tx(() => {
+      if (!this.config.planners.includes(input.agent)) throw new BusError('solo un planificador pasa a la persona lo que le llegó para desbloquear');
+      const t = this.ticket(input.ticketId);
+      const look = t.waitFor.map((id) => this.ticketOrNull(id)).find((l) => l && l.status !== 'done' && l.from === 'system' && l.owner === input.agent);
+      if (!look) throw new BusError(`#${t.id} no está esperando a que tú lo desbloquees`);
+      const instructions = input.instructions?.trim() ?? '';
+      if (instructions.length < 20) throw new BusError(`faltan las instrucciones para la persona («instructions»): ${INSTRUCTIONS_GUIDE}`);
+      const left = t.waitFor.filter((id) => id !== look.id);
+      this.addMessage(t.id, input.agent, 'instructions', instructions);
+      this.update(t.id, { wait_for: left.length ? JSON.stringify(left) : null, status: 'waiting', awaiting: 'human', wake: 0 });
+      this.addMessage(look.id, input.agent, 'result', `Se lo he pasado a la persona con estas instrucciones: #${t.id} la espera a ella.\n\n${instructions}`);
+      this.update(look.id, { status: 'done', outcome: 'done', awaiting: null, wake: 0 });
+      this.releaseWaiters(look, 'done', `Pasado a la persona (#${t.id}).`);
+      return this.ticket(t.id);
+    });
   }
 
   /** How many of the ticket's latest runs ended cut by the dispatcher, without a different run in between. */

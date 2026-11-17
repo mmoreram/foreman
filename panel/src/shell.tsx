@@ -1,6 +1,6 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { ago, PEOPLE, THEME_LABEL, useThemeVersion, type Live, type LiveStep, type Quota, type QuotaWindow, type Theme } from './shared.tsx';
+import { ago, LanSign, PEOPLE, THEME_LABEL, useThemeVersion, type Live, type LiveStep, type Quota, type QuotaWindow, type Theme } from './shared.tsx';
 
 /**
  * The frame of Foreman Board (specs/panel.md): the side bar, the same at the root and in every
@@ -35,17 +35,20 @@ const PATHS = {
   agents: 'M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM2 21v-1a6 6 0 0 1 12 0v1M16 3.2a4 4 0 0 1 0 7.6M22 21v-1a6 6 0 0 0-4-5.6',
   more: 'M5 12h.01M12 12h.01M19 12h.01',
   usage: 'M4 20V10M10 20V4M16 20v-7M22 20H2',
+  council: 'M4 5h11a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H9l-4 3v-3H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM19 9h1a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-1v3l-4-3h-4',
   search: 'M11 4.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM16 16l4.5 4.5',
   plus: 'M12 5v14M5 12h14',
   pause: 'M9 6v12M15 6v12',
   play: 'M8 5l11 7-11 7z',
   settings: 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1',
   menu: 'M4 7h16M4 12h16M4 17h16',
+  machines: 'M3 4h18v12H3zM8 20h8M12 16v4M7 9l2 2-2 2M11 13h4',
   advisor: 'M12 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM8 21l1-8h6l1 8zM7 21h10',
   machine: 'M3 5h18v11H3zM8 20h8M12 16v4',
   theme: 'M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z',
   up: 'M6 15l6-6 6 6',
   down: 'M6 9l6 6 6-6',
+  artifact: 'M14 3h7v7M21 3l-9 9M18 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5',
 } as const;
 export type IconName = keyof typeof PATHS;
 
@@ -61,12 +64,15 @@ export function Icon(props: { name: IconName; size?: number }) {
 // ── Side bar ───────────────────────────────────────────────────────────────────────────────────
 
 export type NavItem = { href: string; label: string; icon: IconName; on?: boolean; n?: number | string | null; tone?: 'wait' | 'on' | ''; title?: string };
-export type SideProject = { id: string; name: string; running: number; waiting: number };
+/** `machines`: how many machines it has assigned: then its mark is the network sign, as an advisor with the local network. */
+export type SideProject = { id: string; name: string; running: number; waiting: number; machines?: number };
 
 /** The side bar. At the root `project` is missing; in a project, its views go under its name. */
 export function Sidebar(props: {
-  root: 'inicio' | 'proyectos' | 'cerebros' | 'uso' | null;
+  root: 'inicio' | 'proyectos' | 'cerebros' | 'maquinas' | 'consejo' | 'uso' | null;
   rootWaiting?: number;
+  /** Council topics and groups waiting on the person. */
+  councilWaiting?: number;
   project?: { id: string; name: string; running: number; items: NavItem[]; more: NavItem[] };
   projects: SideProject[];
   /** Advisors, machines…: a group of their own under the project. */
@@ -116,6 +122,8 @@ export function Sidebar(props: {
         {item({ href: rootHref(''), label: 'Inicio', icon: 'home', on: props.root === 'inicio', n: props.rootWaiting || null, tone: 'wait' })}
         {!p && item({ href: rootHref('proyectos'), label: 'Proyectos', icon: 'projects', on: props.root === 'proyectos' })}
         {item({ href: rootHref('cerebros'), label: 'Cerebros', icon: 'brain', on: props.root === 'cerebros' })}
+        {!p && item({ href: rootHref('maquinas'), label: 'Máquinas', icon: 'machines', on: props.root === 'maquinas', title: 'Las máquinas de Foreman, que cada proyecto se asigna' })}
+        {item({ href: rootHref('consejo'), label: 'Consejo', icon: 'council', on: props.root === 'consejo', n: props.councilWaiting || null, tone: 'wait', title: 'Los orquestadores de tus proyectos, hablando entre ellos' })}
         {!p && item({ href: rootHref('uso'), label: 'Uso de la IA', icon: 'usage', on: props.root === 'uso' })}
         {p && (
           <>
@@ -147,15 +155,23 @@ export function Sidebar(props: {
           </a>
         </div>
         <div class="sb-sub">
-          {props.projects
-            .filter((x) => x.id !== p?.id)
-            .map((x) => (
-              <a class="sb-item" href={`/p/${x.id}/`} key={x.id} title={x.running ? `${x.name}: ${x.running} trabajando` : x.name}>
-                <span class={`sb-dot ${x.running ? 'live' : x.waiting ? 'wait' : ''}`} />
+          {props.projects.map((x) => {
+            // Always all of them, in the same order; the one open gets a green light.
+            const here = x.id === p?.id;
+            return (
+              <a class={`sb-item ${here ? 'here' : ''}`} href={`/p/${x.id}/`} key={x.id} aria-current={here ? 'true' : undefined} title={`${x.name}${here ? ' (estás aquí)' : ''}${x.running ? `: ${x.running} trabajando` : ''}${x.machines ? ` · ${x.machines === 1 ? 'una máquina' : `${x.machines} máquinas`}` : ''}`}>
+                {x.machines ? (
+                  <span class={`sb-lan ${x.running ? 'live' : x.waiting ? 'wait' : ''}`} style={{ '--c': x.running ? 'var(--acc)' : x.waiting ? 'var(--wait)' : here ? 'var(--ok)' : 'var(--faint)' } as any} aria-label="con máquinas">
+                    <LanSign />
+                  </span>
+                ) : (
+                  <span class={`sb-dot ${here ? 'here' : ''} ${x.running ? 'live' : x.waiting ? 'wait' : ''}`} />
+                )}
                 {x.name}
                 {x.waiting > 0 && <span class="n wait">{x.waiting}</span>}
               </a>
-            ))}
+            );
+          })}
         </div>
         <div class="sb-foot">
           {props.quota && <QuotaRows quota={props.quota} />}
@@ -179,13 +195,27 @@ export function Sidebar(props: {
 }
 
 function QuotaRows(props: { quota: Quota }) {
+  // A click asks for the figure now (the smallest call there is, /api/quota); it shows when it arrives.
+  const [asking, setAsking] = useState(false);
+  useEffect(() => setAsking(false), [props.quota.at]);
+  useEffect(() => {
+    if (!asking) return;
+    const t = setTimeout(() => setAsking(false), 60_000);
+    return () => clearTimeout(t);
+  }, [asking]);
+  const refresh = () => {
+    if (asking) return;
+    setAsking(true);
+    // Relative: a project's own API under /p/<id>/, the first project's at the root.
+    fetch('api/quota', { method: 'POST', headers: { 'content-type': 'application/json', 'x-foreman': '1' }, body: '{}' }).catch(() => setAsking(false));
+  };
   const row = (label: string, w: QuotaWindow | null) => {
     if (!w) return null;
     const pct = Math.round(w.utilization * 100);
     const level = w.status === 'rejected' || pct >= 90 ? 'full' : pct >= 70 ? 'high' : '';
     const resets = w.resetsAt ? `; se renueva ${new Date(w.resetsAt).toLocaleString('es-ES', { weekday: 'short', hour: '2-digit', minute: '2-digit' })}` : '';
     return (
-      <div class={`sb-quota ${level}`} title={`${label}: ${pct} % del plan${resets} (dato ${ago(props.quota.at)})`}>
+      <div class={`sb-quota ${level}`} title={`${label}: ${pct} % del plan${resets} (dato ${ago(props.quota.at)}). Pulsa para actualizarlo.`}>
         <span>{label}</span>
         <span class="bar" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} aria-label={`${label}: ${pct} %`}>
           <i style={{ width: `${Math.max(2, Math.min(100, pct))}%` }} />
@@ -195,10 +225,11 @@ function QuotaRows(props: { quota: Quota }) {
     );
   };
   return (
-    <>
+    <button class={`sb-quota-box ${asking ? 'asking' : ''}`} onClick={refresh} aria-label="Uso del plan: pulsa para actualizarlo" aria-busy={asking}>
       {row('5 horas', props.quota.fiveHour)}
       {row('Semana', props.quota.sevenDay)}
-    </>
+      {asking && <span class="sb-quota-note">Actualizando…</span>}
+    </button>
   );
 }
 
@@ -403,9 +434,10 @@ export function Dock(props: {
     const last = steps[0];
     const first = props.you[0];
     return (
-      <div class="dock min">
+      // Folded, the whole strip opens it (except the button that goes to what waits on you).
+      <div class={`dock min ${narrow ? '' : 'openable'}`} onClick={narrow ? undefined : props.toggle} title={narrow ? undefined : 'Abrir la franja en directo'}>
         {!narrow && (
-          <button class="dock-toggle" onClick={props.toggle} title="Abrir la franja en directo" aria-label="Abrir la franja en directo">
+          <button class="dock-toggle" onClick={(e) => (e.stopPropagation(), props.toggle())} title="Abrir la franja en directo" aria-label="Abrir la franja en directo">
             ▲
           </button>
         )}
@@ -424,7 +456,7 @@ export function Dock(props: {
         </section>
         <section>
           {first ? (
-            <button class="dock-min-you" onClick={first.go}>
+            <button class="dock-min-you" onClick={(e) => (e.stopPropagation(), first.go())}>
               <span class="sb-dot wait" />
               {props.you.length === 1 ? '1 cosa depende de ti' : `${props.you.length} cosas dependen de ti`}
             </button>

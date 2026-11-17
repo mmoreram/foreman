@@ -135,7 +135,7 @@ test('una ejecución cortada por tiempo se reintenta sola y, si se repite, va al
   assert.match(bus.messages(t.id).at(-1)!.body, /Reintento automático 1 de 2/);
 });
 
-test('una ejecución que se corta una y otra vez: el planificador mira qué pasa y le dice cómo seguir; a la tercera, la persona', () => {
+test('una ejecución que se corta una y otra vez: el planificador mira qué pasa y le dice cómo seguir; a la tercera, la persona, con sus instrucciones', () => {
   const { bus } = setup({ maxTimeoutRetries: 1 });
   bus.config.planners = ['b'];
   const t = ticket(bus, { from: 'human', to: 'a', title: 'Import enorme' });
@@ -161,7 +161,118 @@ test('una ejecución que se corta una y otra vez: el planificador mira qué pasa
   escalate();
   cut();
   cut();
+  // Twice already: now it's the person's, and the planner only writes her what to do.
+  const w = bus.ticket(t.id);
+  const look = bus.ticket(w.waitFor.at(-1)!);
+  assert.match(look.title, new RegExp(`Instrucciones para la persona: #${t.id}`));
+  const { run } = bus.startRun(look.id);
+  bus.passToHuman({ agent: 'b', ticketId: t.id, instructions: '**Qué necesito de ti:** decide si partimos el import en dos tickets.' });
+  bus.finishRun(run.id, { status: 'ok' });
   assert.deepEqual([bus.ticket(t.id).status, bus.ticket(t.id).awaiting], ['waiting', 'human'], 'dos veces ya: ahora decide la persona');
+});
+
+test('tickets parados: el planificador siempre te escribe instrucciones; si decide él, responde lo que puede, y a la tercera seguida es tuyo', () => {
+  const { bus } = setup();
+  bus.config.planners = ['b'];
+  const t = ticket(bus, { from: 'human', to: 'a', title: 'Página de contacto' });
+  const ask = (question: string, extra: { form?: unknown; options?: string[] } = {}) => {
+    const { run } = bus.startRun(t.id);
+    bus.askHuman({ agent: 'a', ticketId: t.id, question, ...extra });
+    bus.finishRun(run.id, { status: 'ok', sessionId: 's1' });
+    return bus.ticket(t.id);
+  };
+  const handOver = (look: number, instructions: string) => {
+    const r = bus.startRun(look).run;
+    bus.passToHuman({ agent: 'b', ticketId: t.id, instructions });
+    bus.finishRun(r.id, { status: 'ok' });
+  };
+
+  // By default the planner doesn't answer for the person: it writes her instructions first.
+  assert.equal(bus.unblocker(), 'human');
+  let w = ask('¿Azul o verde?');
+  assert.deepEqual([w.status, w.awaiting], ['doing', 'tickets'], 'antes de llegarte, las instrucciones');
+  let look = bus.ticket(w.waitFor[0]);
+  assert.match(look.title, new RegExp(`Instrucciones para la persona: #${t.id}`));
+  assert.match(look.spec!.limits!, /No respondas tú por la persona/);
+  assert.throws(() => bus.passToHuman({ agent: 'b', ticketId: t.id, instructions: 'ok' }), /faltan las instrucciones/);
+  handOver(look.id, '**Qué necesito de ti:** elige el color del botón.\n\n**Para qué:** es lo último que falta.');
+  w = bus.ticket(t.id);
+  assert.deepEqual([w.status, w.awaiting, w.waitFor], ['waiting', 'human', []]);
+  assert.equal(bus.messages(t.id).at(-1)!.kind, 'instructions');
+  const q = bus.waitingQuestions()[t.id];
+  assert.equal(q.instructions, true);
+  assert.match(q.text, /elige el color/);
+  assert.equal(q.messageId, bus.messages(t.id).filter((m) => m.kind === 'question').at(-1)!.id, 'la imagen de la tarjeta sigue siendo la de la pregunta');
+  bus.answer({ ticketId: t.id, body: 'Azul' });
+
+  // Closing it with complete doesn't answer for her: it still goes to the person, the summary as instructions.
+  w = ask('¿Sigo con el pie de página?');
+  look = bus.ticket(w.waitFor[0]);
+  const r0 = bus.startRun(look.id).run;
+  bus.complete({ agent: 'b', ticketId: look.id, summary: 'Sí, sigue.' });
+  bus.finishRun(r0.id, { status: 'ok' });
+  w = bus.ticket(t.id);
+  assert.deepEqual([w.status, w.awaiting, w.wake], ['waiting', 'human', false], 'solo explica: no despierta al agente');
+  assert.equal(bus.messages(t.id).at(-1)!.kind, 'instructions');
+  bus.answer({ ticketId: t.id, body: 'Sí' });
+
+  bus.setUnblocker('planner');
+  w = ask('¿El botón arriba o abajo?', { options: ['Arriba', 'Abajo'] });
+  assert.deepEqual([w.status, w.awaiting], ['doing', 'tickets'], 'no espera a la persona');
+  look = bus.ticket(w.waitFor[0]);
+  assert.deepEqual([look.owner, look.from], ['b', 'system']);
+  assert.match(look.title, new RegExp(`Responder por la persona a #${t.id}`));
+  assert.match(look.spec!.context, /arriba o abajo[\s\S]*«Arriba», «Abajo»/);
+  // The planner answers: the asker wakes with it.
+  let r = bus.startRun(look.id).run;
+  bus.complete({ agent: 'b', ticketId: look.id, summary: 'Abajo, como el resto de formularios del sitio.' });
+  bus.finishRun(r.id, { status: 'ok' });
+  assert.equal(bus.ticket(t.id).wake, true);
+  assert.match(bus.messages(t.id).at(-1)!.body, /como el resto de formularios/);
+
+  // One only the person can answer: handed to her with instructions, the question as it was, form and all.
+  const form = { title: 'Datos', fields: [{ id: 'email', label: 'Email de contacto', type: 'text', required: true }] };
+  w = ask('Necesito tu email de contacto', { form });
+  look = bus.ticket(w.waitFor[0]);
+  assert.match(look.spec!.context, /formulario «Datos»[\s\S]*Email de contacto \(obligatorio\)/);
+  assert.throws(() => bus.passToHuman({ agent: 'a', ticketId: t.id, instructions: 'x'.repeat(30) }), /solo un planificador/);
+  handOver(look.id, '**Qué necesito de ti:** el email al que llegan los mensajes del formulario.');
+  w = bus.ticket(t.id);
+  assert.deepEqual([w.status, w.awaiting, w.waitFor], ['waiting', 'human', []]);
+  assert.equal(bus.ticket(look.id).status, 'done');
+  assert.ok(bus.messages(t.id).filter((m) => m.kind === 'question').at(-1)!.form, 'la pregunta sigue con su formulario');
+  assert.throws(() => bus.passToHuman({ agent: 'b', ticketId: t.id, instructions: 'x'.repeat(30) }), /no está esperando/);
+
+  // A person's answer resets the count; three in a row without her, and the fourth is hers, with instructions.
+  bus.answer({ ticketId: t.id, body: 'hola@ejemplo.com' });
+  for (let i = 0; i < 3; i++) {
+    look = bus.ticket(ask(`Pregunta ${i}`).waitFor[0]);
+    r = bus.startRun(look.id).run;
+    bus.complete({ agent: 'b', ticketId: look.id, summary: 'Sí.' });
+    bus.finishRun(r.id, { status: 'ok' });
+  }
+  w = ask('Una más');
+  assert.match(bus.ticket(w.waitFor[0]).title, /Instrucciones para la persona/);
+  assert.ok(bus.messages(t.id).some((m) => /3 veces seguidas/.test(m.body)));
+
+  // The planner's own questions are the person's, straight away.
+  const own = ticket(bus, { from: 'human', to: 'b', title: 'Plan' });
+  bus.askHuman({ agent: 'b', ticketId: own.id, question: '¿Empiezo?' });
+  assert.equal(bus.ticket(own.id).status, 'waiting');
+});
+
+test('tickets parados con el planificador al cargo: una ejecución que falla se la pasa a él', () => {
+  const { bus } = setup();
+  bus.config.planners = ['b'];
+  bus.setUnblocker('planner');
+  const t = ticket(bus, { from: 'human', to: 'a', title: 'Migración' });
+  bus.finishRun(bus.startRun(t.id).run.id, { status: 'error', sessionId: 's1', error: 'se rompió el sqlite' });
+  const w = bus.ticket(t.id);
+  assert.deepEqual([w.status, w.awaiting], ['doing', 'tickets']);
+  const look = bus.ticket(w.waitFor[0]);
+  assert.match(look.title, new RegExp(`Desbloquear #${t.id}: se ha parado`));
+  assert.match(look.spec!.context, /se rompió el sqlite/);
+  assert.throws(() => bus.setUnblocker('nadie' as any), /quién desbloquea/);
 });
 
 test('extremo a extremo: una ejecución colgada se corta y se reintenta retomando la sesión', async () => {
@@ -358,6 +469,45 @@ test('chat: cada conversación es una sesión suya; responde en texto, junta lo 
   assert.throws(() => bus.chatConversation(two), /no existe/);
   assert.deepEqual(bus.chat(two), [], 'con sus mensajes');
   assert.equal(bus.tickets({ owner: 'b' }).length, 1, 'lo que abrió se queda');
+});
+
+test('chat: si falla la autenticación lo vuelve a pedir, hasta 3 reintentos, y luego lo deja', async () => {
+  const { bus, config, path, dir } = setup();
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), planners: ['a'] }));
+  config.planners = ['a'];
+  const log = join(dir, 'calls.log');
+  const fails = join(dir, 'auth-fails');
+  process.env.FAKE_CLAUDE_LOG = log;
+  process.env.FAKE_CLAUDE_AUTH_FAILS = fails;
+  const mcp = [process.execPath, '--disable-warning=ExperimentalWarning', join(HERE, '../src/cli.ts'), 'mcp', '--config', path];
+  const chat = new Chat(bus, config, mcp, () => {});
+  chat.authRetryMs = 300;
+  const replies = (id: number) => bus.chat(id).filter((m) => m.author === 'a');
+  try {
+    // Two failures, then it gets in: the same message, answered.
+    writeFileSync(fails, '2');
+    const one = chat.start('falla-auth una').id;
+    await until(() => replies(one).length === 3 && !chat.running().length);
+    assert.deepEqual(replies(one).map((m) => m.error), [true, true, false]);
+    assert.match(replies(one)[0].body, /Ha fallado la autenticación \(Failed to authenticate.*reintento 1 de 3/);
+    assert.match(replies(one)[1].body, /reintento 2 de 3/);
+    assert.equal(replies(one)[2].body, 'Recibido: falla-auth una');
+    const prompts = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l).prompt);
+    assert.deepEqual(prompts, ['falla-auth una', 'falla-auth una', 'falla-auth una'], 'cada reintento, con el mismo mensaje');
+
+    // It never gets in: three retries, and it gives up.
+    writeFileSync(fails, '10');
+    const two = chat.start('falla-auth dos').id;
+    await until(() => replies(two).length === 4 && !chat.running().length);
+    assert.match(replies(two)[3].body, /tras 3 reintentos; lo dejo/);
+    await new Promise((r) => setTimeout(r, 800));
+    assert.equal(replies(two).length, 4, 'no lo vuelve a intentar');
+    assert.equal(readFileSync(fails, 'utf8'), '6');
+    assert.deepEqual(bus.chatPending('a'), [], 'lo que esperaba queda dado');
+  } finally {
+    chat.stop();
+    delete process.env.FAKE_CLAUDE_AUTH_FAILS;
+  }
 });
 
 test('chat: el hilo de antes se parte en conversaciones por sus «Conversación nueva», sin perder nada', async () => {
@@ -839,6 +989,7 @@ test('histórico: archivar saca los cerrados del tablero sin tocar su fecha, y r
   bus.closeTicket({ ticketId: done.id });
   const updated = bus.ticket(done.id).updatedAt;
   assert.throws(() => bus.archive(open.id), /solo se archivan los cerrados/);
+  assert.deepEqual(bus.history().tickets.map((t) => t.id), [done.id], 'el histórico tiene los cerrados aunque no estén archivados');
 
   assert.equal(bus.archiveDone(), 1);
   assert.equal(bus.archiveDone(), 0);
@@ -1088,4 +1239,17 @@ test('pulso: los pasos de fuera de los tickets y los tokens de todos salen en di
   assert.equal(live.perMinute.negocio.at(-1), 1);
   assert.deepEqual(Object.values(live.current).map((s) => s.agent), ['negocio'], 'está trabajando');
   assert.equal(live.today, 1);
+});
+
+test('cuota del plan: un proyecto parado toma la cifra más reciente de otro, nunca una más vieja', () => {
+  const a = setup().bus;
+  const b = setup().bus;
+  a.setQuota({ unifiedWindows: { five_hour: { utilization: 0.1, resetsAt: 2_000_000_000 } } });
+  const old = a.quota()!;
+  b.setQuota({ unifiedWindows: { five_hour: { utilization: 0.4, resetsAt: 2_000_000_000 } } });
+  const fresh = { ...b.quota()!, at: new Date(Date.parse(old.at) + 1000).toISOString() };
+  assert.equal(a.adoptQuota(fresh), true);
+  assert.equal(a.quota()!.fiveHour!.utilization, 0.4);
+  assert.equal(a.adoptQuota(old), false, 'una más vieja no pisa la que tiene');
+  assert.equal(a.quota()!.fiveHour!.utilization, 0.4);
 });

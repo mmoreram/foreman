@@ -69,6 +69,9 @@ import { TaskLinks, TasksView } from './tasks.tsx';
 import { ReportsView } from './reports.tsx';
 import { Gallery } from './gallery.tsx';
 import { BarButtons } from './buttons.tsx';
+import { SideArtifacts } from './artifacts.tsx';
+import { BarLinks } from './links.tsx';
+import { InstagramReview } from './plugins.tsx';
 import { MachinesDrawer, ScreenIcon } from './machines.tsx';
 import { ActionsButton, openActions } from './actions.tsx';
 import { AlertList, ConversationsView, DigestLine, ExplainBox, TicketTree, WhyLine, whyStopped } from './insights.tsx';
@@ -88,15 +91,20 @@ function useTicker(ms = 5000) {
 const DOC_VIEWS: View[] = ['specs', 'tasks', 'reports', 'ghosts'];
 
 /** `doc` is the spec open in the Specs tab, by its path from the project root. */
-type Route = { view: View; ticket: number | null; doc: string | null; advisor?: string | null; conversation?: number | null; machine?: string | null; section?: string | null };
+type Route = { view: View; ticket: number | null; doc: string | null; advisor?: string | null; conversation?: number | null; machine?: string | null; section?: string | null; instagram?: number | null };
 
 /** The view under the settings window: the last one open before it (the board if it opened first). */
 let behindSettings = '#/board';
+/** The view under an Instagram post opened from a notice. */
+let behindInstagram = '#/board';
 
 function parseRoute(hash: string): Route {
   // Settings float over the view that was open: #/settings/<section>.
   const st = hash.match(/^#\/settings(?:\/([a-z]+))?/);
   if (st) return { view: 'settings', ticket: null, doc: null, machine: null, section: st[1] ?? null };
+  // An Instagram post to look at (plugins.tsx): over the view that was open, as settings are.
+  const ig = hash.match(/^#\/instagram\/(\d+)/);
+  if (ig) return { ...parseRoute(behindInstagram), instagram: Number(ig[1]) };
   // An advisor: #/advisor/<id> opens its latest conversation, /c/<n> one of them, /nueva a new one (0);
   // /d/<path> one of its documents beside it.
   // The machines' drawer opens over any view: /m/<id> at the end.
@@ -115,7 +123,8 @@ function parseRoute(hash: string): Route {
 
 function useRoute(): [Route, (next: Partial<Route>) => void] {
   const read = (): Route => {
-    if (!location.hash.startsWith('#/settings')) behindSettings = location.hash || '#/board';
+    if (!location.hash.startsWith('#/settings') && !location.hash.startsWith('#/instagram/')) behindSettings = location.hash || '#/board';
+    if (!location.hash.startsWith('#/instagram/')) behindInstagram = location.hash || '#/board';
     return parseRoute(location.hash);
   };
   const [route, setRoute] = useState(read);
@@ -324,10 +333,11 @@ function useChatNotifications(state: State | null) {
 const PRIMARY_TABS: [View, string, IconName][] = [
   ['board', 'Tablero', 'board'],
   ['chat', 'Chat', 'chat'],
+  ['agents', 'Agentes', 'agents'],
   ['tasks', 'Mis tareas', 'tasks'],
   ['reports', 'Informes', 'reports'],
   ['deploy', 'Deploy', 'deploy'],
-  ['autopilot', 'Autopilot', 'autopilot'],
+  ['autopilot', 'Programados', 'autopilot'],
 ];
 /** The rest, under «Más» in the side bar. */
 const MORE_TABS: [View, string, IconName][] = [
@@ -336,7 +346,6 @@ const MORE_TABS: [View, string, IconName][] = [
   ['loop', 'Loop', 'loop'],
   ['recipes', 'Recetas', 'recipes'],
   ['ghosts', 'Fantasmas', 'ghosts'],
-  ['agents', 'Agentes', 'agents'],
   ['talk', 'Conversaciones', 'talk'],
   ['activity', 'Actividad', 'activity'],
   ['history', 'Histórico', 'history'],
@@ -352,10 +361,13 @@ function navCount(v: View, state: State, waiting: number): Pick<NavItem, 'n' | '
   }
   if (v === 'tasks' && state.tasks?.open) return { n: state.tasks.open, tone: 'wait' };
   if (v === 'reports' && state.reports?.unseen) return { n: state.reports.unseen, tone: 'on', title: 'Sin abrir' };
-  if (v === 'autopilot' && state.autopilot.active > 0) return { n: state.autopilot.active };
+  // Everything scheduled: active schedules and the posts a plugin will publish.
+  if (v === 'autopilot' && state.autopilot.active + (state.autopilot.publications ?? 0) > 0) {
+    const pubs = state.autopilot.publications ?? 0;
+    return { n: state.autopilot.active + pubs, title: `${state.autopilot.active} ${state.autopilot.active === 1 ? 'programación activa' : 'programaciones activas'}${pubs ? ` y ${pubs} ${pubs === 1 ? 'publicación' : 'publicaciones'} de Instagram` : ''}` };
+  }
   if (v === 'loop' && state.loop?.status === 'active') return { n: '●', tone: 'on', title: 'En marcha' };
   if (v === 'loop' && state.loop?.status === 'paused') return { n: 'pausa', tone: 'wait' };
-  if (v === 'history' && state.archived > 0) return { n: state.archived };
   if (v === 'ghosts' && state.ghosts?.active) return { n: '●', tone: 'on', title: 'Una tanda en marcha' };
   if (v === 'chat' && state.chat.running) return { n: '●', tone: 'on', title: 'Respondiendo' };
   if (v === 'chat' && state.chat.unread) return { n: state.chat.unread, tone: 'wait', title: 'Conversaciones con respuestas sin leer' };
@@ -405,6 +417,8 @@ function PanelSettings(props: { state: State; theme: Theme; nextTheme: () => voi
           </select>
           <span class="meta"> Comparten el repositorio: con más de una, dos agentes pueden tocar los mismos ficheros a la vez.</span>
         </dd>
+        <UnblockerSetting state={state} />
+        <SupervisorSetting state={state} />
         <dt>Uso</dt>
         <dd>
           {state.usage.lastHour}
@@ -427,6 +441,92 @@ function PanelSettings(props: { state: State; theme: Theme; nextTheme: () => voi
         </dd>
       </dl>
     </section>
+  );
+}
+
+/** What the first planner does with what would stop for the person: only explain it to her, or decide it when it can. */
+function UnblockerSetting(props: { state: State }) {
+  const planner = props.state.agents.find((a) => a.id === props.state.planners[0]);
+  const who = props.state.unblocker ?? 'human';
+  const [error, setError] = useState('');
+  if (!planner) return null;
+  const pick = (next: 'human' | 'planner') => next !== who && api('/api/unblocker', { who: next }).then(() => setError(''), (e) => setError((e as Error).message));
+  return (
+    <>
+      <dt>Tickets parados</dt>
+      <dd>
+        <div class="segmented" role="radiogroup" aria-label="Qué hace el planificador con los tickets parados">
+          <button role="radio" aria-checked={who === 'human'} class={who === 'human' ? 'on' : ''} onClick={() => pick('human')}>
+            Te los explica {planner.name}
+          </button>
+          <button role="radio" aria-checked={who === 'planner'} class={who === 'planner' ? 'on' : ''} onClick={() => pick('planner')}>
+            {planner.name} decide lo que pueda
+          </button>
+        </div>
+        <p class="meta">
+          {who === 'planner'
+            ? `Las preguntas de los agentes y los tickets que fallan o se paran le llegan antes a ${planner.name}: responde lo que puede decidir con el código, las specs y lo que ya dijiste. Lo que solo puedes decidir o hacer tú, o lo irreversible o hacia fuera (desplegar, publicar, borrar, escribir a alguien, gastar), te llega con sus instrucciones arriba del todo. Tras tres respuestas suyas seguidas en un ticket, la siguiente es tuya.`
+            : `Las preguntas de los agentes y los tickets que fallan o se paran te esperan a ti, pero antes ${planner.name} te escribe unas instrucciones: qué necesita de ti, para qué y cómo. Las ves arriba del todo, en rosa.`}{' '}
+          Sus propios tickets, los despliegues y los permisos de las máquinas te llegan directos.
+        </p>
+        {error && <p class="error">{error}</p>}
+      </dd>
+    </>
+  );
+}
+
+/**
+ * The supervisor (supervisor.ts): on or off, «Revisar ahora», and what it did lately, each line
+ * a way to its ticket.
+ */
+function SupervisorSetting(props: { state: State }) {
+  const sup = props.state.supervisor;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  if (!sup) return null;
+  const KIND: Record<string, string> = { release: 'Soltado', wake: 'Despertado', continue: 'Seguir', left: 'Es tuyo' };
+  const run = () => {
+    setBusy(true);
+    api('/api/supervisor/run', {}).then(
+      () => (setBusy(false), setError('')),
+      (e) => (setBusy(false), setError((e as Error).message)),
+    );
+  };
+  return (
+    <>
+      <dt>Supervisor</dt>
+      <dd class="supervisor-setting">
+        <div class="supervisor-row">
+          <label class="check">
+            <input type="checkbox" checked={sup.on} onChange={(e) => api('/api/supervisor', { on: e.currentTarget.checked }).catch((err) => setError((err as Error).message))} />
+            Cada 10 minutos, que nada se quede parado sin motivo
+          </label>
+          {sup.on && (
+            <button onClick={run} disabled={busy}>
+              {busy ? 'Revisando…' : 'Revisar ahora'}
+            </button>
+          )}
+        </div>
+        <p class="meta">
+          Suelta los tickets que esperan a otros ya cerrados, despierta los que nadie iba a despertar y, si lo que te espera solo necesita «seguir», le dice al agente que siga (Haiku lo
+          decide, y ante la duda te lo deja). Nunca toca lo que es tuyo de verdad: elegir entre opciones, lo irreversible o hacia fuera, los despliegues, los permisos de las máquinas,
+          los formularios ni el límite de ejecuciones por ticket. Como mucho dos veces por ticket.
+          {sup.last && ` Última revisión ${ago(sup.last.at)}.`}
+        </p>
+        {sup.log.length > 0 && (
+          <ul class="supervisor-log">
+            {sup.log.slice(0, 12).map((a) => (
+              <li key={a.id} class={a.kind}>
+                <span class="supervisor-kind">{KIND[a.kind] ?? a.kind}</span>
+                <a href={`#/board/t/${a.ticketId}`}>#{a.ticketId}</a> {a.summary}
+                <span class="meta"> · {ago(a.at)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {error && <p class="error">{error}</p>}
+      </dd>
+    </>
   );
 }
 
@@ -487,11 +587,12 @@ function App() {
   PEOPLE.clear();
   PEOPLE.set('human', { name: state.human.name, color: state.human.color });
   PEOPLE.set('system', { name: 'Sistema', color: '#888' });
+  PEOPLE.set('supervisor', { name: 'Supervisor', color: '#5fd39a' });
   for (const a of state.agents) PEOPLE.set(a.id, { name: a.name, color: a.color, lan: a.lan });
   for (const a of state.advisors ?? []) PEOPLE.set(a.id, { name: a.name, color: a.color, lan: a.lan });
   const waiting = state.tickets.filter((t) => t.status === 'waiting').length;
   const shown = (v: View) =>
-    (v !== 'deploy' || !!state.deploy.agent) && (v !== 'autopilot' || state.autopilot.enabled) && (v !== 'loop' || !!state.loop?.agent) && (v !== 'specs' || !!state.specs?.folders.length);
+    (v !== 'deploy' || !!state.deploy.agent) && (v !== 'autopilot' || state.autopilot.enabled || !!state.plugins?.instagram) && (v !== 'loop' || !!state.loop?.agent) && (v !== 'specs' || !!state.specs?.folders.length);
   const navItem = ([v, label, icon]: [View, string, IconName]): NavItem => ({ href: `#/${v}`, label, icon, on: under.view === v, ...navCount(v, state, waiting) });
   const primary = PRIMARY_TABS.filter(([v]) => shown(v)).map(navItem);
   const secondary = MORE_TABS.filter(([v]) => shown(v)).map(navItem);
@@ -509,8 +610,11 @@ function App() {
   const paletteItems: PaletteItem[] = [
     ...[...PRIMARY_TABS, ...MORE_TABS].filter(([v]) => shown(v)).map(([v, label, icon]) => ({ label, hint: 'vista', icon, run: () => (location.hash = `#/${v}`) })),
     ...(state.advisors ?? []).map((a) => ({ label: a.name, hint: 'consejero', icon: 'advisor' as IconName, run: () => (location.hash = `#/advisor/${a.id}`) })),
+    ...(state.links ?? []).map((l) => ({ label: l.label, hint: 'enlace', icon: 'artifact' as IconName, run: () => window.open(l.url, '_blank', 'noopener') })),
+    ...(state.artifacts ?? []).map((a) => ({ label: a.title, hint: 'artifact', icon: 'artifact' as IconName, run: () => window.open(a.url, '_blank', 'noopener') })),
     ...(state.machines ?? []).map((m) => ({ label: m.name, hint: 'máquina', icon: 'machine' as IconName, run: () => go({ machine: m.id, ticket: null }) })),
     ...state.projects.filter((p) => p.id !== state.project.id).map((p) => ({ label: p.name, hint: 'proyecto', icon: 'projects' as IconName, run: () => (location.href = `/p/${p.id}/`) })),
+    { label: 'Consejo', hint: 'todos los proyectos', icon: 'council', run: () => (location.href = '/#/consejo') },
     { label: 'Nuevo ticket', hint: 'acción', icon: 'plus', run: () => setCreating({}) },
     { label: 'Acciones', hint: 'encargos fijos', icon: 'activity', run: openActions },
     { label: state.paused ? 'Reanudar los agentes' : 'Pausar los agentes', hint: 'acción', icon: state.paused ? 'play' : 'pause', run: pause },
@@ -524,6 +628,7 @@ function App() {
   ];
   const extra = (
     <>
+      <SideArtifacts list={state.artifacts ?? []} close={() => setSideOpen(false)} />
       {!!state.advisors?.length && (
         <>
           <div class="sb-group">
@@ -576,6 +681,7 @@ function App() {
         root={null}
         project={{ id: state.project.id, name: state.project.name, running: state.running.length, items: primary, more: secondary }}
         projects={state.projects}
+        councilWaiting={state.council?.waiting}
         extra={extra}
         quota={state.quota}
         theme={theme}
@@ -592,6 +698,9 @@ function App() {
             ⚠ {state.blocked.length > 40 ? 'Parado' : state.blocked}
           </span>
         )}
+        <span class="hide-narrow">
+          <BarLinks state={state} />
+        </span>
         <span class="hide-narrow">
           <ActionsButton running={state.actions?.running ?? 0} waiting={state.actions?.waiting ?? 0} version={version} />
         </span>
@@ -684,6 +793,7 @@ function App() {
       {!route.ticket && route.machine != null && (
         <MachinesDrawer state={state} selected={route.machine || lastMachine.current || state.machines?.[0]?.id || ''} select={(machine) => go({ machine })} close={() => go({ machine: null })} />
       )}
+      {route.instagram != null && <InstagramReview id={route.instagram} version={version} close={() => (location.hash = behindInstagram)} openTicket={(id) => (location.hash = '#/board/t/' + id)} />}
       {route.ticket && (
         <TicketDetail
           id={route.ticket}
@@ -695,7 +805,7 @@ function App() {
         />
       )}
       {creating && (
-        <NewTicket agents={state.agents} draft={creating} close={() => setCreating(null)} created={(id) => (setCreating(null), open(id))} />
+        <NewTicket agents={state.agents} tickets={state.tickets.filter((t) => t.status !== 'done')} draft={creating} close={() => setCreating(null)} created={(id) => (setCreating(null), open(id))} />
       )}
       {palette && <Palette items={paletteItems} close={() => setPalette(false)} />}
       {advisorSettings && <AdvisorEditor state={state} id={advisorSettings} close={() => setAdvisorSettings(null)} />}
@@ -997,7 +1107,7 @@ function TodoView(props: { state: State; version: number; open: (id: number) => 
 const OUTCOME_LABEL = { done: 'hecho', failed: 'fallido', cancelled: 'cancelado' } as const;
 const PAGE = 100;
 
-/** Closed tickets taken off the board, with search. They open like any other ticket. */
+/** Every closed ticket, archived or still on the board, with search. They open like any other ticket. */
 function HistoryView(props: { state: State; version: number; selected: number | null; open: (id: number) => void }) {
   const [q, setQ] = useState('');
   const [agent, setAgent] = useState('');
@@ -1021,11 +1131,11 @@ function HistoryView(props: { state: State; version: number; selected: number | 
             </option>
           ))}
         </select>
-        <span class="meta">{data ? `${data.total} tickets archivados` : 'Cargando…'}</span>
+        <span class="meta">{data ? `${data.total} ${data.total === 1 ? 'ticket cerrado' : 'tickets cerrados'}` : 'Cargando…'}</span>
       </div>
       {data && !data.total && (
         <p class="meta history-empty">
-          {q || agent ? 'Nada coincide con la búsqueda.' : 'Todavía no hay nada archivado. En el tablero, «Archivar» en la columna Done pasa aquí los tickets cerrados.'}
+          {q || agent ? 'Nada coincide con la búsqueda.' : 'Todavía no se ha cerrado ningún ticket.'}
         </p>
       )}
       <ol class="history-list">
@@ -1441,6 +1551,109 @@ function TicketDetail(props: {
     el.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
+  // The answer box: under what it needs from the person when it waits for her, at the end otherwise.
+  const compose = (
+    <div class={`compose ${question ? '' : 'sticky'}`} id="compose">
+      {askedForm && (
+        <div class="form-box">
+          <FormFields form={askedForm} values={formState.values} set={formState.set} disabled={busy} />
+        </div>
+      )}
+      {question?.options && !askedForm && (
+        <div class="options">
+          {question.options.map((o) => (
+            <button
+              disabled={busy}
+              // With something written, the option carries it: «Cambios» and what to change.
+              onClick={() => act('answer', draft.trim() ? `${o}\n\n${draft.trim()}` : o)}
+              title={draft.trim() ? `Responde «${o}» con lo que has escrito debajo` : `Responde «${o}»`}
+              key={o}
+            >
+              {o}
+            </button>
+          ))}
+        </div>
+      )}
+      <textarea
+        value={draft}
+        onInput={(e) => setDraft(e.currentTarget.value)}
+        placeholder={
+          t.status === 'waiting' ? (askedForm ? 'Una nota con el formulario (opcional), o tu respuesta si prefieres no rellenarlo…' : 'Tu respuesta… (admite Markdown)') : t.status === 'done' ? 'Qué falta (para reabrir)…' : 'Comentario para el agente…'
+        }
+        rows={4}
+      />
+      {error && <p class="error">{error}</p>}
+      <div class="actions">
+        {t.status === 'waiting' && askedForm && (
+          <button
+            class="primary"
+            disabled={busy || formState.missing.length > 0}
+            title={missingText(formState.missing) || 'Envía el formulario, con lo que hayas escrito debajo como nota'}
+            onClick={() => act('answer', draft, formState.values)}
+          >
+            {askedForm.submit || 'Enviar'}
+          </button>
+        )}
+        {t.status === 'waiting' && (
+          <button class={askedForm ? '' : 'primary'} disabled={busy || !draft.trim()} onClick={() => act('answer')} title={askedForm ? 'Responder solo con el texto, sin el formulario' : undefined}>
+            {askedForm ? 'Responder sin formulario' : 'Responder'}
+          </button>
+        )}
+        {/* Foreman handed it back (a failed or cut run, a limit): going on is the usual answer. */}
+        {t.status === 'waiting' && question?.author === 'system' && (
+          <button
+            class={draft.trim() ? '' : 'primary'}
+            disabled={busy}
+            onClick={() => act('answer', `Sigue donde lo dejaste.${draft.trim() ? `\n\n${draft.trim()}` : ''}`)}
+            title={draft.trim() ? 'Que siga donde lo dejó, con lo que has escrito como indicación' : 'Que siga donde lo dejó'}
+          >
+            Seguir
+          </button>
+        )}
+        {(t.status === 'backlog' || t.status === 'doing') && (
+          <button disabled={busy || !draft.trim()} onClick={() => act('comment')}>
+            Comentar
+          </button>
+        )}
+        {t.status === 'done' && (
+          <button disabled={busy || !draft.trim()} onClick={() => act('reopen')}>
+            Reabrir
+          </button>
+        )}
+        {t.status === 'done' && props.state.chat.agent && (
+          <button
+            disabled={busy}
+            onClick={() => act('review')}
+            title={`Se lo pasa a ${PEOPLE.get(props.state.chat.agent)?.name ?? 'el Chat'} en una conversación nueva («Revisa #${t.id}»)${draft.trim() ? ', con lo que has escrito' : ''}`}
+          >
+            Revisión
+          </button>
+        )}
+        {t.status !== 'done' && (
+          <button disabled={busy} onClick={() => confirm(`¿Cerrar #${t.id}?`) && act('close')}>
+            Cerrar ticket
+          </button>
+        )}
+        {t.status === 'done' && (
+          <button disabled={busy} onClick={() => act(t.archivedAt ? 'unarchive' : 'archive', '')}>
+            {t.archivedAt ? 'Devolver al tablero' : 'Archivar'}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+  // What it needs from the person, first of all: the planner's instructions if it wrote them for this
+  // question, or else the question itself.
+  const instructions = question ? messages.filter((m) => m.kind === 'instructions' && m.id > question.id).pop() ?? null : null;
+  const need = instructions ?? question;
+  // One history, oldest first: messages and runs as they happened.
+  const history = [
+    ...messages.map((m) => ({ at: m.createdAt, key: `m${m.id}`, m, r: null as Run | null })),
+    ...runs.map((r) => ({ at: r.startedAt, key: `r${r.id}`, m: null as Message | null, r })),
+  ].sort((a, b) => a.at.localeCompare(b.at) || a.key.localeCompare(b.key));
+  const lastRun = runs.reduce<Run | null>((a, r) => (!a || r.startedAt > a.startedAt ? r : a), null);
+
   return (
     <aside class="detail">
       <div class="detail-head">
@@ -1451,11 +1664,29 @@ function TicketDetail(props: {
           ×
         </button>
       </div>
-      {running && (
-        <button class="link runtime-link" onClick={toRuntime}>
-          <span class="run-now">en marcha</span> Ir a runtime ↓
-        </button>
+
+      {need && (
+        <section class="needs-you">
+          <div class="msg-head">
+            <span class="needs-k">Te toca</span>
+            <Chip id={need.author} />
+            <span class="meta">{ago(need.createdAt)}</span>
+          </div>
+          <Markdown text={need.body} />
+          {need === question && question.images.length > 0 && <Gallery images={question.images} src={(i) => url(`/api/messages/${question.id}/images/${i}`)} />}
+          {instructions && question && (
+            <details class="needs-asked">
+              <summary>
+                Lo que pregunta <Chip id={question.author} />
+              </summary>
+              <Markdown text={question.body} />
+              {question.images.length > 0 && <Gallery images={question.images} src={(i) => url(`/api/messages/${question.id}/images/${i}`)} />}
+            </details>
+          )}
+          {compose}
+        </section>
       )}
+
       <div class="tags">
         <span class={`badge status-${t.status}`}>{STATUS_LABEL[t.status]}</span>
         {t.outcome && t.outcome !== 'done' && <span class="badge warn">{t.outcome}</span>}
@@ -1495,6 +1726,11 @@ function TicketDetail(props: {
         )}
       </div>
       {!question && <WhyLine reason={whyStopped(t, props.state)} long />}
+      {running && (
+        <button class="link runtime-link" onClick={toRuntime}>
+          <span class="run-now">en marcha</span> Ir a runtime ↓
+        </button>
+      )}
       {(() => {
         // An operator's ticket: its machine's console, on this same side.
         const machine = props.state.agents.find((a) => a.id === t.owner)?.machine;
@@ -1510,19 +1746,9 @@ function TicketDetail(props: {
         );
       })()}
       <TaskLinks tasks={detail.tasks} />
-      {question && (
-        <div class="ask-box" style={{ '--c': PEOPLE.get(question.author)?.color } as any}>
-          <div class="msg-head">
-            <span class="st wait">Te pregunta</span>
-            <Chip id={question.author} />
-            <span class="meta">{ago(question.createdAt)}</span>
-          </div>
-          <Markdown text={question.body} />
-          {question.images.length > 0 && <Gallery images={question.images} src={(i) => url(`/api/messages/${question.id}/images/${i}`)} />}
-        </div>
-      )}
       <ExplainBox detail={detail} />
 
+      <h3>El encargo</h3>
       <div class="spec">
         <Section title="De quién y para quién">
           <p class="route">
@@ -1537,6 +1763,36 @@ function TicketDetail(props: {
             </span>
           </p>
         </Section>
+        {t.status !== 'done' && (t.waitFor?.length || t.specWait?.length) ? (
+          <Section title="Espera a">
+            <ul class="wait-list">
+              {[...(t.waitFor ?? []).map((n) => ({ n, mode: 'close' as const })), ...(t.specWait ?? []).map((n) => ({ n, mode: 'spec' as const }))].map(({ n, mode }) => {
+                const o = props.state.tickets.find((x) => x.id === n);
+                return (
+                  <li key={`${mode}${n}`}>
+                    <a class="ref" href={`#/board/t/${n}`}>
+                      #{n}
+                    </a>{' '}
+                    {o?.title ?? ''} · <strong>{mode === 'close' ? 'a que se cierre' : 'solo a su especificación'}</strong>{' '}
+                    <button
+                      class="link"
+                      onClick={async () => {
+                        try {
+                          setDetail(await api<Detail>(`/api/tickets/${t.id}/wait`, { target: n, mode: mode === 'close' ? 'spec' : 'close' }));
+                        } catch (e) {
+                          setError((e as Error).message);
+                        }
+                      }}
+                      title={mode === 'close' ? 'Empieza en cuanto publique qué va a hacer y cómo, sin esperar a que acabe. Solo si no tocan los mismos ficheros.' : 'Que no empiece hasta que ese ticket se cierre.'}
+                    >
+                      {mode === 'close' ? 'Basta con su especificación' : 'Esperar a que se cierre'}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </Section>
+        ) : null}
         {t.spec && (
           <>
             <Section title="Por qué">
@@ -1572,6 +1828,39 @@ function TicketDetail(props: {
             )}
           </>
         )}
+        {t.contract && (
+          <Section title="Especificación">
+            <p class="meta">
+              Versión {t.contract.version}, {ago(t.contract.at)}
+              {t.contract.readers.length > 0 && <> · la usan {t.contract.readers.map((n, k) => <span key={n}>{k > 0 && ', '}<a class="ref" href={`#/board/t/${n}`}>#{n}</a></span>)}</>}
+            </p>
+            <Markdown text={t.contract.text} />
+          </Section>
+        )}
+        {(detail.specQuestions ?? []).length > 0 && (
+          <Section title="Preguntas entre tickets">
+            <ul class="spec-questions">
+              {detail.specQuestions!.map((q) => {
+                const mine = q.fromTicket === t.id;
+                const other = mine ? q.toTicket : q.fromTicket;
+                return (
+                  <li key={q.id}>
+                    <p class="meta">
+                      P{q.id} · {mine ? 'pregunta a' : 'pregunta de'} <a class="ref" href={`#/board/t/${other}`}>#{other}</a> ·{' '}
+                      {q.status === 'pending' ? 'sin contestar' : q.status === 'dropped' ? 'sin respuesta (se cerró)' : q.answeredBy === 'fork' ? 'contestada por una copia de su conversación' : 'contestada'}
+                    </p>
+                    <Markdown text={q.questions} />
+                    {q.answer && (
+                      <div class="spec-answer">
+                        <Markdown text={q.answer} />
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </Section>
+        )}
         {t.body && (
           <Section title="Detalle">
             <Markdown text={t.body} />
@@ -1589,139 +1878,49 @@ function TicketDetail(props: {
         )}
       </div>
 
-      <h3>Conversación</h3>
-      <ol class="thread">
-        {messages.map((m) => (
-          <li class={`msg ${m.kind} ${m.author === 'human' ? 'mine' : ''}`} style={{ '--c': PEOPLE.get(m.author)?.color } as any} key={m.id}>
-            <div class="msg-head">
-              <Chip id={m.author} />
-              <span class="meta">
-                {KIND_LABEL[m.kind] ?? m.kind} · {clock(m.createdAt)} ({ago(m.createdAt)})
-              </span>
-            </div>
-            {m.answers && formFor(m.id) ? (
-              <>
-                <FormAnswersView form={formFor(m.id)!} answers={m.answers} />
-                {answerNote(m.body) && <Markdown text={answerNote(m.body)} />}
-              </>
-            ) : (
-              <Markdown text={m.body} />
-            )}
-            {m.form && (
-              <p class="meta form-note">
-                📋 Con un formulario de {m.form.fields.length} {m.form.fields.length === 1 ? 'campo' : 'campos'}
-                {m.id === asked?.id ? ': lo tienes abajo, para responder.' : '.'}
-              </p>
-            )}
-            {m.images.length > 0 && <Gallery images={m.images} src={(i) => url(`/api/messages/${m.id}/images/${i}`)} />}
-          </li>
-        ))}
-        {!messages.length && <li class="meta">Sin mensajes todavía.</li>}
-      </ol>
-
       {(t.parentId || children.length > 0) && (
         <Section title="Cadena de tickets">
           <TicketTree ticket={t} tickets={[...props.state.tickets, ...children]} link={link} />
         </Section>
       )}
 
-      {runs.length > 0 && (
-        <>
-          <h3>Ejecuciones</h3>
-          {runs.map((r, k) => (
-            <RunTimeline key={r.id} run={r} live={liveRun?.runId === r.id} version={props.version} initiallyOpen={k === 0} />
-          ))}
-        </>
-      )}
-      <div class={`compose ${askedForm ? '' : 'sticky'}`} id="compose">
-        {askedForm && (
-          <div class="form-box">
-            <FormFields form={askedForm} values={formState.values} set={formState.set} disabled={busy} />
-          </div>
+      <h3>Historia</h3>
+      <p class="meta history-hint">De lo más antiguo a lo más reciente: mensajes y ejecuciones según pasaron.</p>
+      <ol class="thread">
+        {history.map(({ key, m, r }) =>
+          r ? (
+            <li class="thread-run" key={key}>
+              <RunTimeline run={r} live={liveRun?.runId === r.id} version={props.version} initiallyOpen={r.status === 'running' || (!running && r === lastRun && t.status !== 'done' && !question)} />
+            </li>
+          ) : (
+            <li class={`msg ${m!.kind} ${m!.author === 'human' ? 'mine' : ''}`} style={{ '--c': PEOPLE.get(m!.author)?.color } as any} key={key}>
+              <div class="msg-head">
+                <Chip id={m!.author} />
+                <span class="meta">
+                  {KIND_LABEL[m!.kind] ?? m!.kind} · {clock(m!.createdAt)} ({ago(m!.createdAt)})
+                </span>
+              </div>
+              {m!.answers && formFor(m!.id) ? (
+                <>
+                  <FormAnswersView form={formFor(m!.id)!} answers={m!.answers} />
+                  {answerNote(m!.body) && <Markdown text={answerNote(m!.body)} />}
+                </>
+              ) : (
+                <Markdown text={m!.body} />
+              )}
+              {m!.form && (
+                <p class="meta form-note">
+                  📋 Con un formulario de {m!.form.fields.length} {m!.form.fields.length === 1 ? 'campo' : 'campos'}
+                  {m!.id === asked?.id ? ': lo tienes arriba del todo.' : '.'}
+                </p>
+              )}
+              {m!.images.length > 0 && <Gallery images={m!.images} src={(i) => url(`/api/messages/${m!.id}/images/${i}`)} />}
+            </li>
+          ),
         )}
-        {question?.options && !askedForm && (
-          <div class="options">
-            {question.options.map((o) => (
-              <button
-                disabled={busy}
-                // With something written, the option carries it: «Cambios» and what to change.
-                onClick={() => act('answer', draft.trim() ? `${o}\n\n${draft.trim()}` : o)}
-                title={draft.trim() ? `Responde «${o}» con lo que has escrito debajo` : `Responde «${o}»`}
-                key={o}
-              >
-                {o}
-              </button>
-            ))}
-          </div>
-        )}
-        <textarea
-          value={draft}
-          onInput={(e) => setDraft(e.currentTarget.value)}
-          placeholder={
-            t.status === 'waiting' ? (askedForm ? 'Una nota con el formulario (opcional), o tu respuesta si prefieres no rellenarlo…' : 'Tu respuesta… (admite Markdown)') : t.status === 'done' ? 'Qué falta (para reabrir)…' : 'Comentario para el agente…'
-          }
-          rows={4}
-        />
-        {error && <p class="error">{error}</p>}
-        <div class="actions">
-          {t.status === 'waiting' && askedForm && (
-            <button
-              class="primary"
-              disabled={busy || formState.missing.length > 0}
-              title={missingText(formState.missing) || 'Envía el formulario, con lo que hayas escrito debajo como nota'}
-              onClick={() => act('answer', draft, formState.values)}
-            >
-              {askedForm.submit || 'Enviar'}
-            </button>
-          )}
-          {t.status === 'waiting' && (
-            <button class={askedForm ? '' : 'primary'} disabled={busy || !draft.trim()} onClick={() => act('answer')} title={askedForm ? 'Responder solo con el texto, sin el formulario' : undefined}>
-              {askedForm ? 'Responder sin formulario' : 'Responder'}
-            </button>
-          )}
-          {/* Foreman handed it back (a failed or cut run, a limit): going on is the usual answer. */}
-          {t.status === 'waiting' && question?.author === 'system' && (
-            <button
-              class={draft.trim() ? '' : 'primary'}
-              disabled={busy}
-              onClick={() => act('answer', `Sigue donde lo dejaste.${draft.trim() ? `\n\n${draft.trim()}` : ''}`)}
-              title={draft.trim() ? 'Que siga donde lo dejó, con lo que has escrito como indicación' : 'Que siga donde lo dejó'}
-            >
-              Seguir
-            </button>
-          )}
-          {(t.status === 'backlog' || t.status === 'doing') && (
-            <button disabled={busy || !draft.trim()} onClick={() => act('comment')}>
-              Comentar
-            </button>
-          )}
-          {t.status === 'done' && (
-            <button disabled={busy || !draft.trim()} onClick={() => act('reopen')}>
-              Reabrir
-            </button>
-          )}
-          {t.status === 'done' && props.state.chat.agent && (
-            <button
-              disabled={busy}
-              onClick={() => act('review')}
-              title={`Se lo pasa a ${PEOPLE.get(props.state.chat.agent)?.name ?? 'el Chat'} en una conversación nueva («Revisa #${t.id}»)${draft.trim() ? ', con lo que has escrito' : ''}`}
-            >
-              Revisión
-            </button>
-          )}
-          {t.status !== 'done' && (
-            <button disabled={busy} onClick={() => confirm(`¿Cerrar #${t.id}?`) && act('close')}>
-              Cerrar ticket
-            </button>
-          )}
-          {t.status === 'done' && (
-            <button disabled={busy} onClick={() => act(t.archivedAt ? 'unarchive' : 'archive', '')}>
-              {t.archivedAt ? 'Devolver al tablero' : 'Archivar'}
-            </button>
-          )}
-        </div>
-      </div>
-
+        {!history.length && <li class="meta">Sin mensajes todavía.</li>}
+      </ol>
+      {!need && compose}
     </aside>
   );
 }
@@ -1794,7 +1993,10 @@ function base64(file: File): Promise<string> {
   });
 }
 
-function NewTicket(props: { agents: Agent[]; draft: Draft; close: () => void; created: (id: number) => void }) {
+/** How a new ticket waits for another: until it closes, or only for its specification (specs/especificaciones.md). */
+type Wait = { id: number; mode: 'close' | 'spec' };
+
+function NewTicket(props: { agents: Agent[]; tickets: Ticket[]; draft: Draft; close: () => void; created: (id: number) => void }) {
   const { todo, ...draft } = props.draft;
   const [form, setForm] = useState({
     to: props.agents[0]?.id ?? '',
@@ -1809,6 +2011,7 @@ function NewTicket(props: { agents: Agent[]; draft: Draft; close: () => void; cr
   });
   const [error, setError] = useState('');
   const [images, setImages] = useState<Picked[]>([]);
+  const [waits, setWaits] = useState<Wait[]>([]);
   const [busy, setBusy] = useState(false);
   const set = (k: keyof typeof form) => (e: Event) => setForm({ ...form, [k]: (e.currentTarget as HTMLInputElement).value });
   const addImages = (files: ArrayLike<File>) => {
@@ -1849,7 +2052,9 @@ function NewTicket(props: { agents: Agent[]; draft: Draft; close: () => void; cr
     try {
       const doneWhen = form.doneWhen.split('\n').map((l) => l.replace(/^\s*[-*]\s*/, '').trim()).filter(Boolean);
       const encoded = await Promise.all(images.map(async ({ file }) => ({ name: file.name, type: file.type, data: await base64(file) })));
-      const t = await api<Ticket>('/api/tickets', { ...form, doneWhen, todo, images: encoded });
+      const after = waits.filter((w) => w.mode === 'close').map((w) => w.id);
+      const needsSpec = waits.filter((w) => w.mode === 'spec').map((w) => w.id);
+      const t = await api<Ticket>('/api/tickets', { ...form, doneWhen, todo, images: encoded, after, needsSpec });
       images.forEach((p) => URL.revokeObjectURL(p.url));
       props.created(t.id);
     } catch (err) {
@@ -1944,6 +2149,50 @@ function NewTicket(props: { agents: Agent[]; draft: Draft; close: () => void; cr
               />
               Añadir imagen
             </label>
+          )}
+        </div>
+        <div class="field waits-field">
+          <span>
+            Espera a <span class="meta">· otros tickets abiertos (opcional): a que se cierren, o solo a su especificación para trabajar en paralelo</span>
+          </span>
+          {waits.map((w) => {
+            const o = props.tickets.find((x) => x.id === w.id);
+            return (
+              <div class="wait-row" key={w.id}>
+                <span class="wait-ticket">
+                  <span class="ref">#{w.id}</span> {o?.title}
+                </span>
+                <select value={w.mode} onChange={(e) => setWaits(waits.map((x) => (x.id === w.id ? { ...x, mode: e.currentTarget.value as Wait['mode'] } : x)))} aria-label={`Cómo espera a #${w.id}`}>
+                  <option value="close">a que se cierre</option>
+                  <option value="spec">solo a su especificación</option>
+                </select>
+                <button type="button" class="link" onClick={() => setWaits(waits.filter((x) => x.id !== w.id))} aria-label={`No esperar a #${w.id}`}>
+                  Quitar
+                </button>
+              </div>
+            );
+          })}
+          {props.tickets.some((t) => !waits.some((w) => w.id === t.id)) && waits.length < 10 && (
+            <select
+              value=""
+              onChange={(e) => {
+                const id = Number(e.currentTarget.value);
+                if (id) setWaits([...waits, { id, mode: 'close' }]);
+              }}
+              aria-label="Añadir un ticket al que espera"
+            >
+              <option value="">＋ Esperar a otro ticket…</option>
+              {props.tickets
+                .filter((t) => !waits.some((w) => w.id === t.id))
+                .map((t) => (
+                  <option value={t.id} key={t.id}>
+                    #{t.id} {t.title.length > 70 ? `${t.title.slice(0, 69)}…` : t.title}
+                  </option>
+                ))}
+            </select>
+          )}
+          {waits.some((w) => w.mode === 'spec') && (
+            <p class="meta">«Solo a su especificación»: empieza en cuanto ese ticket publique qué va a hacer y cómo. Úsalo si lo que necesita son nombres, rutas o decisiones, no su trabajo terminado; nunca si los dos tocan los mismos ficheros.</p>
           )}
         </div>
         <p class="meta">Todos los campos admiten Markdown.</p>

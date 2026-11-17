@@ -8,7 +8,7 @@ Quien toque el panel (una persona o un agente) sigue este documento. Lo que no e
 
 Siempre la misma, en la raíz (`/`) y en cada proyecto (`/p/<id>/`):
 
-- **Barra lateral** (`Sidebar`, `panel/src/shell.tsx`): la marca, **Buscar o ir a…** (la paleta), Inicio y Cerebros, el proyecto abierto con sus vistas (las principales y el resto bajo **Más**), los consejeros, las máquinas, los demás proyectos y, al pie, el uso del plan, el tema y Ajustes. En la raíz, en vez del proyecto, Inicio, Proyectos y Cerebros.
+- **Barra lateral** (`Sidebar`, `panel/src/shell.tsx`): la marca, **Buscar o ir a…** (la paleta), Inicio y Cerebros, el proyecto abierto con sus vistas (las principales y el resto bajo **Más**), los consejeros, las máquinas, todos los proyectos (siempre en el mismo orden, con el abierto en verde) y, al pie, el uso del plan, el tema y Ajustes. En la raíz, en vez del proyecto, Inicio, Proyectos y Cerebros.
 - **Barra de arriba** (`TopBar`): el título de la vista y una línea de cómo va; en el tablero, el selector de vista; a la derecha, **pasos/min**, Acciones, Comandos, pausa y **Nuevo ticket**. Nada más. Lo que no quepa va a la paleta o dentro de la vista que lo usa.
 - **Franja en directo** (`Dock`), abajo, en todas las vistas: la actividad de la última media hora apilada por agente, el registro en directo (cada paso, al pulsarlo se abre su ticket) y **depende de ti** (preguntas, fallos de las últimas 24 h, tareas). Se pliega a una línea, y se recuerda en el navegador.
 - **Acciones y Comandos** se abren en una ventana en el centro de la pantalla (`.fb-modal`), pintada en `document.body`: nada con `position: fixed` va dentro de la barra de arriba, porque su `backdrop-filter` lo recolocaría respecto a ella.
@@ -35,7 +35,7 @@ Una vista nueva se añade como otro componente que recibe `{ state, tickets, sel
 
 ## El ticket abierto
 
-Leer arriba, actuar abajo: si te espera, su pregunta primero (con brillo ámbar); luego «En pocas palabras», el encargo (de quién, por qué, hecho cuando…), la conversación **en orden**, la cadena de tickets y las ejecuciones. La caja para responder, comentar o reabrir se queda fija al pie; si la pregunta trae un formulario, va al final sin fijar, para que quepa.
+Lo que te toca, arriba del todo; luego, de lo general a lo concreto. Si te espera, primero «Te toca»: un recuadro rosa (`--you`) con las instrucciones del planificador (o la pregunta, si no las hay) y la caja de respuesta debajo, con sus opciones o su formulario; la pregunta del agente, plegada en «Lo que pregunta» (ver `specs/desbloqueo.md`). Después el estado, «En pocas palabras», el encargo (de quién, por qué, hecho cuando…), la cadena de tickets y la **historia**: mensajes y ejecuciones juntos, de lo más antiguo a lo más reciente, cada ejecución plegable en su sitio. Si no te espera, la caja para comentar o reabrir se queda fija al pie.
 
 ## Los datos en directo
 
@@ -88,7 +88,7 @@ Escala: 10 (etiquetas, en mayúsculas con espaciado), 11 (datos), 13 (interfaz),
 1. **Una sola aplicación.** La raíz y los proyectos comparten barra lateral, barra de arriba, franja y piezas.
 2. **Lo que te necesita, primero y siempre a la vista**: en la franja, en la barra lateral (ámbar) y arriba en el ticket. Nunca dentro de algo plegado.
 3. **Siete controles como mucho en la barra de arriba.** El resto, en la paleta o en su vista.
-4. **El color significa algo**: un acento y cuatro estados.
+4. **El color significa algo**: un acento, cuatro estados y el rosa (`--you`) de lo que te toca hacer en un ticket.
 5. **Una escala de letra**, la de arriba.
 6. **Todo sale de tokens.** Una pieza por cosa: insignia de estado (`.st`), agente (`Chip`), botón, tarjeta, etiqueta (`.lab`).
 7. **Enseñar con el estado vacío**, no con párrafos encima del contenido: cada vista dice qué saldrá ahí y cómo empezar.

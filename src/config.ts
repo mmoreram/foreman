@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { parseChecks, type Check } from './checks.ts';
 import { parseSubagents, type ProjectSubagent } from './subagents.ts';
+import { parsePlugins, type ProjectPlugins } from './plugins.ts';
 
 export type AgentConfig = {
   id: string;
@@ -167,6 +168,8 @@ export type Config = {
   subagents: Record<string, ProjectSubagent | false>;
   /** Commands Foreman runs before a ticket that changed files closes as done (checks.ts). */
   checks: Check[];
+  /** The plugins the project uses (plugins.ts, specs/plugins.md), with their settings. */
+  plugins: ProjectPlugins;
 };
 
 const DEFAULT_LIMITS: Limits = {
@@ -280,6 +283,7 @@ export function configFrom(raw: any, file: string): Config {
     agents,
     subagents: parseSubagents(raw.subagents),
     checks: parseChecks(raw.checks),
+    plugins: parsePlugins(raw.plugins, agents.map((a) => a.id), raw.planners ?? []),
   };
 }
 

@@ -21,13 +21,13 @@ export type UsageData = {
   topTickets: { ticketId: number; usd: number; tokens: number; title?: string }[];
   estimated: number;
   /** At the root: each project. */
-  projects?: { id: string; name: string; totals: UsageData['totals']; tokens: (Tokens & { calls: number }) | null; days: Record<string, number> }[];
+  projects?: { id: string; name: string; totals: UsageData['totals']; tokens: (Tokens & { calls: number }) | null; days: Record<string, number>; dayTokens?: Record<string, number> }[];
   prices?: Prices;
 };
 
 const usd = new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'USD', maximumFractionDigits: 2, minimumFractionDigits: 2 });
 const usdShort = (v: number) => (v >= 1000 ? `${(v / 1000).toLocaleString('es-ES', { maximumFractionDigits: 1 })} mil $` : v >= 100 ? `${Math.round(v)} $` : usd.format(v));
-const tok = (n: number) => (n >= 1e9 ? `${(n / 1e9).toLocaleString('es-ES', { maximumFractionDigits: 1 })} mil M` : n >= 1e6 ? `${(n / 1e6).toLocaleString('es-ES', { maximumFractionDigits: 1 })} M` : n >= 1e3 ? `${Math.round(n / 1e3).toLocaleString('es-ES')} mil` : String(n));
+export const tok = (n: number) => (n >= 1e9 ? `${(n / 1e9).toLocaleString('es-ES', { maximumFractionDigits: 1 })} mil M` : n >= 1e6 ? `${(n / 1e6).toLocaleString('es-ES', { maximumFractionDigits: 1 })} M` : n >= 1e3 ? `${Math.round(n / 1e3).toLocaleString('es-ES')} mil` : String(n));
 const dayLabel = (d: string) => new Date(`${d}T12:00:00`).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
 
 /** Fixed order for the families (validated palette, specs/panel.md): the colour follows the model, never its rank. */

@@ -40,6 +40,25 @@ if (process.env.FAKE_CLAUDE_LOG) {
   }) + '\n');
 }
 
+// «/compact» to a Chat conversation: says it compacted, as Claude Code does.
+if (args.includes('/compact')) {
+  if (process.env.FAKE_COMPACT_LOG) appendFileSync(process.env.FAKE_COMPACT_LOG, JSON.stringify({ args }) + '\n');
+  console.log(JSON.stringify({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: 84000, post_tokens: 9000 } }));
+  console.log(JSON.stringify({ type: 'result', is_error: false, result: '' }));
+  process.exit(0);
+}
+
+// A read-only copy of a ticket's conversation (specs/especificaciones.md): answers in one go.
+if (args.includes('--fork-session')) {
+  if (process.env.FAKE_FORK_LOG) appendFileSync(process.env.FAKE_FORK_LOG, JSON.stringify({ args, prompt, ticket: process.env.FOREMAN_FORK ?? null }) + '\n');
+  if (process.env.FAKE_FORK_FAIL) process.exit(1);
+  const result = prompt.includes('Escribe la especificación')
+    ? 'La página se llama «Configuración» y va en /configuracion. La ven todos.'
+    : `La ruta es /configuracion (copia de #${process.env.FOREMAN_FORK}).`;
+  console.log(JSON.stringify({ type: 'result', is_error: false, result }));
+  process.exit(0);
+}
+
 // «Nuevo proyecto»: no bus tools; asks, then proposes (badly once, if told to).
 if (args.includes('foreman nuevo proyecto')) {
   const team = (planner) => ({
@@ -169,6 +188,18 @@ if (process.env.FOREMAN_ACTION) {
   console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'git status' } }] } }));
   console.log(JSON.stringify({ type: 'result', is_error: false, result: `Acción ${process.env.FOREMAN_ACTION} hecha. ${prompt.split('\n').pop()}` }));
   process.exit(0);
+}
+
+// «falla-auth»: fails to authenticate as many times as the file FAKE_CLAUDE_AUTH_FAILS says, then works.
+if (prompt.includes('falla-auth') && process.env.FAKE_CLAUDE_AUTH_FAILS) {
+  const { readFileSync } = await import('node:fs');
+  const left = Number(readFileSync(process.env.FAKE_CLAUDE_AUTH_FAILS, 'utf8')) || 0;
+  if (left > 0) {
+    writeFileSync(process.env.FAKE_CLAUDE_AUTH_FAILS, String(left - 1));
+    console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-auth', mcp_servers: [{ name: 'foreman', status: 'connected' }] }));
+    console.log(JSON.stringify({ type: 'result', is_error: true, api_error_status: 403, result: 'Failed to authenticate. API Error: 403', session_id: 'sess-auth' }));
+    process.exit(1);
+  }
 }
 
 // Foreman's server: «foreman», or «agent-bus» in a project with an agent-bus.json. Others it is given are left alone.

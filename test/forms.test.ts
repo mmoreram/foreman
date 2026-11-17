@@ -68,6 +68,8 @@ test('formularios: en un ticket, la pregunta lleva el formulario y la respuesta 
   assert.throws(() => ask.call({ question: '¿Qué tienda?', form: { fields: [{ id: 'pw', label: 'Contraseña', type: 'text' }] } }), /no piden secretos/);
   ask.call({ question: 'Necesito los datos de la tienda', form: ALTA, options: ['Ignorado'] });
   bus.finishRun(run.id, { status: 'ok' });
+  // Before it reaches the person, the planner writes her instructions.
+  bus.passToHuman({ agent: 'lead', ticketId: t.id, instructions: '**Qué necesito de ti:** responde a dev en este ticket.' });
   const q = bus.messages(t.id).find((m) => m.kind === 'question')!;
   assert.equal(q.form?.fields.length, 6);
   assert.equal(q.options, null, 'con formulario no hay botones');
@@ -85,6 +87,7 @@ test('formularios: en un ticket, la pregunta lleva el formulario y la respuesta 
   const t2 = ticket(bus, { from: 'human', to: 'dev', title: 'Otra' });
   bus.startRun(t2.id);
   bus.askHuman({ agent: 'dev', ticketId: t2.id, question: '¿Seguro?' });
+  bus.passToHuman({ agent: 'lead', ticketId: t2.id, instructions: '**Qué necesito de ti:** confirma a dev que siga.' });
   assert.throws(() => bus.answer({ ticketId: t2.id, body: '', form: {} }), /no espera un formulario/);
   bus.answer({ ticketId: t2.id, body: 'Sí' });
 });

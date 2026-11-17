@@ -2,7 +2,7 @@ import { ADVISOR_LIMITS, ADVISOR_TOOLS, AdvisorStore } from './advisors.ts';
 import { FORM_SCHEMA } from './forms.ts';
 import { BUTTON_LIMITS, type PanelButton } from './buttons.ts';
 import { createInterface } from 'node:readline';
-import { Bus, BusError, DEPLOY_STEPS, LESSON_HOW, MAX_SCHEDULE_PREVIEW, STEP_STATUSES, type Schedule, type Status, type StepStatus } from './bus.ts';
+import { Bus, BusError, DEPLOY_STEPS, INSTRUCTIONS_GUIDE, LESSON_HOW, MAX_SCHEDULE_PREVIEW, STEP_STATUSES, type Schedule, type Status, type StepStatus } from './bus.ts';
 import { formatLocal, nextOccurrence } from './schedule.ts';
 import { fromEnv, type Config } from './config.ts';
 import { ticketLine, ticketText } from './format.ts';
@@ -12,9 +12,13 @@ import { fetchPage, readable, redacted, reviewPage } from './webguard.ts';
 import { BRAIN_KINDS, BRAIN_LIMITS, BrainStore } from './brains.ts';
 import { ghostTools } from './ghosts.ts';
 import { lanTools } from './lan.ts';
+import { councilTools } from './council-tools.ts';
 import { checksFor, checksLine, checksRefusal, runChecks } from './checks.ts';
 import { browse, BROWSE_ACTIONS, BROWSE_LIMITS, browseText, findChrome } from './browser.ts';
 import { RecipeStore, recipeText, recipesText } from './recipes.ts';
+import { artifactLine } from './artifacts.ts';
+import { linkLine } from './links.ts';
+import { instagramTools } from './instagram.ts';
 
 type Args = Record<string, any>;
 type Tool = {
@@ -46,7 +50,7 @@ const schema = (properties: Record<string, unknown>, required: string[] = []) =>
  * on others (wait_for, «after»). One started before they existed doesn't: it would leave the
  * ticket to the person and start an «after» ticket early, so they are left out until it restarts.
  */
-export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?: boolean; chatMessageId?: number; advisor?: string; advisorConversation?: number; action?: string }): Tool[] {
+export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?: boolean; specs?: boolean; chatMessageId?: number; advisor?: string; advisorConversation?: number; action?: string; project?: string }): Tool[] {
   const me = (a: Args): string => {
     const id = env.agent ?? a.as;
     if (!id) throw new BusError('falta «as»: di qué agente eres');
@@ -173,8 +177,16 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
                   items: { type: 'integer' },
                   description:
                     'Tickets que tienen que cerrarse antes de que este empiece (opcional): se queda en Por hacer hasta entonces y le llegan sus resultados. ' +
-                    'Para ordenar trabajo que depende de otro que ya está en el tablero.',
+                    (env.specs === false ? 'Para ordenar trabajo que depende de otro que ya está en el tablero.' : 'Solo cuando necesita su RESULTADO (código, datos o ficheros que tienen que existir y funcionar). Si le basta con saber cómo va a ser lo del otro, usa needs_spec.'),
                 },
+                ...(env.specs === false ? {} : { needs_spec: {
+                  type: 'array',
+                  items: { type: 'integer' },
+                  description:
+                    'Tickets cuya ESPECIFICACIÓN basta para empezar (opcional): este empieza en cuanto la publiquen y trabaja en paralelo con ellos. ' +
+                    'Úsalo cuando lo que necesita son nombres, rutas, formatos, endpoints, textos o decisiones del otro, no su trabajo terminado. ' +
+                    'Nunca para dos tickets que tocan los mismos ficheros: eso es after.',
+                } }),
               }),
         },
         ['to', 'title', 'why'],
@@ -193,6 +205,7 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
           repoImages: a.images,
           parentId: env.ticketId ?? a.parent_id ?? null,
           after: a.after,
+          needsSpec: a.needs_spec,
           chatMessageId: env.chatMessageId ?? null,
         });
         const wrong = misroutes(bus.config, a.to, [a.title, a.why, a.context, ...(a.done_when ?? [])].join('\n'));
@@ -227,6 +240,50 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
             },
           } satisfies Tool,
         ]),
+    // Working in parallel (specs/especificaciones.md): a ticket's specification and questions between tickets.
+    ...(env.waits === false || env.specs === false
+      ? []
+      : ([
+          {
+            name: 'publish_spec',
+            description:
+              'Publica (o cambia) la especificación de tu ticket: qué vas a hacer y cómo, con lo que otros agentes necesitan saber para trabajar a la vez que tú: ' +
+              'nombres, rutas, componentes, parámetros, formatos, textos y decisiones. Es inmediata: los tickets que la esperan empiezan en ese momento, aunque tú sigas trabajando. ' +
+              'Si alguien espera tu especificación, publícala antes de nada. Si la cambias, se avisa a quien ya se apoyó en ella: cámbiala solo si de verdad cambia algo. No termina tu turno.',
+            inputSchema: schema({ ...as, text: str('La especificación, en Markdown: concreta, con los nombres y las decisiones que otro necesita.'), ticket_id: int('Por defecto, tu ticket actual.') }, ['text']),
+            call: (a: Args) => {
+              const t = bus.publishSpec({ agent: me(a), ticketId: ticketId(a), text: a.text });
+              const readers = t.contract!.readers.length;
+              return `Especificación publicada (versión ${t.contract!.version})${readers ? `: la tienen ${t.contract!.readers.map((n) => `#${n}`).join(', ')}` : ''}. Sigue con tu trabajo.`;
+            },
+          },
+          {
+            name: 'ask_spec',
+            description:
+              'Pregunta a otro ticket del tablero lo que necesitas saber de su trabajo para seguir con el tuyo en paralelo (no a tus subtickets ni a quien te pidió el tuyo: para eso, ask_requester). ' +
+              'Mira antes su especificación con get_ticket: quizá ya lo dice. Preguntas concretas (A, B y C). Te contesta su agente, o una copia de su conversación si está trabajando, sin esperar a que acabe. ' +
+              'Tu ticket queda esperando la respuesta, que te llega aquí y te despierta. Después termina tu turno.',
+            inputSchema: schema(
+              { ...as, ticket: int('El número del ticket al que preguntas.'), questions: str('Lo que necesitas saber, en preguntas concretas, y para qué.'), ticket_id: int('Por defecto, tu ticket actual.') },
+              ['ticket', 'questions'],
+            ),
+            call: (a: Args) => {
+              const q = bus.askSpec({ agent: me(a), ticketId: ticketId(a), target: a.ticket, questions: a.questions });
+              return `Preguntado a #${q.toTicket} (P${q.id}). Termina tu turno ahora; te despertaremos con la respuesta.`;
+            },
+          },
+          {
+            name: 'answer_spec',
+            description:
+              'Contesta una pregunta que otro ticket te ha hecho sobre el tuyo (te llega en tu ticket con su número, P…). Contesta concreto y decide lo que no tengas decidido: ' +
+              'la respuesta pasa a tu especificación y el otro agente sigue con ella. Hazlo antes de seguir con lo tuyo. No termina tu turno.',
+            inputSchema: schema({ ...as, question_id: int('El número de la pregunta (P12 → 12).'), answer: str('La respuesta.') }, ['question_id', 'answer']),
+            call: (a: Args) => {
+              const q = bus.answerSpec({ questionId: Number(a.question_id), answer: a.answer, agent: me(a), by: 'agent' });
+              return `Contestada P${q.id}: #${q.fromTicket} ya la tiene. Sigue con tu trabajo.`;
+            },
+          },
+        ] satisfies Tool[])),
     ...(env.waits === false
       ? []
       : [
@@ -803,8 +860,77 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
       },
     );
   }
+  // Something routed to the planner to unblock (Bus.routeToPlanner) that only the person can decide.
+  if (!env.advisor && !env.action && (!env.agent || bus.config.planners.includes(env.agent)))
+    list.push({
+      name: 'pass_to_human',
+      description:
+        'Para los tickets «Instrucciones para la persona: #N», «Responder por la persona a #N» y «Desbloquear #N» que te abre Foreman: le pasa #N a la persona con tus instrucciones. ' +
+        'El panel se las enseña arriba del todo, antes que nada; debajo queda la pregunta tal cual (con sus opciones o su formulario). Tu ticket se cierra. Después termina tu turno. ' +
+        INSTRUCTIONS_GUIDE,
+      inputSchema: schema(
+        {
+          ...as,
+          ticket_id: int('El ticket atascado (#N), no el tuyo.'),
+          instructions: str('Las instrucciones para la persona, en Markdown: Qué necesito de ti, Para qué, Cómo.'),
+        },
+        ['ticket_id', 'instructions'],
+      ),
+      call: (a) => {
+        // «note» was the old name of the argument.
+        const instructions = String(a.instructions ?? a.note ?? '');
+        const t = bus.passToHuman({ agent: me(a), ticketId: Number(a.ticket_id), instructions });
+        return `Pasado a la persona con tus instrucciones: #${t.id} la espera a ella. Tu ticket está cerrado.`;
+      },
+    } satisfies Tool);
+  // Links on the panel's top bar: planners (the Chat among them) put them, with a panel that draws them.
+  if (!env.advisor && !env.action && env.waits !== false && (!env.agent || bus.config.planners.includes(env.agent)))
+    list.push(
+      {
+        name: 'set_link',
+        description:
+          'Pone (o cambia) un enlace en la barra de arriba del panel: un botón con un título y un borde de color que abre una dirección en otra pestaña (el entorno de pruebas, la web en producción, un panel de métricas, un documento). ' +
+          'Solo cuando la persona lo pida; mira antes list_links para no duplicar. No ejecuta nada, así que no hace falta aprobarlo: sale en cuanto lo pones. La persona también los cambia en Configuración → Enlaces.',
+        inputSchema: schema(
+          {
+            ...as,
+            id: str('Para cambiar uno que ya está, su id (de list_links). Sin él, se añade uno nuevo.'),
+            label: str('Lo que pone el botón, corto (como mucho 24 caracteres), p. ej. «Producción».'),
+            url: str('Adónde lleva: una dirección completa, http o https.'),
+            color: str('El color del borde, como #rrggbb (opcional; vacío para el de siempre).'),
+            image: str('Una imagen pequeña para el botón (un logo, un icono): su ruta en el repo, PNG, JPEG, GIF o WebP de hasta 512 KB. Opcional; vacío para quitarla.'),
+            image_only: { type: 'boolean', description: 'Que el botón enseñe solo la imagen, sin el título (que queda como texto al pasar por encima). Necesita imagen.' },
+          },
+        ),
+        call: (a) => {
+          const { link, added } = bus.setLink({ ...a, imageOnly: a.image_only }, me(a));
+          return `${added ? 'Enlace puesto' : 'Enlace cambiado'}: ${linkLine(link)}. Ya sale en la barra de arriba.`;
+        },
+      },
+      {
+        name: 'list_links',
+        description: 'Los enlaces de la barra de arriba del panel: título, dirección y color del borde.',
+        inputSchema: schema({ ...as }),
+        call: (a) => {
+          me(a);
+          return bus.links().map(linkLine).join('\n') || 'No hay enlaces.';
+        },
+      },
+      {
+        name: 'remove_link',
+        description: 'Quita un enlace de la barra de arriba del panel. Solo cuando la persona lo pida.',
+        inputSchema: schema({ ...as, id: str('El id del enlace (de list_links).') }, ['id']),
+        call: (a) => {
+          me(a);
+          const l = bus.removeLink(String(a.id ?? ''));
+          return `Enlace «${l.label}» quitado.`;
+        },
+      },
+    );
   // Recipes: planners (the Chat among them) list, run and save them.
   if (!env.advisor && !env.action && (!env.agent || bus.config.planners.includes(env.agent))) list.push(...recipeTools(bus, me, as));
+  // The project's artifacts: whoever publishes one keeps the list (an action only reads the board).
+  if (!env.action) list.push(...artifactTools(bus, (a) => (env.advisor ? env.advisor : me(a)), env.advisor ? {} : as));
   // The brains mounted on the project: everyone reads them (an action doesn't need them).
   list.push(...brainTools(bus.config));
   // Foreman's browser, for agents with `browser: true` working on a ticket.
@@ -820,9 +946,63 @@ export function tools(bus: Bus, env: { agent?: string; ticketId?: number; waits?
     const lan = advisorLan(bus, env.advisor) ? (lanTools(bus) as Tool[]) : [];
     return [...list, proposeTool(bus, env.advisor, conversation), webFetchTool(bus, env.advisor, conversation), ...machines, ...lan].filter((t) => ADVISOR_TOOLS.includes(t.name));
   }
+  // Plugins (specs/plugins.md): for the agents the project gives each one to, in their tickets and in the Chat.
+  const instagram = bus.config.plugins?.instagram;
+  if (instagram && env.agent && instagram.agents.includes(env.agent)) list.push(...(instagramTools(bus, instagram, env.agent, env.ticketId ?? null) as Tool[]));
   const operator = env.agent ? bus.config.agents.find((a) => a.id === env.agent)?.machine : undefined;
   if (operator) list.push(...terminalTools(bus, operator, env.ticketId ?? null));
+  // The Chat talks to the other projects' Chats (El Consejo).
+  if (env.chatMessageId && env.project) list.push(...(councilTools(bus, env.project, env.chatMessageId) as Tool[]));
   return list;
+}
+
+/**
+ * The project's artifacts (artifacts.ts): pages an agent published that belong to the project,
+ * listed in the panel's side bar with their description.
+ */
+function artifactTools(bus: Bus, who: (a: Args) => string, as: Record<string, unknown>): Tool[] {
+  return [
+    {
+      name: 'list_artifacts',
+      description: 'Los artifacts del proyecto (páginas publicadas por los agentes, como los artifacts de claude.ai), con su dirección y su descripción. Míralo antes de publicar otro sobre lo mismo.',
+      inputSchema: schema({ ...as }),
+      call: (a) => {
+        who(a);
+        return bus.artifacts().map(artifactLine).join('\n\n') || 'El proyecto no tiene artifacts.';
+      },
+    },
+    {
+      name: 'add_artifact',
+      description:
+        'Apunta en el proyecto un artifact que has publicado (una página de claude.ai u otra dirección https): sale en la barra lateral del panel, con su descripción, y la persona lo abre desde ahí. ' +
+        'Hazlo cada vez que publiques uno que sirva al proyecto (un informe, un diseño, un panel, una propuesta), no los de prueba. ' +
+        'Con la url (o el id) de uno que ya está, lo cambia: si lo vuelves a publicar en la misma dirección, actualiza su descripción en vez de apuntarlo dos veces.',
+      inputSchema: schema(
+        {
+          ...as,
+          url: str('La dirección del artifact (https://claude.ai/artifact/… o la que te haya dado la publicación).'),
+          id: str('Para cambiar uno que ya está, su id (de list_artifacts), en vez de la url.'),
+          title: str('Un nombre corto para la lista (como mucho 80 caracteres).'),
+          description: str('Qué es y para qué sirve, en una o dos frases: la persona lo lee antes de abrirlo.'),
+        },
+        ['title', 'description'],
+      ),
+      call: (a) => {
+        const { artifact, added } = bus.setArtifact(a, who(a));
+        return `${added ? 'Apuntado' : 'Cambiado'}: ${artifactLine(artifact)}`;
+      },
+    },
+    {
+      name: 'remove_artifact',
+      description: 'Quita un artifact de la lista del proyecto: cuando ya no vale (otro lo sustituye, era de algo que se descartó) o la persona lo pide. No borra la página publicada.',
+      inputSchema: schema({ ...as, artifact: str('Su id (de list_artifacts) o su url.'), reason: str('Por qué, en una frase.') }, ['artifact', 'reason']),
+      call: (a) => {
+        who(a);
+        const x = bus.removeArtifact(String(a.artifact ?? ''));
+        return `Quitado de la lista: «${x.id}» ${x.title}.`;
+      },
+    },
+  ];
 }
 
 /**
@@ -1236,8 +1416,12 @@ export function serveMcp(config: Config) {
     advisorConversation: process.env.FOREMAN_CONVERSATION ? Number(process.env.FOREMAN_CONVERSATION) : undefined,
     // Set for an action's run (Acciones): only reading the board.
     action: process.env.FOREMAN_ACTION || undefined,
+    // Set by the Chat: the project's id in the registry, for the Council.
+    project: process.env.FOREMAN_PROJECT || undefined,
     // Only a dispatcher from before the rename passes AGENT_BUS_*, and it predates waits too.
     waits: !(process.env.AGENT_BUS_AGENT && !process.env.FOREMAN_AGENT),
+    // Only a serve that knows how to work in parallel on specifications sets it (mcpSetup).
+    specs: process.env.FOREMAN_SPECS === '1',
   };
   // A ghost (Fantasmas): only its browser, nothing of Foreman's.
   const ghost = Number(process.env.FOREMAN_GHOST_RUN) || null;

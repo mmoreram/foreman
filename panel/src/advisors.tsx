@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { Steps } from './chat.tsx';
+import { CompactedLine, type Compaction, ContextMeter, Steps } from './chat.tsx';
 import { DictateButton } from './dictation.tsx';
 import { Markdown } from './markdown.tsx';
 import {
@@ -65,7 +65,7 @@ export function bucket(iso: string): string {
   return 'Antes';
 }
 
-type View = { conversation: Conversation; messages: AdvisorMessage[]; proposals: Proposal[]; webBlocks?: WebBlock[]; tainted?: string[]; running: AdvisorRun | null };
+type View = { conversation: Conversation; messages: AdvisorMessage[]; proposals: Proposal[]; webBlocks?: WebBlock[]; tainted?: string[]; running: AdvisorRun | null; compacting?: boolean; compactAt?: number | null };
 
 /** A page Foreman kept from the advisor: why, and «Cargarla igualmente». */
 function WebBlockCard(props: { block: WebBlock; onView: (v: View) => void }) {
@@ -437,7 +437,21 @@ export function AdvisorView(props: {
         </>
       )}
 
-      <section class="advisor-chat">
+      <section class={`advisor-chat ${current != null && shown ? 'with-head' : ''}`}>
+        {/* Out of the scroll: the title and how full the context is stay in sight (as in the Chat). */}
+        {current != null && shown && (
+          <div class="chat-head">
+            <h2 class="advisor-title">{shown.conversation.title}</h2>
+            <ContextMeter
+              conversation={shown.conversation}
+              compacting={shown.compacting}
+              compactAt={shown.compactAt}
+              running={!!running}
+              endpoint={`/api/conversations/${shown.conversation.id}`}
+              onChange={setView}
+            />
+          </div>
+        )}
         <div class="chat chat-log" aria-live="polite">
           {current == null ? (
             <div class="advisor-start">
@@ -458,19 +472,19 @@ export function AdvisorView(props: {
             <p class="meta">Cargando…</p>
           ) : (
             <>
-              <h2 class="advisor-title">{shown.conversation.title}</h2>
               {!!shown.tainted?.length && (
                 <p class="advisor-tainted" title="Para que nada de la máquina pueda salir fuera: sin búsquedas ni páginas web, y las propuestas al Chat piden tu permiso">
                   Ha mirado {shown.tainted.join(', ')}: esta conversación ya no tiene web.
                 </p>
               )}
               {[
-                ...shown.messages.map((m) => ({ at: m.at, m, p: null as Proposal | null, w: null as WebBlock | null })),
-                ...(shown.proposals ?? []).map((p) => ({ at: p.createdAt, m: null as AdvisorMessage | null, p, w: null as WebBlock | null })),
-                ...(shown.webBlocks ?? []).map((w) => ({ at: w.createdAt, m: null as AdvisorMessage | null, p: null as Proposal | null, w })),
+                ...shown.messages.map((m) => ({ at: m.at, m, p: null as Proposal | null, w: null as WebBlock | null, k: null as Compaction | null })),
+                ...(shown.conversation.compactions ?? []).map((k) => ({ at: k.at, m: null as AdvisorMessage | null, p: null as Proposal | null, w: null as WebBlock | null, k })),
+                ...(shown.proposals ?? []).map((p) => ({ at: p.createdAt, m: null as AdvisorMessage | null, p, w: null as WebBlock | null, k: null as Compaction | null })),
+                ...(shown.webBlocks ?? []).map((w) => ({ at: w.createdAt, m: null as AdvisorMessage | null, p: null as Proposal | null, w, k: null as Compaction | null })),
               ]
                 .sort((x, y) => x.at.localeCompare(y.at))
-                .map(({ m, p, w }) => (w ? <WebBlockCard key={`w${w.id}`} block={w} onView={setView} /> : p ? <ProposalCard key={`p${p.id}`} proposal={p} advisor={a} onView={setView} /> : m && (
+                .map(({ m, p, w, k }) => (k ? <CompactedLine key={`k${k.at}`} c={k} /> : w ? <WebBlockCard key={`w${w.id}`} block={w} onView={setView} /> : p ? <ProposalCard key={`p${p.id}`} proposal={p} advisor={a} onView={setView} /> : m && (
                 <div
                   class={`bubble ${m.author === 'human' ? 'right' : 'left advisor-bubble'} ${m.error ? 'chat-error' : ''} ${queued.includes(m) ? 'queued' : ''}`}
                   style={m.author === 'human' ? ({ '--c': PEOPLE.get('human')?.color } as any) : undefined}

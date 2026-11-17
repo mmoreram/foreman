@@ -1,7 +1,8 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, hostname, tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
@@ -49,6 +50,10 @@ export type Machine = {
   authMethod: AuthMethod | null;
   /** For «own»: the private key, in ~/.ssh. */
   authKey: string | null;
+  /** It's one of Foreman's machines (it may be assigned to other projects too), not only this project's. */
+  shared?: boolean;
+  /** Its console used the old shared tmux session, renamed to this project's on connecting. */
+  tmuxLegacy?: boolean;
   createdAt: string;
 };
 
@@ -290,23 +295,32 @@ export function secretsDir(config: Config): string {
 /** password: to get in and for sudo; key: Foreman's own key for it; passphrase: the person's key's, if it has one. */
 type Secret = { password?: string; key?: string; passphrase?: string };
 
-function secretFile(config: Config, id: string) {
-  return join(secretsDir(config), `${id}.json`);
+/**
+ * A machine's secrets are Foreman's, not a project's (specs/maquinas-globales.md): every project
+ * the machine is assigned to gets in the same way. Before the move they were the project's.
+ */
+export function machineSecretsDir(): string {
+  return join(secretsRoot(), 'machines');
+}
+
+function secretFile(id: string) {
+  return join(machineSecretsDir(), `${id}.json`);
 }
 
 export function readSecret(config: Config, id: string): Secret {
-  try {
-    return JSON.parse(readFileSync(secretFile(config, id), 'utf8'));
-  } catch {
-    return {};
+  for (const file of [secretFile(id), join(secretsDir(config), `${id}.json`)]) {
+    try {
+      return JSON.parse(readFileSync(file, 'utf8'));
+    } catch {}
   }
+  return {};
 }
 
-export function writeSecret(config: Config, id: string, secret: Secret) {
-  const dir = secretsDir(config);
+export function writeSecret(_config: Config, id: string, secret: Secret) {
+  const dir = machineSecretsDir();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
-  const file = secretFile(config, id);
+  const file = secretFile(id);
   if (!secret.password && !secret.key && !secret.passphrase) return void rmSync(file, { force: true });
   writeFileSync(file, JSON.stringify(secret), { mode: 0o600 });
   chmodSync(file, 0o600);
@@ -356,6 +370,7 @@ function toMachine(r: Record<string, any>): Machine {
     advisorCatalog: r.advisor_catalog ? { ...EMPTY_CATALOG, ...JSON.parse(r.advisor_catalog) } : { ...EMPTY_CATALOG },
     authMethod: AUTH_METHODS.includes(r.auth_method) ? r.auth_method : null,
     authKey: r.auth_key ?? null,
+    tmuxLegacy: !!r.tmux_legacy,
     createdAt: String(r.created_at),
   };
 }
@@ -379,7 +394,134 @@ function toCommand(r: Record<string, any>): MachineCommand {
   };
 }
 
-/** The machines and their commands, in the project's database. Used by `serve` and by the operators' MCP servers. */
+// ── The machines themselves: Foreman's, assigned to projects (specs/maquinas-globales.md) ────────
+
+/** What a machine is, whatever project uses it: how to reach it and get in. */
+export type MachineConn = { id: string; name: string; color: string; host: string; user: string | null; tmux: boolean; authMethod: AuthMethod | null; authKey: string | null; createdAt: string };
+
+const CONN_SCHEMA = `CREATE TABLE IF NOT EXISTS machines (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  color TEXT NOT NULL,
+  host TEXT NOT NULL,
+  user TEXT,
+  tmux INTEGER NOT NULL DEFAULT 1,
+  auth_method TEXT,
+  auth_key TEXT,
+  created_at TEXT NOT NULL
+)`;
+
+export const machinesDbPath = () => fromEnv('MACHINES_DB') ?? join(machineSecretsDir(), 'machines.db');
+
+const toConn = (r: Record<string, any>): MachineConn => ({
+  id: String(r.id),
+  name: String(r.name),
+  color: String(r.color),
+  host: String(r.host),
+  user: r.user ? String(r.user) : null,
+  tmux: !!r.tmux,
+  authMethod: AUTH_METHODS.includes(r.auth_method) ? r.auth_method : null,
+  authKey: r.auth_key ?? null,
+  createdAt: String(r.created_at),
+});
+
+/**
+ * Foreman's machines (machines.db, beside their secrets): one per machine, whatever projects
+ * have it. Opened only when there is one, so a project without machines never creates it.
+ */
+export class GlobalMachines {
+  private db: DatabaseSync;
+  private constructor(path: string) {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(path);
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+    this.db.exec(CONN_SCHEMA);
+  }
+  private static opened = new Map<string, GlobalMachines>();
+
+  /** The store, if it exists (or `create`). */
+  static open(create = false): GlobalMachines | null {
+    const path = machinesDbPath();
+    const had = GlobalMachines.opened.get(path);
+    if (had) return had;
+    if (!create && !existsSync(path)) return null;
+    const g = new GlobalMachines(path);
+    GlobalMachines.opened.set(path, g);
+    return g;
+  }
+
+  list(): MachineConn[] {
+    return this.db.prepare('SELECT * FROM machines ORDER BY created_at, id').all().map(toConn);
+  }
+
+  get(id: string): MachineConn | null {
+    const r = this.db.prepare('SELECT * FROM machines WHERE id = ?').get(id);
+    return r ? toConn(r) : null;
+  }
+
+  /** Adds one with that id (a new machine, or one coming up from a project). */
+  add(c: Omit<MachineConn, 'createdAt'> & { createdAt?: string }): MachineConn {
+    if (this.get(c.id)) throw new BusError(`ya hay una máquina «${c.id}»`);
+    this.db
+      .prepare('INSERT INTO machines (id, name, color, host, user, tmux, auth_method, auth_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(c.id, c.name, c.color, c.host, c.user, c.tmux ? 1 : 0, c.authMethod, c.authKey, c.createdAt ?? now());
+    return this.get(c.id)!;
+  }
+
+  /** Changes how to reach it: for every project that has it. */
+  update(id: string, c: Pick<MachineConn, 'name' | 'color' | 'host' | 'user' | 'tmux'>) {
+    this.db.prepare('UPDATE machines SET name = ?, color = ?, host = ?, user = ?, tmux = ? WHERE id = ?').run(c.name, c.color, c.host, c.user, c.tmux ? 1 : 0, id);
+  }
+
+  setAuth(id: string, method: AuthMethod, key: string | null) {
+    this.db.prepare('UPDATE machines SET auth_method = ?, auth_key = ? WHERE id = ?').run(method, method === 'own' ? key : null, id);
+  }
+
+  /** Deletes it, with its secrets: only when no project has it (the caller checks). */
+  remove(id: string) {
+    this.db.prepare('DELETE FROM machines WHERE id = ?').run(id);
+    rmSync(secretFile(id), { force: true });
+    rmSync(join(machineSecretsDir(), `${id}_ed25519`), { force: true });
+    rmSync(join(machineSecretsDir(), `${id}_ed25519.pub`), { force: true });
+  }
+}
+
+/** Checks how to reach a machine, as the panel gives it (`usuario@host` still works). */
+export function checkConn(input: Record<string, unknown>): Pick<MachineConn, 'name' | 'color' | 'host' | 'user' | 'tmux'> {
+  const text = (k: string) => (typeof input[k] === 'string' ? (input[k] as string).trim() : '');
+  const name = text('name');
+  if (!name) throw new BusError('ponle un nombre');
+  if (name.length > MACHINE_LIMITS.name) throw new BusError(`el nombre, como mucho ${MACHINE_LIMITS.name} caracteres`);
+  let host = text('host');
+  let user = text('user');
+  const at = host.lastIndexOf('@');
+  if (at >= 0) {
+    user ||= host.slice(0, at);
+    host = host.slice(at + 1);
+  }
+  if (!host) throw new BusError('falta la máquina: una IP, un dominio o un alias de ~/.ssh/config');
+  if (host.length > MACHINE_LIMITS.host || !HOST.test(host) || host.startsWith('-'))
+    throw new BusError('la máquina, como una IP, un dominio (con :puerto si no es el 22) o un alias de ~/.ssh/config, sin espacios');
+  if (user && (user.length > MACHINE_LIMITS.user || !USER.test(user)))
+    throw new BusError('el usuario, como en la máquina: letras, números, punto, guion o guion bajo, sin espacios');
+  const color = typeof input.color === 'string' && COLOR.test(input.color) ? input.color : '#3d6b8a';
+  return { name, color, host, user: user || null, tmux: input.tmux === undefined ? true : !!input.tmux };
+}
+
+/**
+ * The tmux session a project's console uses on a machine: one per project (specs/maquinas-globales.md),
+ * named after the project's folder and a code of this computer and its database, so renaming the
+ * project doesn't change it and another Foreman on the same machine and user doesn't share it.
+ */
+export function tmuxSession(config: Config): string {
+  const folder = slug(basename(config.root)).slice(0, 24) || 'proyecto';
+  return `foreman-${folder}-${createHash('sha256').update(`${hostname()}:${resolve(config.db)}`).digest('hex').slice(0, 4)}`;
+}
+
+/**
+ * A project's machines and their commands: its assignments (in its database) joined with
+ * Foreman's machines. Used by `serve` and by the operators' MCP servers.
+ */
 export class MachineStore {
   private bus: Bus;
   constructor(bus: Bus) {
@@ -390,38 +532,39 @@ export class MachineStore {
   }
 
   list(): Machine[] {
-    return this.db.prepare('SELECT * FROM machines ORDER BY created_at, id').all().map(toMachine);
+    const rows = this.db.prepare('SELECT * FROM machines ORDER BY created_at, id').all();
+    return rows.map((r) => this.join(r));
   }
 
   get(id: string): Machine {
     const r = this.db.prepare('SELECT * FROM machines WHERE id = ?').get(id);
     if (!r) throw new BusError(`no existe la máquina «${id}»`);
-    return toMachine(r);
+    return this.join(r);
   }
 
-  /** Creates one (no id) or changes it. */
+  /** The assignment with the machine's connection, Foreman's (or its own, before it moved up). */
+  private join(r: Record<string, any>): Machine {
+    const m = toMachine(r);
+    const c = GlobalMachines.open()?.get(m.id);
+    return c ? { ...m, name: c.name, color: c.color, host: c.host, user: c.user, tmux: c.tmux, authMethod: c.authMethod, authKey: c.authKey, shared: true } : m;
+  }
+
+  /** Foreman's machines not assigned to this project, to assign one. */
+  unassigned(): MachineConn[] {
+    const mine = new Set(this.db.prepare('SELECT id FROM machines').all().map((r) => String(r.id)));
+    return (GlobalMachines.open()?.list() ?? []).filter((c) => !mine.has(c.id));
+  }
+
+  /**
+   * Creates one (no id: a new machine of Foreman's, assigned here), assigns one of Foreman's
+   * (`machine`: its id), or changes one (id): what is the project's (its operator, mode…) here,
+   * how to reach it in Foreman's, for every project that has it.
+   */
   save(input: Record<string, unknown>): Machine {
     const text = (k: string) => (typeof input[k] === 'string' ? (input[k] as string).trim() : '');
-    const name = text('name');
-    if (!name) throw new BusError('ponle un nombre');
-    if (name.length > MACHINE_LIMITS.name) throw new BusError(`el nombre, como mucho ${MACHINE_LIMITS.name} caracteres`);
-    let host = text('host');
-    let user = text('user');
-    // «usuario@host» still works: the user goes to its own field (the one written there wins).
-    const at = host.lastIndexOf('@');
-    if (at >= 0) {
-      user ||= host.slice(0, at);
-      host = host.slice(at + 1);
-    }
-    if (!host) throw new BusError('falta la máquina: una IP, un dominio o un alias de ~/.ssh/config');
-    if (host.length > MACHINE_LIMITS.host || !HOST.test(host) || host.startsWith('-'))
-      throw new BusError('la máquina, como una IP, un dominio (con :puerto si no es el 22) o un alias de ~/.ssh/config, sin espacios');
-    if (user && (user.length > MACHINE_LIMITS.user || !USER.test(user)))
-      throw new BusError('el usuario, como en la máquina: letras, números, punto, guion o guion bajo, sin espacios');
     const role = text('role');
     if (!role) throw new BusError('escribe su papel: qué es esa máquina, qué corre en ella y qué no tocar nunca');
     if (role.length > MACHINE_LIMITS.role) throw new BusError(`el papel, como mucho ${MACHINE_LIMITS.role} caracteres`);
-    const color = typeof input.color === 'string' && COLOR.test(input.color) ? input.color : '#3d6b8a';
     const model = text('model') || 'sonnet';
     if (!(MODELS as readonly string[]).includes(model)) throw new BusError(`el modelo tiene que ser ${MODELS.join(', ')}`);
     const mode = (text('mode') || 'ask') as MachineMode;
@@ -431,49 +574,117 @@ export class MachineStore {
       .filter(Boolean);
     if (readOnly.length > MACHINE_LIMITS.readOnly) throw new BusError(`como mucho ${MACHINE_LIMITS.readOnly} comandos de consulta propios`);
     for (const c of readOnly) if (/[;&|<>`\n]|\$\(/.test(c)) throw new BusError(`«${c}»: un comando de consulta no puede llevar ; & | < > ni sustituciones`);
-    const tmux = input.tmux === undefined ? true : !!input.tmux;
     const autostart = input.autostart === undefined ? true : !!input.autostart;
     const advisorsLook = !!input.advisorsLook;
     const advisorCatalog = parseCatalog(input.advisorCatalog);
     const id = typeof input.id === 'string' ? input.id : '';
+    const own = [JSON.stringify(readOnly), autostart ? 1 : 0, advisorsLook ? 1 : 0, JSON.stringify(advisorCatalog)] as const;
     if (id) {
-      this.get(id);
+      const before = this.get(id);
+      // How to reach it: Foreman's when it has moved up (every project sees the change), else its own.
+      const conn = input.host === undefined && input.name === undefined ? { name: before.name, color: before.color, host: before.host, user: before.user, tmux: before.tmux } : checkConn(input);
+      const global = GlobalMachines.open()?.get(id);
+      if (global) GlobalMachines.open()!.update(id, conn);
       this.db
-        .prepare('UPDATE machines SET name = ?, color = ?, host = ?, user = ?, role = ?, model = ?, mode = ?, tmux = ?, read_only = ?, autostart = ?, advisors_look = ?, advisor_catalog = ? WHERE id = ?')
-        .run(name, color, host, user || null, role, model, mode, tmux ? 1 : 0, JSON.stringify(readOnly), autostart ? 1 : 0, advisorsLook ? 1 : 0, JSON.stringify(advisorCatalog), id);
-    } else {
-      if (this.list().length >= MACHINE_LIMITS.machines) throw new BusError(`como mucho ${MACHINE_LIMITS.machines} máquinas por proyecto`);
-      // It names an agent: it can't be anyone else's id.
-      const advisors = this.db.prepare('SELECT id FROM advisors').all().map((r) => String(r.id));
-      const taken = new Set([HUMAN, 'system', ...this.bus.config.agents.map((a) => a.id), ...advisors]);
-      const base = slug(name);
-      let next = base;
-      for (let i = 2; taken.has(next); i++) next = `${base}-${i}`;
-      if (!ID.test(next)) throw new BusError('no he podido sacar un id de ese nombre');
-      this.db
-        .prepare('INSERT INTO machines (id, name, color, host, user, role, model, mode, tmux, read_only, autostart, advisors_look, advisor_catalog, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(next, name, color, host, user || null, role, model, mode, tmux ? 1 : 0, JSON.stringify(readOnly), autostart ? 1 : 0, advisorsLook ? 1 : 0, JSON.stringify(advisorCatalog), now());
-      input = { ...input, id: next };
+        .prepare('UPDATE machines SET name = ?, color = ?, host = ?, user = ?, tmux = ?, role = ?, model = ?, mode = ?, read_only = ?, autostart = ?, advisors_look = ?, advisor_catalog = ? WHERE id = ?')
+        .run(conn.name, conn.color, conn.host, conn.user, conn.tmux ? 1 : 0, role, model, mode, ...own, id);
+      this.bus.syncMachineAgents();
+      return this.get(id);
     }
+    if (this.list().length >= MACHINE_LIMITS.machines) throw new BusError(`como mucho ${MACHINE_LIMITS.machines} máquinas por proyecto`);
+    // Its id names the project's operator: it can't be anyone else's here.
+    const advisors = this.db.prepare('SELECT id FROM advisors').all().map((r) => String(r.id));
+    const taken = new Set([HUMAN, 'system', ...this.bus.config.agents.map((a) => a.id), ...advisors]);
+    let conn: MachineConn;
+    if (text('machine')) {
+      const found = GlobalMachines.open()?.get(text('machine'));
+      if (!found) throw new BusError(`no hay ninguna máquina «${text('machine')}» en Foreman`);
+      if (this.db.prepare('SELECT 1 FROM machines WHERE id = ?').get(found.id)) throw new BusError(`«${found.name}» ya está en este proyecto`);
+      if (taken.has(found.id)) throw new BusError(`en este proyecto ya hay un agente «${found.id}»: el operador de la máquina se llamaría igual`);
+      conn = found;
+    } else {
+      const c = checkConn(input);
+      const g = GlobalMachines.open(true)!;
+      const globalIds = new Set(g.list().map((x) => x.id));
+      const base = slug(c.name);
+      let next = base;
+      for (let i = 2; taken.has(next) || globalIds.has(next); i++) next = `${base}-${i}`;
+      if (!ID.test(next)) throw new BusError('no he podido sacar un id de ese nombre');
+      conn = g.add({ id: next, ...c, authMethod: null, authKey: null });
+    }
+    this.db
+      .prepare('INSERT INTO machines (id, name, color, host, user, role, model, mode, tmux, read_only, autostart, advisors_look, advisor_catalog, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(conn.id, conn.name, conn.color, conn.host, conn.user, role, model, mode, conn.tmux ? 1 : 0, ...own, now());
     this.bus.syncMachineAgents();
-    return this.get(String(input.id));
+    return this.get(conn.id);
   }
 
   /** How Foreman gets in: only from Acceso, once it has proved it works. */
   setAuth(id: string, method: AuthMethod, key: string | null) {
     this.get(id);
+    // Foreman's, when it has moved up: it gets in the same way from every project.
+    if (GlobalMachines.open()?.get(id)) GlobalMachines.open()!.setAuth(id, method, key);
     this.db.prepare('UPDATE machines SET auth_method = ?, auth_key = ? WHERE id = ?').run(method, method === 'own' ? key : null, id);
   }
 
-  /** Takes it out: its tickets stay, with nobody to take them, as with an agent taken out of the foreman.json. */
+  /**
+   * Takes it out of the project: its tickets stay, with nobody to take them, as with an agent taken
+   * out of the foreman.json. The machine stays in Foreman, with its secrets, for other projects;
+   * one that never moved up (only this project's) goes with its secrets.
+   */
   remove(config: Config, id: string) {
     this.get(id);
     this.db.prepare('DELETE FROM machines WHERE id = ?').run(id);
     this.db.prepare("UPDATE machine_commands SET status = 'failed', error = 'la máquina se quitó', finished_at = ? WHERE machine = ? AND status IN ('queued', 'pending', 'approved', 'running')").run(now(), id);
-    writeSecret(config, id, {});
-    rmSync(join(secretsDir(config), `${id}_ed25519`), { force: true });
-    rmSync(join(secretsDir(config), `${id}_ed25519.pub`), { force: true });
+    if (!GlobalMachines.open()?.get(id)) {
+      rmSync(join(secretsDir(config), `${id}.json`), { force: true });
+      rmSync(join(secretsDir(config), `${id}_ed25519`), { force: true });
+      rmSync(join(secretsDir(config), `${id}_ed25519.pub`), { force: true });
+    }
     this.bus.syncMachineAgents();
+  }
+
+  /**
+   * A machine that lived only in this project moves up to Foreman (once, from serve): its
+   * connection and its secrets (the key files too); it stays assigned here, as it was. Its old
+   * tmux session («foreman») becomes this project's the next time it connects.
+   */
+  moveUp(config: Config): string[] {
+    const moved: string[] = [];
+    const rows = this.db.prepare('SELECT * FROM machines').all();
+    if (!rows.length) return moved;
+    const g = GlobalMachines.open(true)!;
+    for (const r of rows) {
+      const m = toMachine(r);
+      const there = g.get(m.id);
+      if (there) {
+        if (there.host !== m.host || there.user !== m.user) console.error(`foreman: la máquina «${m.id}» de este proyecto se llama como otra de Foreman (${there.host}): se queda en el proyecto.`);
+        continue;
+      }
+      const old = join(secretsDir(config), `${m.id}.json`);
+      const secret = existsSync(old) ? (JSON.parse(readFileSync(old, 'utf8')) as Secret) : {};
+      mkdirSync(machineSecretsDir(), { recursive: true, mode: 0o700 });
+      for (const ext of ['_ed25519', '_ed25519.pub']) {
+        const from = join(secretsDir(config), `${m.id}${ext}`);
+        const to = join(machineSecretsDir(), `${m.id}${ext}`);
+        if (existsSync(from) && !existsSync(to)) {
+          writeFileSync(to, readFileSync(from), { mode: ext === '_ed25519' ? 0o600 : 0o644 });
+        }
+      }
+      if (secret.key && secret.key.startsWith(secretsDir(config))) secret.key = join(machineSecretsDir(), basename(secret.key));
+      writeSecret(config, m.id, secret);
+      g.add({ id: m.id, name: m.name, color: m.color, host: m.host, user: m.user, tmux: m.tmux, authMethod: m.authMethod, authKey: m.authKey, createdAt: m.createdAt });
+      this.db.prepare('UPDATE machines SET tmux_legacy = 1 WHERE id = ?').run(m.id);
+      for (const ext of ['.json', '_ed25519', '_ed25519.pub']) rmSync(join(secretsDir(config), `${m.id}${ext}`), { force: true });
+      moved.push(m.id);
+    }
+    if (moved.length) this.bus.syncMachineAgents();
+    return moved;
+  }
+
+  /** Whether its console's tmux session was the old shared one, to rename it on connecting. */
+  tmuxLegacy(id: string): boolean {
+    return !!this.db.prepare('SELECT tmux_legacy FROM machines WHERE id = ?').get(id)?.tmux_legacy;
   }
 
   // Commands: an operator's MCP server queues them, `serve` does them.
@@ -642,8 +853,12 @@ function rcFiles() {
   };
 }
 
-/** What runs on the machine when the session opens: the start files, then tmux (or the shell). */
-export function remoteCommand(tmux: boolean): string {
+/**
+ * What runs on the machine when the session opens: the start files, then tmux (or the shell).
+ * `session`: the project's tmux session; `legacy`: first rename the old shared one («foreman»),
+ * which this project had before machines moved up, so nothing that was going on is lost.
+ */
+export function remoteCommand(tmux: boolean, session = 'foreman', legacy = false): string {
   const f = rcFiles();
   const b64 = (s: string) => Buffer.from(s).toString('base64');
   const shell = `if command -v bash >/dev/null 2>&1; then FM_SH="bash --rcfile $HOME/.foreman/bashrc -i"; else FM_SH="env ENV=$HOME/.foreman/shrc sh -i"; fi`;
@@ -655,7 +870,7 @@ export function remoteCommand(tmux: boolean): string {
     `echo ${b64(f.tmux)} | base64 -d > "$HOME/.foreman/tmux.conf"`,
     shell,
     tmux
-      ? `if command -v tmux >/dev/null 2>&1; then exec tmux -f "$HOME/.foreman/tmux.conf" new-session -A -s foreman "$FM_SH"; else echo "${NO_TMUX}"; exec $FM_SH; fi`
+      ? `if command -v tmux >/dev/null 2>&1; then ${legacy ? `tmux has-session -t '=${session}' 2>/dev/null || tmux rename-session -t '=foreman' '${session}' 2>/dev/null; ` : ''}exec tmux -f "$HOME/.foreman/tmux.conf" new-session -A -s '${session}' "$FM_SH"; else echo "${NO_TMUX}"; exec $FM_SH; fi`
       : 'exec $FM_SH',
   ].join('; ');
 }
@@ -669,6 +884,8 @@ type Listener = (data: string) => void;
 export class MachineSession {
   machine: Machine;
   private config: Config;
+  /** This project's tmux session on the machine (tmuxSession). */
+  readonly tmuxName: string;
   private onChange: () => void;
   state: SessionState = 'off';
   detail: string | null = null;
@@ -713,6 +930,7 @@ export class MachineSession {
     this.machine = machine;
     this.config = config;
     this.onChange = onChange;
+    this.tmuxName = tmuxSession(config);
     const dir = join(tmpdir(), `foreman-ssh-${process.getuid?.() ?? 'u'}`);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.sockPath = join(dir, createHash('sha256').update(`${config.db}:${machine.id}`).digest('hex').slice(0, 16));
@@ -828,7 +1046,7 @@ export class MachineSession {
     this.stderr = '';
     rmSync(this.sockPath, { force: true });
     const base = this.sshBase();
-    const args = [...base.args, '-tt', '-M', '-S', this.sockPath, '-o', 'ControlPersist=no', ...hostArgs(this.machine.host, this.machine.user), remoteCommand(this.machine.tmux)];
+    const args = [...base.args, '-tt', '-M', '-S', this.sockPath, '-o', 'ControlPersist=no', ...hostArgs(this.machine.host, this.machine.user), remoteCommand(this.machine.tmux, this.tmuxName, !!this.machine.tmuxLegacy)];
     const child = spawn(base.bin, args, { env: base.env, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child = child;
     this.decoder = new StringDecoder('utf8');
@@ -1058,7 +1276,7 @@ export class MachineSession {
 
   private async pane(format: string): Promise<string | null> {
     if (!this.tmux) return null;
-    const r = await this.exec(`tmux display-message -p -t foreman '${format}'`);
+    const r = await this.exec(`tmux display-message -p -t '${this.tmuxName}' '${format}'`);
     return r.code === 0 ? r.stdout.trim() : null;
   }
 
@@ -1140,7 +1358,7 @@ export class MachineSession {
     const pos = b.start !== null ? await this.pane('#{history_size} #{cursor_y}') : null;
     if (pos && b.start !== null) {
       const [h, y] = pos.split(' ').map(Number);
-      const r = await this.exec(`tmux capture-pane -p -J -t foreman -S ${b.start - h} -E ${y}`, 15_000);
+      const r = await this.exec(`tmux capture-pane -p -J -t '${this.tmuxName}' -S ${b.start - h} -E ${y}`, 15_000);
       text = r.stdout;
     } else text = stripAnsi(this.buffer.slice(b.since));
     const lines = text.replace(/\r/g, '').split('\n');
@@ -1202,7 +1420,7 @@ export class MachineSession {
   async read(lines = 60): Promise<string> {
     if (this.state !== 'on') return `(la consola no está conectada: ${this.state})`;
     if (this.tmux) {
-      const r = await this.exec(`tmux capture-pane -p -J -t foreman -S -${lines}`);
+      const r = await this.exec(`tmux capture-pane -p -J -t '${this.tmuxName}' -S -${lines}`);
       if (r.code === 0) return r.stdout.replace(/\s+$/, '');
     }
     return stripAnsi(this.buffer.slice(-12_000)).split('\n').slice(-lines).join('\n').replace(/\s+$/, '');
@@ -1289,7 +1507,7 @@ export class MachineSession {
 
   /** Foreman's own key for this machine: made the first time it's needed. */
   private foremanKey(): string {
-    const dir = secretsDir(this.config);
+    const dir = machineSecretsDir();
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const key = join(dir, `${this.machine.id}_ed25519`);
     if (!existsSync(key)) {
@@ -1506,6 +1724,25 @@ export class Machines {
   stop() {
     if (this.timer) clearInterval(this.timer);
     for (const s of this.sessions.values()) s.disconnect();
+  }
+
+  /**
+   * Takes a machine out of this project: closes this project's tmux session on it when asked (if it
+   * is connected: otherwise it says so), then the connection, then the assignment. The machine stays
+   * in Foreman for other projects.
+   */
+  async unassign(id: string, closeTmux: boolean): Promise<{ tmuxClosed: boolean | null }> {
+    const s = this.session(id);
+    let tmuxClosed: boolean | null = null;
+    if (closeTmux && s.machine.tmux) {
+      if (s.state === 'on') tmuxClosed = (await s.exec(`tmux kill-session -t '=${s.tmuxName}'`, 15_000)).code === 0;
+      else tmuxClosed = false;
+    }
+    s.disconnect();
+    this.sessions.delete(id);
+    this.store.remove(this.config, id);
+    this.refresh();
+    return { tmuxClosed };
   }
 
   session(id: string): MachineSession {

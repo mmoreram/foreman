@@ -5,6 +5,7 @@ import { basename, join, relative, sep } from 'node:path';
 import { BusError } from './bus.ts';
 import { agentMcpServers, configFrom, LEGACY_CONFIG_FILE, type Config, type McpServer } from './config.ts';
 import { CATALOG } from './catalog.ts';
+import { PLUGINS, type PluginId } from './plugins.ts';
 
 /** Where an MCP server is set: for the whole project (`defaults`) or for one agent (its id). */
 export type McpScope = 'defaults' | string;
@@ -303,5 +304,22 @@ export function removeAgent(configPath: string, id: string, openTickets: number)
   if (openTickets) throw new BusError(`«${id}» tiene ${openTickets} ticket${openTickets > 1 ? 's' : ''} abierto${openTickets > 1 ? 's' : ''}: ciérralos o pásaselos a otro antes`);
   raw.agents = raw.agents.filter((a: any) => a.id !== id);
   for (const a of raw.agents) if (Array.isArray(a.canMessage)) a.canMessage = a.canMessage.filter((c: string) => c !== id);
+  writeChecked(configPath, raw);
+}
+
+/**
+ * Turns a plugin on in the project's config file, with its agents, or off (null).
+ * Checked as Foreman would load it before anything is written.
+ */
+export function setPlugin(configPath: string, id: PluginId, block: { agents?: unknown } | null) {
+  if (!PLUGINS.some((p) => p.id === id)) throw new BusError(`no hay ningún plugin «${id}»`);
+  const raw = editableConfig(configPath);
+  const plugins = { ...raw.plugins };
+  if (block) {
+    const agents = Array.isArray(block.agents) ? block.agents.filter((a): a is string => typeof a === 'string') : undefined;
+    plugins[id] = agents ? { agents } : {};
+  } else delete plugins[id];
+  if (Object.keys(plugins).length) raw.plugins = plugins;
+  else delete raw.plugins;
   writeChecked(configPath, raw);
 }

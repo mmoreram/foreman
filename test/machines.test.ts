@@ -9,7 +9,7 @@ import { AdvisorStore } from '../src/advisors.ts';
 import { Bus } from '../src/bus.ts';
 import { loadConfig } from '../src/config.ts';
 import { Dispatcher, runTools } from '../src/dispatcher.ts';
-import { hostArgs, isReadOnly, machinesNote, parseCatalog, probeCommand, Machines, MachineSession, MachineStore, readSecret, secretsDir } from '../src/machines.ts';
+import { GlobalMachines, hostArgs, isReadOnly, machineSecretsDir, machinesNote, parseCatalog, probeCommand, Machines, MachineSession, MachineStore, readSecret, secretsDir } from '../src/machines.ts';
 import { tools } from '../src/mcp.ts';
 import { ticket } from './helpers.ts';
 
@@ -82,7 +82,9 @@ test('máquinas: un operador es un agente más, con un id que no choca, y solo �
   assert.equal(op.machine, 'vps');
   // A new Bus on the same file sees it too (an MCP server's).
   assert.ok(new Bus(config).config.agents.some((a) => a.id === 'vps'));
-  // A database from before the user had its own field: «root@host» splits when it opens.
+  // A database from before the user had its own field: «root@host» splits when it opens. (A machine
+  // that still lives only in the project: one of Foreman's takes its connection from Foreman.)
+  GlobalMachines.open()!.remove('dev-2');
   bus.db.exec('ALTER TABLE machines DROP COLUMN user');
   bus.db.prepare("UPDATE machines SET host = 'root@vieja.test' WHERE id = 'dev-2'").run();
   const old = new MachineStore(new Bus(config)).get('dev-2');
@@ -264,7 +266,7 @@ test('máquinas: la contraseña se pide en la consola, Foreman la guarda y la es
     assert.equal(s.view().user, 'admin');
     s.setPassword('s3creta', true);
     await until(() => s.state === 'on');
-    const file = join(secretsDir(config), 'vps.json');
+    const file = join(machineSecretsDir(), 'vps.json');
     assert.equal(statSync(file).mode & 0o777, 0o600, 'solo la persona puede leerlo');
     assert.equal(readSecret(config, 'vps').password, 's3creta');
     // sudo's prompt (the one with this command's nonce): Foreman types it, and it shows nowhere.

@@ -28,6 +28,8 @@
   --wait: #ffb84d;
   --bad: #ff6b6b;
   --ok: #5fd39a;
+  /* What the person has to do: the planner's instructions on a stuck ticket. */
+  --you: #f28bb8;
   --shadow: 0 10px 30px -12px rgb(0 0 0 / 0.6);
   --glow-acc: 0 0 22px -6px var(--acc);
 
@@ -58,7 +60,7 @@
     color-scheme: light;
     --bg: #f4f5f9; --bg2: #eceef5; --panel: #ffffff; --panel2: #f6f7fb; --glass: rgb(255 255 255 / 0.86);
     --line: #e1e4ee; --line2: #d2d6e3; --ink: #11141f; --soft: #565d75; --faint: #858ca3;
-    --acc: #3f5ae0; --acc-ink: #ffffff; --run: #3f5ae0; --wait: #a86400; --bad: #cc3434; --ok: #157f53;
+    --acc: #3f5ae0; --acc-ink: #ffffff; --run: #3f5ae0; --wait: #a86400; --bad: #cc3434; --ok: #157f53; --you: #b3366f;
     --shadow: 0 10px 30px -14px rgb(20 30 60 / 0.25);
   }
 }
@@ -66,7 +68,7 @@
   color-scheme: light;
   --bg: #f4f5f9; --bg2: #eceef5; --panel: #ffffff; --panel2: #f6f7fb; --glass: rgb(255 255 255 / 0.86);
   --line: #e1e4ee; --line2: #d2d6e3; --ink: #11141f; --soft: #565d75; --faint: #858ca3;
-  --acc: #3f5ae0; --acc-ink: #ffffff; --run: #3f5ae0; --wait: #a86400; --bad: #cc3434; --ok: #157f53;
+  --acc: #3f5ae0; --acc-ink: #ffffff; --run: #3f5ae0; --wait: #a86400; --bad: #cc3434; --ok: #157f53; --you: #b3366f;
   --shadow: 0 10px 30px -14px rgb(20 30 60 / 0.25);
 }
 
@@ -164,6 +166,9 @@ button.sb-item:hover { color: var(--ink); background: color-mix(in srgb, var(--p
 .sb-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--line2); }
 .sb-dot.live { background: var(--run); box-shadow: 0 0 8px var(--run); animation: fb-pulse 1.6s infinite; }
 .sb-dot.wait { background: var(--wait); box-shadow: 0 0 8px var(--wait); }
+/* The project you're in: always green, whatever it's doing. */
+.sb-dot.here, .sb-dot.here.live, .sb-dot.here.wait { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+.sb-item.here { color: var(--ink); font-weight: 500; }
 .sb-foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); display: grid; gap: 8px; }
 .sb-quota { display: grid; grid-template-columns: 52px 1fr 34px; align-items: center; gap: 8px; padding: 0 9px; font: 10.5px var(--data); color: var(--faint); }
 .sb-quota .bar { height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
@@ -171,6 +176,11 @@ button.sb-item:hover { color: var(--ink); background: color-mix(in srgb, var(--p
 .sb-quota.high .bar i { background: var(--wait); }
 .sb-quota.full .bar i { background: var(--bad); }
 .sb-quota em { font-style: normal; text-align: right; color: var(--soft); }
+.sb-quota-box { all: unset; box-sizing: border-box; display: grid; gap: 6px; width: 100%; padding: 6px 0; border-radius: 8px; cursor: pointer; }
+.sb-quota-box:hover { background: color-mix(in srgb, var(--ink) 4%, transparent); }
+.sb-quota-box:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
+.sb-quota-box.asking .bar i { animation: fb-pulse 1.2s infinite; }
+.sb-quota-note { padding: 0 9px; font: 10.5px var(--data); color: var(--soft); }
 .sb-tools { display: flex; gap: 4px; padding: 0 4px; }
 .sb-tools > * { flex: 1; }
 .sb-tools button, .sb-tools a { all: unset; box-sizing: border-box; display: flex; align-items: center; justify-content: center; gap: 6px; height: 30px; border-radius: 7px; color: var(--soft); font-size: 12px; cursor: pointer; text-align: center; }
@@ -212,6 +222,8 @@ header.topbar > * { flex: none; }
 .dock .lab > * { overflow: hidden; text-overflow: ellipsis; }
 .dock-toggle { all: unset; cursor: pointer; position: absolute; top: -13px; left: 50%; transform: translateX(-50%); width: 46px; height: 13px; border-radius: 7px 7px 0 0; background: var(--glass); border: 1px solid var(--line); border-bottom: 0; display: grid; place-items: center; color: var(--faint); font-size: 9px; line-height: 1; }
 .dock-toggle:hover { color: var(--ink); }
+.dock.min.openable { cursor: pointer; }
+.dock.min.openable:hover { background: color-mix(in srgb, var(--ink) 4%, var(--glass)); }
 .dock.min { height: 44px; grid-template-columns: minmax(0, 1fr) auto; }
 .dock.min > section { padding: 0 18px; flex-direction: row; align-items: center; }
 .dock-ticker { display: flex; align-items: center; gap: 10px; min-width: 0; font: 300 11.5px var(--data); color: var(--soft); white-space: nowrap; overflow: hidden; }
@@ -496,3 +508,107 @@ header.topbar { min-width: 0; }
 .price-add { display: flex; gap: 8px; }
 @media (max-width: 1100px) { .usage-grid { grid-template-columns: minmax(0, 1fr); } .usage-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 600px) { .price-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* The project's artifacts in the side bar (panel/src/artifacts.tsx): title and description, opens in a new tab. */
+.sb-count { font: 10.5px var(--data); color: var(--faint); letter-spacing: 0; }
+.sb-artifact { position: relative; }
+.sb-artifact .sb-item { min-height: 40px; padding-top: 4px; padding-bottom: 4px; }
+.sb-artifact-text { display: grid; min-width: 0; line-height: 1.25; padding-right: 18px; }
+.sb-artifact-text .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-artifact-text .d { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--faint); }
+.sb-artifact:hover .sb-gear, .sb-artifact .sb-gear:focus-visible { opacity: 1; }
+
+/* The top bar's links (panel/src/links.tsx): the border carries the colour the person chose. */
+.bar-links { display: inline-flex; gap: 6px; align-items: center; }
+.bar-link { display: inline-flex; align-items: center; height: 30px; padding: 0 11px; border-radius: 8px; border: 1.5px solid var(--c, var(--line)); color: var(--ink); font-size: 13px; text-decoration: none; white-space: nowrap; background: color-mix(in srgb, var(--c, transparent) 8%, transparent); }
+.bar-link:hover { background: color-mix(in srgb, var(--c, var(--panel2)) 18%, transparent); }
+/* A logo fills the button's height, up to its edge: no margin around it (the border clips it). */
+.bar-link.has-image { padding-left: 0; overflow: hidden; }
+.bar-link img { height: 100%; width: auto; max-width: 96px; object-fit: cover; flex-shrink: 0; margin-right: 9px; display: block; }
+.bar-link.only-image { padding: 0; }
+.bar-link.only-image img { margin-right: 0; }
+.link-setting { display: grid; grid-template-columns: auto minmax(120px, 1fr) auto; gap: 10px 14px; align-items: end; padding: 14px 0; border-top: 1px solid var(--line); }
+.link-setting label { display: grid; gap: 4px; font-size: 12px; color: var(--soft); }
+.link-setting .preview { align-self: end; }
+.link-setting .link-url { grid-column: 1 / -1; }
+.link-setting .link-image { grid-column: 1 / -1; display: grid; gap: 4px; font-size: 12px; color: var(--soft); }
+.link-setting .link-image-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 13px; color: var(--ink); }
+.link-setting .link-image-row label.button { display: inline-flex; align-items: center; height: 30px; padding: 0 12px; border: 1px solid var(--line2); border-radius: 8px; background: var(--panel2); color: var(--ink); cursor: pointer; font-size: 13px; }
+.link-setting .link-image-row label.check { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; font-size: 13px; color: var(--ink); }
+.link-setting .link-color span { display: flex; align-items: center; gap: 8px; height: 34px; }
+.link-setting input[type="color"] { width: 40px; height: 30px; padding: 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.link-setting .link-actions { grid-column: 1 / -1; display: flex; gap: 10px; align-items: center; justify-content: flex-end; }
+.link-setting .link-actions .meta { margin-right: auto; }
+.link-setting .error { grid-column: 1 / -1; }
+.settings-card > button { margin-top: 10px; }
+@media (max-width: 560px) { .link-setting { grid-template-columns: 1fr auto; } .link-setting .preview { grid-column: 1 / -1; justify-self: start; } }
+
+/* ── What a stuck ticket needs from the person: first thing in its panel, in pink ──────────── */
+.needs-you { margin: 12px 0 14px; padding: 14px 16px; border-radius: var(--r-m); background: color-mix(in srgb, var(--you) 9%, var(--panel)); border: 1px solid color-mix(in srgb, var(--you) 55%, var(--line)); border-left: 4px solid var(--you); box-shadow: 0 0 26px -14px var(--you); }
+.needs-you .needs-k { font: 600 11px var(--data); letter-spacing: 0.08em; text-transform: uppercase; color: var(--you); }
+.needs-you > .md { font-size: 15px; }
+.needs-you strong { color: var(--you); }
+.needs-asked { margin-top: 10px; padding: 8px 10px; border-radius: var(--r-s); background: var(--panel2); border: 1px solid var(--line); }
+.needs-asked > summary { cursor: pointer; color: var(--soft); font-size: 12.5px; }
+.needs-asked > summary::before { content: "▸ "; }
+.needs-asked[open] > summary::before { content: "▾ "; }
+.needs-asked > summary::-webkit-details-marker { display: none; }
+.needs-asked > summary { list-style: none; }
+.needs-you .compose { margin-top: 12px; padding-top: 12px; border-top: 1px dashed color-mix(in srgb, var(--you) 40%, var(--line)); }
+.msg.instructions { border-color: color-mix(in srgb, var(--you) 55%, var(--line)); border-left: 3px solid var(--you); }
+.thread-run { list-style: none; }
+.thread-run > .run { margin: 0; }
+.history-hint { margin: -4px 0 8px; font-size: 12px; }
+
+/* Questions between tickets about a specification (specs/especificaciones.md). */
+.spec-questions { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.spec-questions li { padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-s); background: var(--panel2); }
+.spec-questions .meta { margin: 0 0 4px; }
+.spec-answer { margin-top: 6px; padding-left: 10px; border-left: 2px solid var(--acc); }
+.wait-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.waits-field .wait-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.waits-field .wait-ticket { flex: 1 1 220px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.waits-field .wait-row select { width: auto; flex: 0 0 auto; }
+
+/* The Chat's context (panel/src/chat.tsx): a quiet pill by the title, louder only near compacting. */
+.advisor-chat.with-head { grid-template-rows: auto minmax(0, 1fr) auto; grid-template-columns: minmax(0, 1fr); }
+.chat-head { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--bg); }
+.chat-head .advisor-title { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ctx-meter { position: relative; flex-shrink: 0; margin-top: 2px; }
+.ctx-pill { display: inline-flex; align-items: center; gap: 7px; height: 26px; padding: 0 10px; border: 1px solid var(--line); border-radius: 99px; background: transparent; color: var(--faint); font: 500 11.5px var(--data); cursor: pointer; white-space: nowrap; }
+.ctx-pill:hover { color: var(--soft); border-color: var(--line2); }
+.ctx-bar { width: 34px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.ctx-bar span { display: block; height: 100%; background: var(--soft); }
+.ctx-pill.near { color: var(--wait); border-color: color-mix(in srgb, var(--wait) 45%, var(--line)); }
+.ctx-pill.near .ctx-bar span { background: var(--wait); }
+.ctx-pill.over { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 50%, var(--line)); }
+.ctx-pill.over .ctx-bar span { background: var(--bad); }
+.ctx-pop { position: fixed; z-index: 50; width: min(300px, calc(100vw - 16px)); max-height: calc(100dvh - 120px); overflow-y: auto; display: grid; gap: 10px; padding: 14px; border: 1px solid var(--line2); border-radius: var(--r-m); background: var(--panel); box-shadow: var(--shadow); font-size: 13px; }
+.ctx-pop p { margin: 0; }
+.ctx-pop > .primary { justify-self: start; }
+.ctx-pop label.check { display: flex; flex-direction: row; align-items: center; justify-content: flex-start; gap: 8px; }
+.ctx-pop label.check input { width: auto; margin: 0; flex: 0 0 auto; }
+.chat-compacted { margin: 6px auto; padding: 4px 12px; width: fit-content; max-width: 100%; border: 1px dashed var(--line2); border-radius: 99px; color: var(--faint); font-size: 12px; text-align: center; }
+
+/* Foreman's machines, at the root (panel/src/machines.tsx, MachinesScreen). */
+.machines-root { padding: 20px; max-width: 1100px; display: grid; gap: 14px; }
+.machines-root > .meta { margin: 0; max-width: 760px; }
+.machines-root-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.machine-card { display: grid; gap: 8px; padding: 14px; border: 1px solid var(--line); border-left: 3px solid var(--c, var(--line2)); border-radius: var(--r-m); background: var(--panel); }
+.machine-card header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.machine-card header code { color: var(--soft); font-size: 12px; overflow-wrap: anywhere; }
+.machine-card ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 13px; }
+.machine-card p { margin: 0; }
+.machine-card .actions { display: flex; flex-wrap: wrap; gap: 12px; justify-content: flex-start; }
+.machine-shared { display: grid; gap: 4px; margin: 0 0 6px; padding: 10px 12px; border: 1px dashed var(--line2); border-radius: var(--r-s); }
+
+/* Inside the context popover: the percentage, big, and a wide bar in its colour. */
+.ctx-big { display: grid; gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--line); --bar: var(--acc); }
+.ctx-big.near { --bar: var(--wait); }
+.ctx-big.over { --bar: var(--bad); }
+.ctx-big-head { display: flex; align-items: baseline; gap: 8px; }
+.ctx-big-head strong { font: 600 26px var(--disp); color: var(--bar); line-height: 1; }
+.ctx-big-bar { position: relative; height: 10px; border-radius: 5px; background: var(--line); overflow: visible; }
+.ctx-big-bar > span { display: block; height: 100%; border-radius: 5px; background: var(--bar); transition: width 0.3s ease; }
+.ctx-big-bar > i { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: var(--ink); opacity: 0.55; border-radius: 1px; }
+.ctx-big-mark { font-size: 11.5px; }

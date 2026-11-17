@@ -4,27 +4,32 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { BRAIN_LIMITS, BrainReader, BrainStore, type Brain } from './brains.ts';
 import { reviewPage } from './webguard.ts';
 import { addDays, localDate } from './schedule.ts';
-import { Bus, BusError, DECISION_MODES, DEPLOY_STEPS, MAX_CONCURRENCY, MAX_IMAGE_BYTES, MAX_IMAGES, type DecisionMode, type DeployTarget, type Priority, type Upload } from './bus.ts';
+import { Bus, BusError, DECISION_MODES, UNBLOCKERS, type Unblocker, DEPLOY_STEPS, MAX_CONCURRENCY, MAX_IMAGE_BYTES, MAX_IMAGES, type DecisionMode, type DeployTarget, type Priority, type Upload } from './bus.ts';
 import { agentMcpServers, HUMAN, LEGACY_CONFIG_FILE, loadConfig, type McpServer } from './config.ts';
-import { openEntry, PROJECT_NAME_LIMIT, registryPath, renameProject, type Project } from './projects.ts';
+import { addProject, openEntry, PROJECT_NAME_LIMIT, registryPath, renameProject, type Project } from './projects.ts';
+import { installTemplate, listTemplates, planTemplate, templateChat, writeTemplate } from './templates.ts';
 import { globalUsage, loadPrices, pricesPath, savePrices, summarize, type UsageRow } from './usage.ts';
 import { Chat } from './chat.ts';
 import { ACTIONS, Actions, COLLECTIONS } from './actions.ts';
 import { advisorFolders, Advisors } from './advisors.ts';
-import { Dispatcher, explainTicket, probeQuota } from './dispatcher.ts';
+import { askClaude, Dispatcher, explainTicket, forkClaude, probeQuota } from './dispatcher.ts';
 import { LOOP_MEASURE_TIMEOUT_S, weeklyPace } from './loop.ts';
 import { runCheck } from './checks.ts';
 import { catalogView } from './catalog.ts';
 import { RecipeStore } from './recipes.ts';
 import { listSpecs, readSpec } from './specs.ts';
-import { addFromCatalog, agentForm, claudeMcpServers, mcpServerAt, removeAgent, saveAgent, setMcpServer, settingsView, testMcpServer } from './settings.ts';
-import { Setup } from './setup.ts';
-import { Machines } from './machines.ts';
+import { addFromCatalog, agentForm, claudeMcpServers, mcpServerAt, removeAgent, saveAgent, setMcpServer, setPlugin, settingsView, testMcpServer } from './settings.ts';
+import { InstagramPublisher, writeStorage } from './instagram.ts';
+import { PLUGINS } from './plugins.ts';
+import { folderPath, Setup } from './setup.ts';
+import { checkConn, GlobalMachines, Machines } from './machines.ts';
 import { Ghosts } from './ghosts.ts';
 import { lanExtra, lanNetworks, setLanExtra } from './lan.ts';
 import { readTodo } from './todo.ts';
 import { runButton } from './buttons.ts';
 import { randomBytes } from 'node:crypto';
+import { Supervisor } from './supervisor.ts';
+import { Council, CouncilStore, parseTriage, triagePrompt, type CouncilSeat } from './council.ts';
 
 /** The exit code that asks bin/foreman serve to start Foreman again. */
 const RESTART_CODE = 75;
@@ -84,7 +89,7 @@ const images = (v: unknown): Upload[] =>
   (Array.isArray(v) ? v : []).map((i) => ({ name: text(i?.name), type: text(i?.type), data: Buffer.from(text(i?.data), 'base64') }));
 
 type Send = (status: number, body: unknown, type?: string) => void;
-type ProjectSummary = { id: string; name: string; waiting: number; tasks: number; running: number };
+type ProjectSummary = { id: string; name: string; waiting: number; tasks: number; running: number; machines: number };
 
 /**
  * One project: its bus, dispatcher and chat, and its part of the API. Each runs its own agents
@@ -104,7 +109,7 @@ export type RestartInfo = {
 
 function openProject(
   project: Project,
-  opts: { mcpCommand: string[]; dispatch: boolean; restart?: () => RestartInfo; renamed?: () => void },
+  opts: { mcpCommand: string[]; dispatch: boolean; restart?: () => RestartInfo; renamed?: () => void; councilWaiting?: () => number },
   others: () => ProjectSummary[],
 ) {
   const { config } = project;
@@ -123,6 +128,7 @@ function openProject(
   const changed = () => localVersion++;
   const dispatcher = new Dispatcher(bus, config, opts.mcpCommand, changed);
   const chat = new Chat(bus, config, opts.mcpCommand, changed);
+  chat.projectId = project.id;
   const advisors = new Advisors(bus, config, opts.mcpCommand, changed);
   // Actions (Acciones): fixed jobs launched from the panel. One that writes in the repo waits for the
   // agents and holds them while it runs. Like the Chat, they go even with --no-dispatch.
@@ -131,6 +137,13 @@ function openProject(
   dispatcher.holdFor = () => actions.writing();
   actions.resume();
   setInterval(() => actions.pump(), 2000).unref();
+  // The supervisor: every 10 minutes, what is stopped and shouldn't be (supervisor.ts).
+  const supervisor = new Supervisor(
+    bus,
+    () => new Set(dispatcher.runningRuns().map((r) => r.ticketId)),
+    (prompt) => askClaude(bus, config, prompt, { purpose: 'Supervisor', timeoutMs: 90_000 }),
+    changed,
+  );
   // Tickets close in the agents' MCP servers: a watch they fire (watch_tickets) wakes the Chat from here.
   setInterval(() => chat.pumpPending(), 2000).unref();
   // What an advisor asks the Chat for, once allowed: a new conversation, marked with its pawn.
@@ -139,8 +152,65 @@ function openProject(
   const ghosts = new Ghosts(bus, config, opts.mcpCommand, changed);
   if (chat.agent()) ghosts.toChat = (body, title) => chat.start(body, title).id;
   ghosts.resume();
+  // Working in parallel (specs/especificaciones.md): a read-only copy of an agent's conversation
+  // publishes the specification others wait for, or answers their questions, while it works.
+  const forking = new Set<string>();
+  const forkRetry = new Map<string, number>();
+  const pumpSpecs = () => {
+    if (!opts.dispatch) return;
+    for (const w of bus.specWork()) {
+      const key = `${w.kind}:${w.ticket.id}:${w.question?.id ?? ''}`;
+      if (forking.has(key) || (forkRetry.get(key) ?? 0) > Date.now()) continue;
+      const agent = config.agents.find((a) => a.id === w.ticket.owner);
+      if (!agent || !w.ticket.sessionId) continue;
+      const t = w.ticket;
+      const who = (id: number) => {
+        const x = bus.ticketOrNull(id);
+        return x ? `#${x.id} «${x.title}» (${x.owner})` : `#${id}`;
+      };
+      const intro = `Eres una copia de solo lectura de tu propia conversación en el ticket #${t.id} «${t.title}». Tú sigues trabajando en él en otra parte; esta copia no cambia nada: solo lee, si le hace falta, y contesta.`;
+      const prompt =
+        w.kind === 'spec'
+          ? `${intro}\n\n${bus.specWaiters(t.id).map((x) => `${who(x.id)}: ${x.title}`).join('\n')}\n\n${bus.specWaiters(t.id).length === 1 ? 'Ese ticket trabaja' : 'Esos tickets trabajan'} en paralelo contigo y necesita${bus.specWaiters(t.id).length === 1 ? '' : 'n'} tu especificación para empezar sin esperarte.\n\nEscribe la especificación de tu ticket: qué vas a hacer y cómo, con lo que otro agente necesita saber para trabajar a la vez: nombres, rutas, componentes, parámetros, formatos, textos y decisiones. Coherente con lo que ya tienes decidido; lo que no tengas decidido, decídelo ahora y dilo. Responde solo con la especificación, en Markdown, sin saludos.`
+          : `${intro}\n\n${who(w.question!.fromTicket)} trabaja en paralelo contigo y te pregunta, para poder seguir:\n\n${w.question!.questions}\n\nContesta concreto (nombres, rutas, formatos, decisiones), coherente con lo que ya tienes decidido; lo que no tengas decidido, decídelo ahora y dilo. Si algo no lo puedes contestar, dilo. Responde solo con la respuesta, sin saludos.`;
+      forking.add(key);
+      changed();
+      void forkClaude(bus, config, { agent, ticketId: t.id, sessionId: t.sessionId!, prompt, purpose: w.kind === 'spec' ? `Especificación de #${t.id}` : `Respuesta de #${t.id} a #${w.question!.fromTicket}` })
+        .then((text) => {
+          try {
+            if (!text) {
+              // Again in a while; an unanswered question is also the agent's, on its next turn.
+              forkRetry.set(key, Date.now() + 10 * 60_000);
+              if (w.question) bus.specForkFailed(w.question.id);
+            } else if (w.kind === 'spec') {
+              if (!bus.ticket(t.id).contract) bus.publishSpec({ agent: t.owner, ticketId: t.id, text, by: 'fork' });
+            } else if (bus.specQuestion(w.question!.id)?.status === 'pending') bus.answerSpec({ questionId: w.question!.id, answer: text, by: 'fork' });
+          } catch (e) {
+            console.error(`foreman: ${project.id}: especificación de #${t.id}: ${(e as Error).message}`);
+          }
+        })
+        .finally(() => {
+          forking.delete(key);
+          changed();
+          tick();
+        });
+    }
+  };
+  setInterval(pumpSpecs, 5000).unref();
+
+  // Plugins (specs/plugins.md): Instagram publishes what the person approved, when it is due.
+  const instagram = new InstagramPublisher(bus, () => config.plugins?.instagram ?? null, changed);
+  instagram.enabled = opts.dispatch;
+  setInterval(() => void instagram.tick().catch((e) => console.error(`foreman: ${project.id}: instagram: ${(e as Error).message}`)), 30_000).unref();
   // Operators' machines: their sessions, and the commands their MCP servers queue.
   const machines = new Machines(bus, config, changed);
+  // Machines are Foreman's now (specs/maquinas-globales.md): one that lived only here moves up, once.
+  try {
+    const moved = machines.store.moveUp(config);
+    if (moved.length) console.log(`foreman: ${project.id}: máquinas pasadas a Foreman: ${moved.join(', ')}`);
+  } catch (e) {
+    console.error(`foreman: ${project.id}: no he podido pasar sus máquinas a Foreman: ${(e as Error).message}`);
+  }
   machines.start(false);
   const conversationList = (advisor: string) => {
     advisors.store.get(advisor);
@@ -154,6 +224,9 @@ function openProject(
     webBlocks: advisors.store.webBlocks(id),
     tainted: advisors.store.tainted(id),
     running: advisors.status(id),
+    // Its context (as in the Chat): being compacted now, and where it compacts by itself.
+    compacting: advisors.isCompacting(id),
+    compactAt: config.limits.compactAtPercent,
   });
   const chatTitleOf = (id: number) => {
     try {
@@ -256,7 +329,7 @@ function openProject(
   watchFile(project.configPath, { interval: 1000 }, () => {
     try {
       const next = loadConfig(project.configPath);
-      Object.assign(config, { agents: next.agents, planners: next.planners, limits: next.limits, defaults: next.defaults, deployAgent: next.deployAgent, deployFixAgent: next.deployFixAgent, loopAgent: next.loopAgent, docsAgent: next.docsAgent, docsAudience: next.docsAudience, guide: next.guide, specs: next.specs, subagents: next.subagents, timezone: next.timezone, autopilot: next.autopilot, humanColor: next.humanColor, claudeBin: next.claudeBin });
+      Object.assign(config, { agents: next.agents, planners: next.planners, limits: next.limits, defaults: next.defaults, deployAgent: next.deployAgent, deployFixAgent: next.deployFixAgent, loopAgent: next.loopAgent, docsAgent: next.docsAgent, docsAudience: next.docsAudience, guide: next.guide, specs: next.specs, subagents: next.subagents, timezone: next.timezone, autopilot: next.autopilot, humanColor: next.humanColor, claudeBin: next.claudeBin, plugins: next.plugins });
       // The operators live in the database, not in the file.
       bus.syncMachineAgents();
       console.log(`foreman: ${project.id}: configuración recargada (${config.agents.map((a) => a.id).join(', ')})`);
@@ -290,6 +363,24 @@ function openProject(
         ],
       }];
     }),
+    // Instagram: a post waiting for her approval, and one that failed to go out.
+    ...(config.plugins?.instagram
+      ? [
+          ...instagram.summary().pending.map((a): Notice => ({
+            id: `ig-${a.id}`, who: a.agent ? agentName(a.agent) : 'Instagram', color: config.agents.find((x) => x.id === a.agent)?.color ?? null, since: a.at, tickets: a.ticketId ? [a.ticketId] : [],
+            text: `quiere publicar en Instagram «${a.title}»${a.slot ? ` el ${a.slot.slice(0, 16).replace('T', ' a las ')}` : ''}`,
+            actions: [{ label: 'Revisar', primary: true, href: `#/instagram/${a.id}` }],
+          })),
+          ...instagram.summary().failed.map((a): Notice => ({
+            id: `ig-${a.id}`, who: 'Instagram', color: null, since: a.at, tickets: a.ticketId ? [a.ticketId] : [],
+            text: `no se ha podido publicar «${a.title}»: ${a.error}`,
+            actions: [
+              { label: 'Reintentar', primary: true, post: `/api/instagram/${a.id}/retry`, body: {} },
+              { label: 'Ver', href: `#/instagram/${a.id}` },
+            ],
+          })),
+        ]
+      : []),
     // A task that holds a ticket. If doing it is all it takes (nothing to fill in or give back), it's settled here.
     ...bus
       .tasks({ closedLimit: 0 })
@@ -315,11 +406,13 @@ function openProject(
     project: { id: project.id, name: project.name },
     restart: opts.restart?.() ?? null,
     projects: others(),
+    council: { waiting: opts.councilWaiting?.() ?? 0 },
     agents: config.agents.map((a) => ({ id: a.id, name: a.name, description: a.description, owns: a.owns ?? [], color: a.color, decisions: bus.decisionMode(a.id), model: bus.agentModel(a.id), mcp: a.machine ? [] : Object.keys(agentMcpServers(config, a)), machine: a.machine ?? null, lan: !!a.lan })),
     human: { id: HUMAN, name: 'Tú', color: config.humanColor },
     planners: config.planners,
+    unblocker: bus.unblocker(),
+    supervisor: { on: bus.supervisorOn(), last: supervisor.last, log: bus.supervisorLog(30) },
     tickets: bus.tickets({ archived: false }),
-    archived: bus.history({ limit: 0 }).total,
     running: dispatcher.runningRuns(),
     usage: bus.usage(config.limits.maxRunsPerHour ?? undefined),
     agentStats: bus.agentStats(),
@@ -331,14 +424,25 @@ function openProject(
     today: bus.daySummary(),
     alerts: bus.alerts(),
     questions: bus.waitingQuestions(),
+    // Who asked which ticket for its specification (ask_spec), still unanswered: for «Esperando especificación de #N».
+    specAsked: bus.specQuestions({ status: 'pending' }).reduce<Record<number, number[]>>((m, q) => ((m[q.fromTicket] = [...(m[q.fromTicket] ?? []), q.toTicket]), m), {}),
     tasks: bus.taskCounts(),
     reports: bus.reportCounts(),
     deploy: { agent: config.agents.some((a) => a.id === config.deployAgent) ? config.deployAgent : null, open: bus.openDeploy()?.id ?? null, steps: DEPLOY_STEPS },
     chat: { agent: chat.agent()?.id ?? null, running: chat.running().length, unread: chat.agent() ? bus.chatUnread(chat.agent()!.id) : 0 },
-    autopilot: { enabled: config.autopilot, timezone: config.timezone, active: bus.schedules().filter((x) => x.status === 'active').length },
+    autopilot: {
+      enabled: config.autopilot,
+      timezone: config.timezone,
+      active: bus.schedules().filter((x) => x.status === 'active').length,
+      // Posts a plugin will publish (waiting for her or approved): also in Programados.
+      publications: config.plugins?.instagram ? instagram.approvals.list('instagram', { status: ['pending', 'approved', 'publishing'] }).length : 0,
+    },
     loop: config.loopAgent ? { agent: config.loopAgent, status: bus.loop()?.status ?? null } : null,
     specs: { folders: config.specs.map((d) => relative(config.root, d).split(sep).join('/') || '.') },
     buttons: bus.buttons(),
+    artifacts: bus.artifacts(),
+    links: bus.links(),
+    plugins: { instagram: config.plugins?.instagram ? { on: true, ...instagram.summary() } : null },
     advisors: advisors.store.list().map((a) => ({
       id: a.id,
       name: a.name,
@@ -379,6 +483,8 @@ function openProject(
     explanation: bus.explanation(id),
     explaining: explaining.has(id),
     tasks: bus.tasks({ ticketId: id }),
+    // Working in parallel: the questions it asked about other tickets, and those asked about it.
+    specQuestions: [...bus.specQuestions({ from: id }), ...bus.specQuestions({ to: id })].sort((a, b) => a.id - b.id),
   });
 
   /** For the screen with every project (/): what is happening in this one, in a few lines. */
@@ -388,7 +494,7 @@ function openProject(
     const runningIds = new Set(running.map((r) => r.ticketId));
     // The board's columns, as the panel draws them (columnOf in panel/src/shared.tsx).
     const column = (t: (typeof tickets)[number]) =>
-      t.status === 'backlog' && t.waitFor.length
+      t.status === 'backlog' && (t.waitFor.length || t.specWait.length)
         ? 'blocked'
         : t.status === 'doing' && t.wake && !runningIds.has(t.id)
           ? 'backlog'
@@ -450,12 +556,46 @@ function openProject(
     };
   };
 
+  /**
+   * Instagram posts with a time (the one asked for, or when it went out), for Programados: local
+   * date and time in the project's zone, like the schedules' occurrences.
+   */
+  const publications = () => {
+    if (!config.plugins?.instagram) return [];
+    const zone = config.timezone;
+    const part = (d: Date, o: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-CA', { timeZone: zone, ...o }).format(d);
+    return instagram.approvals
+      .list('instagram', { status: ['pending', 'approved', 'publishing', 'published', 'failed'], limit: 500 })
+      .map((a) => {
+        const out = a.status === 'published' ? String(a.result?.publishedAt ?? '') : '';
+        const at = out || a.slot || (a.status === 'approved' || a.status === 'publishing' ? a.decidedAt ?? a.updatedAt : '');
+        if (!at) return null;
+        const d = new Date(at);
+        return {
+          id: a.id,
+          plugin: 'instagram' as const,
+          title: a.title,
+          status: a.status,
+          agent: a.agent,
+          at,
+          date: part(d, { year: 'numeric', month: '2-digit', day: '2-digit' }),
+          time: part(d, { hour: '2-digit', minute: '2-digit', hour12: false }),
+          permalink: (a.result?.permalink as string | undefined) ?? null,
+          images: (a.payload.images ?? []).length as number,
+        };
+      })
+      .filter((p): p is NonNullable<typeof p> => !!p)
+      .sort((x, y) => x.at.localeCompare(y.at));
+  };
+
   const taskList = () => bus.tasks().map((task) => ({ ...task, messages: bus.taskMessages(task.id) }));
 
   const handle = async (req: IncomingMessage, res: ServerResponse, url: URL, path: string, send: Send) => {
     if (req.method === 'GET') {
       if (path === '/api/state') return send(200, state());
       if (path === '/api/machines') return send(200, machines.store.list().map((m) => ({ ...m, session: machines.views().find((v) => v.id === m.id)!.session })));
+      // Foreman's machines this project doesn't have yet, to assign one.
+      if (path === '/api/machines/available') return send(200, machines.store.unassigned());
       const ms = path.match(/^\/api\/machines\/([a-z0-9-]+)\/(stream|commands|access)$/);
       if (ms) {
         if (ms[2] === 'access') return send(200, await machines.session(ms[1]).access());
@@ -492,12 +632,21 @@ function openProject(
         res.writeHead(200, { 'content-type': a.type, 'x-content-type-options': 'nosniff', 'cache-control': 'private, max-age=86400' });
         return res.end(readFileSync(a.path));
       }
-      if (path === '/api/schedules/calendar')
-        return send(200, { timezone: config.timezone, occurrences: bus.calendar(url.searchParams.get('from') ?? '', url.searchParams.get('to') ?? '') });
+      if (path === '/api/schedules/calendar') {
+        const from = url.searchParams.get('from') ?? '';
+        const to = url.searchParams.get('to') ?? '';
+        return send(200, {
+          timezone: config.timezone,
+          occurrences: bus.calendar(from, to),
+          publications: publications().filter((p) => p.date >= from && p.date <= to),
+        });
+      }
       if (path === '/api/schedules')
         return send(200, {
           timezone: config.timezone,
           schedules: bus.schedules({ includeFinished: true }).map((x) => ({ ...x, lastTicket: x.lastTicketId ? bus.ticketOrNull(x.lastTicketId) : null })),
+          // What a plugin will publish (Instagram), shown with the schedules: everything scheduled, in one place.
+          publications: publications().filter((p) => ['pending', 'approved', 'publishing', 'failed'].includes(p.status)),
         });
       const sr = path.match(/^\/api\/schedules\/(\d+)\/runs$/);
       if (sr) return send(200, bus.scheduleRuns(Number(sr[1])));
@@ -589,6 +738,24 @@ function openProject(
         res.writeHead(200, { 'content-type': 'image/jpeg', 'x-content-type-options': 'nosniff', 'cache-control': 'private, max-age=86400' });
         return res.end(readFileSync(file));
       }
+      // A top bar link's image: its address carries the file's name, so it can be kept.
+      const lim = path.match(/^\/api\/links\/([a-z0-9-]+)\/image$/);
+      if (lim) {
+        const img = bus.linkImage(lim[1]);
+        if (!img) return send(404, { error: 'ese enlace no tiene imagen' });
+        res.writeHead(200, { 'content-type': img.type, 'x-content-type-options': 'nosniff', 'cache-control': 'private, max-age=31536000, immutable' });
+        return res.end(img.data);
+      }
+      // Plugins: what Configuración shows, and an approval with its post (and its images) for the person to look at.
+      if (path === '/api/plugins') return send(200, { list: PLUGINS, instagram: instagram.view(), editable: !project.configPath.endsWith(LEGACY_CONFIG_FILE) });
+      const ig = path.match(/^\/api\/instagram\/(\d+)$/);
+      if (ig) return send(200, instagram.detail(Number(ig[1])));
+      const igi = path.match(/^\/api\/instagram\/(\d+)\/images\/(\d\d\.jpg)$/);
+      if (igi) {
+        const jpeg = instagram.image(Number(igi[1]), igi[2]);
+        res.writeHead(200, { 'content-type': 'image/jpeg', 'x-content-type-options': 'nosniff', 'cache-control': 'private, max-age=86400' });
+        return res.end(jpeg);
+      }
       const ar = path.match(/^\/api\/action-runs\/(\d+)$/);
       if (ar) return send(200, actions.get(Number(ar[1])));
       // An agent of the crew, for its side panel: what its config file says, and whether the panel can change it.
@@ -639,9 +806,11 @@ function openProject(
 
     if (req.method === 'POST') {
       if (!fromPanel(req)) return send(403, { error: 'falta la cabecera X-Foreman' });
-      const body = await readJson(req, path === '/api/tickets' ? MAX_TICKET_BODY : MAX_BODY);
+      // A new ticket carries images, and a link its image (512 KB, a third bigger in base64).
+      const body = await readJson(req, path === '/api/tickets' ? MAX_TICKET_BODY : /^\/api\/links\/[a-z0-9-]+\/image$/.test(path) ? MAX_BODY + 700 * 1024 : MAX_BODY);
       // Machines (operators): saved like the advisors; their session, from the console.
       if (path === '/api/machines') {
+        // A new machine (Foreman's, assigned here), one of Foreman's assigned (body.machine) or a change.
         const m = machines.store.save(body);
         machines.refresh();
         tick();
@@ -651,10 +820,10 @@ function openProject(
       if (mp) {
         const [, id, what] = mp;
         if (what === 'remove') {
-          machines.session(id).disconnect();
-          machines.store.remove(config, id);
-          machines.refresh();
-          return send(200, { removed: id });
+          // Out of this project (it stays in Foreman); its tmux session here goes too, if asked.
+          const out = await machines.unassign(id, body.closeTmux !== false);
+          tick();
+          return send(200, { removed: id, ...out });
         }
         const session = machines.session(id);
         if (what === 'connect') session.connect();
@@ -699,9 +868,22 @@ function openProject(
           priority: (text(body.priority) || 'normal') as Priority,
           todo: body.todo && text(body.todo.key) ? { key: text(body.todo.key), section: text(body.todo.section) } : null,
           images: images(body.images),
+          // What it waits for: until they close, or only their specification (specs/especificaciones.md).
+          after: Array.isArray(body.after) && body.after.length ? body.after.map(Number) : undefined,
+          needsSpec: Array.isArray(body.needsSpec) && body.needsSpec.length ? body.needsSpec.map(Number) : undefined,
         });
         changed();
+        tick();
         return send(201, t);
+      }
+      const tw = path.match(/^\/api\/tickets\/(\d+)\/wait$/);
+      if (tw) {
+        const mode = text(body.mode);
+        if (mode !== 'close' && mode !== 'spec') throw new BusError('«mode»: close o spec');
+        const t = bus.changeWait({ ticketId: Number(tw[1]), target: Number(body.target), mode });
+        changed();
+        tick();
+        return send(200, detail(t.id));
       }
       if (path === '/api/deploys') {
         const t = bus.createDeploy({ target: text(body.target) as DeployTarget, note: text(body.note) });
@@ -739,6 +921,15 @@ function openProject(
         changed();
         return send(200, conversationView(advisors.store.proposal(id).conversationId));
       }
+      // An advisor's conversation: compact it now, or whether it compacts by itself (as in the Chat).
+      const ck2 = path.match(/^\/api\/conversations\/(\d+)\/(compact|autocompact)$/);
+      if (ck2) {
+        const id = Number(ck2[1]);
+        if (ck2[2] === 'autocompact') advisors.store.setAutoCompact(id, !!body.on);
+        else void advisors.compact(id);
+        changed();
+        return send(ck2[2] === 'compact' ? 202 : 200, conversationView(id));
+      }
       const ca = path.match(/^\/api\/conversations\/(\d+)\/(send|rename|remove|cancel|read)$/);
       if (ca) {
         const id = Number(ca[1]);
@@ -768,6 +959,15 @@ function openProject(
         const w = bus.cancelWatch(Number(cw[1]));
         changed();
         return send(200, chat.view(w.conversationId));
+      }
+      // A conversation's context (specs/panel.md): compact it now, or whether it compacts by itself.
+      const ck = path.match(/^\/api\/chat\/c\/(\d+)\/(compact|autocompact)$/);
+      if (ck) {
+        const id = Number(ck[1]);
+        if (ck[2] === 'autocompact') bus.setChatAutoCompact(id, !!body.on);
+        else void chat.compact(id);
+        changed();
+        return send(ck[2] === 'compact' ? 202 : 200, chat.view(id));
       }
       const cc = path.match(/^\/api\/chat\/c\/(\d+)\/(send|rename|pin|remove|cancel|read)$/);
       if (cc) {
@@ -895,6 +1095,23 @@ function openProject(
         changed();
         return send(200, { agent: text(body.agent), model: bus.agentModel(text(body.agent)) });
       }
+      if (path === '/api/supervisor') {
+        if (typeof body.on === 'boolean') bus.setSupervisor(body.on);
+        changed();
+        return send(200, { on: bus.supervisorOn() });
+      }
+      if (path === '/api/supervisor/run') {
+        const round = await supervisor.round();
+        changed();
+        return send(200, { round, on: bus.supervisorOn() });
+      }
+      if (path === '/api/unblocker') {
+        const who = text(body.who) as Unblocker;
+        if (!UNBLOCKERS.includes(who)) throw new BusError(`quién desbloquea: ${UNBLOCKERS.join(' o ')}`);
+        bus.setUnblocker(who);
+        changed();
+        return send(200, { unblocker: bus.unblocker() });
+      }
       if (path === '/api/decisions') {
         const mode = text(body.mode) as DecisionMode;
         if (!DECISION_MODES.includes(mode)) throw new BusError('modo de decisión desconocido');
@@ -939,6 +1156,51 @@ function openProject(
         changed();
         tick();
         return send(200, loop);
+      }
+      if (path === '/api/plugins/instagram') {
+        setPlugin(project.configPath, 'instagram', body.on ? { agents: body.agents } : null);
+        // The file is reloaded by its watch; meanwhile, as it now is.
+        config.plugins = loadConfig(project.configPath).plugins;
+        changed();
+        return send(200, instagram.view());
+      }
+      if (path === '/api/instagram/connect') return send(200, await instagram.connect(text(body.token)));
+      if (path === '/api/instagram/disconnect') return instagram.disconnect(), send(200, instagram.view());
+      if (path === '/api/instagram/storage') {
+        writeStorage(body.remove ? null : { uploadUrl: body.uploadUrl, expiresAt: body.expiresAt });
+        changed();
+        return send(200, instagram.view());
+      }
+      const iga = path.match(/^\/api\/instagram\/(\d+)\/(approve|reject|retry)$/);
+      if (iga) {
+        const id = Number(iga[1]);
+        if (iga[2] === 'approve') instagram.approve(id);
+        else if (iga[2] === 'reject') instagram.reject(id, text(body.reason));
+        else instagram.retry(id);
+        return send(200, instagram.detail(id));
+      }
+      if (path === '/api/links') {
+        bus.setLink(body, HUMAN);
+        changed();
+        return send(200, bus.links());
+      }
+      const li = path.match(/^\/api\/links\/([a-z0-9-]+)\/image$/);
+      if (li) {
+        bus.setLinkImage(li[1], body.remove ? null : Buffer.from(text(body.data), 'base64'));
+        changed();
+        return send(200, bus.links());
+      }
+      const lk = path.match(/^\/api\/links\/([a-z0-9-]+)\/remove$/);
+      if (lk) {
+        bus.removeLink(lk[1]);
+        changed();
+        return send(200, bus.links());
+      }
+      const art = path.match(/^\/api\/artifacts\/([a-z0-9-]+)\/remove$/);
+      if (art) {
+        bus.removeArtifact(art[1]);
+        changed();
+        return send(200, bus.artifacts());
       }
       const bt = path.match(/^\/api\/buttons\/([a-z][a-z0-9-]*)\/(run|approve|remove)$/);
       if (bt) {
@@ -1085,18 +1347,29 @@ function openProject(
     overview: () => overview(),
     /** Its token usage, for the Uso de la IA of every project (/api/usage at the root). */
     usageRows: () => bus.usageStore.rows(),
+    /** Its machines (assigned from Foreman's) and their state, for the root's Máquinas. */
+    machineViews: () => machines.views().map((m) => ({ id: m.id, mode: m.mode, operator: m.id, state: m.session.state })),
+    /** Foreman's machines changed (their connection): its sessions pick it up. */
+    refreshMachines: () => (machines.refresh(), changed()),
     quota: () => bus.quota(),
+    /** The freshest plan usage, from any project: the same subscription for all. */
+    adoptQuota: (q: NonNullable<ReturnType<Bus['quota']>>) => {
+      if (bus.adoptQuota(q)) changed();
+    },
     summary: (): ProjectSummary => ({
       id: project.id,
       name: project.name,
       waiting: bus.tickets({ status: 'waiting', archived: false }).length,
       tasks: bus.taskCounts().open,
       running: dispatcher.runningRuns().length + chat.running().length + advisors.running().length + actions.running(),
+      // Its machines (assigned from Foreman's): its mark in the side bar is the network sign.
+      machines: machines.store.list().length,
     }),
     start() {
       if (!opts.dispatch) return;
       machines.autoconnect();
       dispatcher.start();
+      supervisor.start();
       // What a restart cut: tickets resume (recoverOrphanRuns, in start), and so do answers.
       chat.resume();
       advisors.resume();
@@ -1105,7 +1378,7 @@ function openProject(
     busy: () => dispatcher.runningRuns().length + chat.running().length + advisors.running().length + machines.busy() + actions.running(),
     /** Foreman is about to restart: nothing new starts. Released: what was held goes on. */
     hold(on: boolean) {
-      dispatcher.hold = chat.hold = advisors.hold = actions.hold = on;
+      dispatcher.hold = chat.hold = advisors.hold = actions.hold = supervisor.hold = on;
       if (!on) {
         chat.poke();
         advisors.resume();
@@ -1114,8 +1387,15 @@ function openProject(
       changed();
     },
     changed: () => changed(),
+    /** Opens a conversation in its Chat (a project just created from a template starts with one). */
+    startChat: (body: string, title?: string) => (chat.agent() ? chat.start(body, title).id : null),
+    /** Its seat in the Council: its board, to write in its Chat, and its Chat, to wake it. */
+    seat: (): CouncilSeat => ({ id: project.id, name: project.name, bus, config, chatAgent: () => chat.agent()?.id ?? null, poke: () => chat.poke() }),
+    /** Haiku, with this project's claude, picks who a Council topic may concern. */
+    ask: (prompt: string) => askClaude(bus, config, prompt, { purpose: 'Consejo', timeoutMs: 90_000 }),
     stop() {
       dispatcher.stop();
+      supervisor.stop();
       chat.stop();
       advisors.stop();
       actions.stop();
@@ -1141,13 +1421,30 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
   const supervised = process.env.FOREMAN_SUPERVISED === '1';
   let pendingRestart = false;
   const restartInfo = (): RestartInfo => ({ pending: pendingRestart, waiting: pendingRestart ? open.reduce((n, p) => n + p.busy(), 0) : 0, supervised, boot });
+  // El Consejo: the orchestrators of every project, talking (council.ts). Its file is shared with
+  // the Chats' MCP servers; this pumps it.
+  const council = new Council(
+    new CouncilStore(),
+    () => open.map((p) => p.seat()),
+    async (t, candidates, author) => {
+      const p = open.find((x) => x.id === author) ?? open[0];
+      return p ? parseTriage(await p.ask(triagePrompt(t, candidates, author === HUMAN ? 'la persona' : (open.find((x) => x.id === author)?.name ?? author)))) : null;
+    },
+    () => open.forEach((p) => p.touch()),
+  );
+  let councilWaiting = 0;
+  setInterval(() => {
+    council.pump();
+    councilWaiting = council.store.waiting();
+  }, 2000).unref();
   const add = (project: Project) => {
     const p = openProject(
       project,
-      { mcpCommand: project.mcpCommand, dispatch: opts.dispatch, restart: restartInfo, renamed: () => (open.forEach((o) => o.touch()), setupVersion++) },
+      { mcpCommand: project.mcpCommand, dispatch: opts.dispatch, restart: restartInfo, renamed: () => (open.forEach((o) => o.touch()), setupVersion++, council.sync()), councilWaiting: () => councilWaiting },
       summaries,
     );
     open.push(p);
+    council.sync();
     if (listening) {
       console.log(`foreman: ${p.name} en http://localhost:${port}/p/${p.id}/`);
       if (opts.dispatch) p.start();
@@ -1155,6 +1452,11 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
     return p;
   };
   projects.forEach(add);
+  // Plan usage is one for all projects: the freshest any of them saw goes to the rest.
+  setInterval(() => {
+    const fresh = open.map((p) => p.quota()).filter((q): q is NonNullable<typeof q> => !!q).sort((a, b) => b.at.localeCompare(a.at))[0];
+    if (fresh) for (const p of open) p.adoptQuota(fresh);
+  }, 2000).unref();
   const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
 
   // «Nuevo proyecto»: its conversation, and the live updates of its page.
@@ -1182,6 +1484,7 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
   const handleSetup = async (req: IncomingMessage, res: ServerResponse, path: string, send: Send) => {
     if (req.method === 'GET') {
       if (path === '/api/state') return send(200, { setup: setup.view(), projects: summaries() });
+      if (path === '/api/templates') return send(200, listTemplates());
       if (path === '/api/events') {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
         res.write('retry: 2000\n\n');
@@ -1199,6 +1502,27 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
     if (path === '/api/message') return setup.send(text(body.body)), send(201, setup.view());
     if (path === '/api/cancel') return setup.cancel(), send(202, { cancelling: true });
     if (path === '/api/reset') return setup.reset(), send(200, setup.view());
+    // Templates (specs/plantillas.md): what would be created, and creating it.
+    if (path === '/api/template/plan') {
+      const plan = planTemplate(text(body.template), folderPath(text(body.folder)), body.answers ?? {});
+      return send(200, { folder: plan.folder, name: plan.config.name, files: plan.files.map(({ path, exists }) => ({ path, exists })) });
+    }
+    if (path === '/api/template/create') {
+      const id = text(body.template);
+      const plan = planTemplate(id, folderPath(text(body.folder)), body.answers ?? {});
+      const { configPath } = writeTemplate(id, plan);
+      let p: ReturnType<typeof openNew>;
+      try {
+        p = openNew(configPath, addProject(configPath));
+      } catch (e) {
+        throw new BusError(`está creado, pero no he podido abrirlo: ${(e as Error).message}. Reinicia serve.`);
+      }
+      // Its tools' dependencies, in the background; the planner is told where the log is.
+      void installTemplate(id, plan.folder).then((ok) => console.log(`foreman: ${p.name}: dependencias de la plantilla ${ok ? 'instaladas' : 'sin instalar (mira su registro)'}`));
+      const first = templateChat(id, plan.vars);
+      const conversation = first ? p.startChat(first.body, first.title) : null;
+      return send(201, { id: p.id, conversation });
+    }
     if (path === '/api/create' || path === '/api/register') {
       const { configPath, id } = path === '/api/create' ? setup.create() : setup.register(text(body.folder));
       try {
@@ -1284,6 +1608,58 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
     return send(404, { error: 'no encontrado' });
   };
 
+  const councilView = () => {
+    const s = council.store;
+    return {
+      mode: s.mode(),
+      waiting: s.waiting(),
+      projects: s.projects().map((p) => ({ id: p.id, name: p.name })),
+      topics: s.topics(60),
+      groups: s.groups(60).map((g) => ({ ...g, last: s.messages(g.id).slice(-1)[0] ?? null })),
+      brains: (brains()?.list() ?? []).map((b) => ({ id: b.id, name: b.name })),
+      version: council.version,
+    };
+  };
+  const handleCouncil = async (req: IncomingMessage, path: string, send: Send) => {
+    const s = council.store;
+    const parts = path.split('/').slice(3); // after /api/council
+    if (req.method === 'GET') {
+      if (!parts.length) return send(200, councilView());
+      if (parts[0] === 'groups' && parts[1]) {
+        const g = s.group(Number(parts[1]));
+        return send(200, { group: g, topic: s.topic(g.topicId), messages: s.messages(g.id) });
+      }
+      return send(404, { error: 'no encontrado' });
+    }
+    if (req.method !== 'POST') return send(405, { error: 'método no permitido' });
+    if (!fromPanel(req)) return send(403, { error: 'falta la cabecera X-Foreman' });
+    const body = await readJson(req);
+    const done = (status: number, out: unknown) => (council.version++, council.pump(), send(status, out));
+    if (parts[0] === 'mode') return done(200, { mode: s.setMode(text(body.mode)) });
+    if (parts[0] === 'topics' && !parts[1]) return done(201, s.ask({ author: HUMAN, title: body.title, body: body.body }));
+    if (parts[0] === 'topics' && parts[1] && (parts[2] === 'approve' || parts[2] === 'reject')) return done(200, s.decide(Number(parts[1]), parts[2] === 'approve'));
+    if (parts[0] === 'groups' && parts[1]) {
+      const id = Number(parts[1]);
+      const act = parts[2];
+      if (act === 'say') s.say({ groupId: id, author: HUMAN, body: body.body });
+      else if (act === 'extend') s.extend(id);
+      else if (act === 'close') s.closeGroup({ groupId: id, by: HUMAN, minutes: body.minutes });
+      else if (act === 'invite') s.invite({ groupId: id, by: HUMAN, project: text(body.project), why: body.why });
+      else if (act === 'brain') {
+        const store = brains();
+        if (!store) throw new BusError('no hay cerebros todavía');
+        const b = store.get(text(body.brain));
+        const doc = s.minutesDocument(id);
+        store.addDocument(b.id, { name: doc.name, data: Buffer.from(doc.text) });
+        brainVersion++;
+        pumpBrains();
+      } else return send(404, { error: 'no encontrado' });
+      const g = s.group(id);
+      return done(200, { group: g, topic: s.topic(g.topicId), messages: s.messages(g.id) });
+    }
+    return send(404, { error: 'no encontrado' });
+  };
+
   // The tab's icon: the logo of the top bar (panel/favicon.svg), and pictures of it for what can't read SVG.
   const ICONS: Record<string, string> = { '/favicon.svg': 'image/svg+xml', '/favicon.ico': 'image/x-icon', '/apple-touch-icon.png': 'image/png' };
   const server = createServer(async (req, res) => {
@@ -1329,7 +1705,7 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
         const sum = summarize(all, prices, days);
         const projects = per.map((p) => {
           const s = summarize(p.rows, prices, days);
-          return { id: p.id, name: p.name, totals: s.totals, tokens: s.tokens.calls ? s.tokens : null, days: Object.fromEntries(s.days.map((d) => [d.date, d.usd])) };
+          return { id: p.id, name: p.name, totals: s.totals, tokens: s.tokens.calls ? s.tokens : null, days: Object.fromEntries(s.days.map((d) => [d.date, d.usd])), dayTokens: Object.fromEntries(s.days.map((d) => [d.date, d.tokens])) };
         });
         return send(200, { ...sum, projects, prices });
       }
@@ -1350,9 +1726,40 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
         return send(200, {
           projects: open.map((p) => p.overview()),
           brains: (brains()?.list() ?? []).map((b) => ({ id: b.id, name: b.name, sources: b.sources, ready: b.ready, held: b.held, mounts: open.filter((p) => b.mounts.includes(resolve(p.root))).map((p) => p.id) })),
-          quota: open.map((p) => p.quota()).filter(Boolean).sort((a, b) => b!.at.localeCompare(a!.at))[0] ?? null });
+          quota: open.map((p) => p.quota()).filter(Boolean).sort((a, b) => b!.at.localeCompare(a!.at))[0] ?? null,
+          council: { waiting: councilWaiting } });
+      // El Consejo: every project's orchestrators, talking.
+      if (!scoped && path.startsWith('/api/council')) return await handleCouncil(req, path, send);
       // Brains (Cerebros): global, mounted on projects.
       if (!scoped && path.startsWith('/api/brains')) return await handleBrains(req, path, send);
+      // Machines (specs/maquinas-globales.md): Foreman's, with the projects that have each.
+      if (!scoped && path.startsWith('/api/machines')) {
+        const g = GlobalMachines.open();
+        const view = () =>
+          (g?.list() ?? []).map((c) => ({
+            ...c,
+            projects: open.flatMap((p) => p.machineViews().filter((m) => m.id === c.id).map((m) => ({ id: p.id, name: p.name, mode: m.mode, state: m.state }))),
+          }));
+        if (req.method === 'GET' && path === '/api/machines') return send(200, view());
+        if (req.method === 'POST') {
+          if (!fromPanel(req)) return send(403, { error: 'falta la cabecera X-Foreman' });
+          const body = await readJson(req);
+          const gm = path.match(/^\/api\/machines\/([a-z0-9-]+)(\/remove)?$/);
+          if (!gm || !g?.get(gm[1])) return send(404, { error: 'no existe esa máquina' });
+          const users = view().find((c) => c.id === gm[1])!.projects;
+          if (gm[2]) {
+            if (users.length) return send(409, { error: `la usa${users.length === 1 ? '' : 'n'} ${users.map((u) => u.name).join(', ')}: quítala antes de ${users.length === 1 ? 'ese proyecto' : 'esos proyectos'}` });
+            g.remove(gm[1]);
+            return send(200, view());
+          }
+          const c = g.get(gm[1])!;
+          // Checked as when it was created; what isn't sent stays as it is.
+          const next = checkConn({ name: body.name ?? c.name, color: body.color ?? c.color, host: body.host ?? c.host, user: body.user ?? c.user ?? '', tmux: body.tmux ?? c.tmux });
+          g.update(gm[1], next);
+          open.forEach((p) => p.refreshMachines());
+          return send(200, view());
+        }
+      }
       // Restart Foreman: once what runs finishes («drain»), right now («now»), or not after all («cancel»).
       if (req.method === 'POST' && path === '/api/restart') {
         if (!fromPanel(req)) return send(403, { error: 'falta la cabecera X-Foreman' });

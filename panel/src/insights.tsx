@@ -52,6 +52,11 @@ export function whyStopped(t: Ticket, state: State): Reason | null {
   if (t.awaiting === 'machine' && t.status === 'doing' && !t.wake) return { tone: 'run', text: 'Ejecutando en su máquina el comando que aprobaste: sigue cuando acabe' };
   if (t.awaiting === 'task' && t.status === 'doing' && !t.wake) return { tone: 'you', text: 'Espera a que hagas una tarea suya: la tienes en Mis tareas' };
   if (t.awaiting === 'requester') return { tone: 'wait', text: `Espera a que ${name(t.from)} responda una pregunta` };
+  // Working in parallel: waiting only for another ticket's specification, or its answer.
+  if (t.specWait?.length || t.awaiting === 'spec') {
+    const of = t.specWait?.length ? t.specWait : (state.specAsked?.[t.id] ?? []);
+    return { tone: 'wait', text: of.length ? `Esperando especificación de ${of.map((id) => `#${id}`).join(', ')}` : 'Esperando una especificación' };
+  }
   if (t.waitFor?.length) {
     const list = t.waitFor
       .map((id) => {

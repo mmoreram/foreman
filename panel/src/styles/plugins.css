@@ -1,0 +1,61 @@
+/* Plugins (panel/src/plugins.tsx): Configuración → Plugins and an Instagram post to approve. */
+.plugin { display: grid; gap: 12px; margin-top: 14px; padding: 16px; border: 1px solid var(--line); border-radius: var(--r-l); background: var(--panel); }
+.plugin-head { display: flex; align-items: center; gap: 10px; }
+.plugin-head h3 { margin: 0; font: 600 17px var(--disp); }
+.plugin-on { font: 600 11px var(--data); letter-spacing: 0.06em; text-transform: uppercase; color: var(--faint); border: 1px solid var(--line2); border-radius: 99px; padding: 2px 8px; }
+.plugin-on.yes { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, var(--line)); }
+.plugin-block { display: grid; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+.plugin-block h4 { margin: 0; font-size: 14px; }
+.plugin-block label { display: grid; gap: 4px; font-size: 13px; color: var(--soft); }
+.plugin-agents { display: flex; flex-wrap: wrap; gap: 6px 14px; border: 0; padding: 0; margin: 0; }
+.plugin-agents legend { font-size: 13px; color: var(--soft); margin-bottom: 4px; padding: 0; }
+.plugin-agents label.check { display: flex; align-items: center; gap: 6px; }
+.plugin-form { display: grid; gap: 8px; }
+.plugin-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.plugin-posts { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.plugin-posts li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.plugin-posts li .meta { margin-left: auto; }
+
+.ig-status { font: 600 11px var(--data); letter-spacing: 0.04em; text-transform: uppercase; color: var(--soft); }
+.ig-status.pending { color: var(--you); }
+.ig-status.approved, .ig-status.publishing { color: var(--acc); }
+.ig-status.published { color: var(--ok); }
+.ig-status.failed, .ig-status.rejected { color: var(--bad); }
+
+.ig-review { display: grid; gap: 12px; }
+.ig-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 13px; color: var(--soft); }
+.ig-when { margin: 0; }
+.ig-note { margin: 0; padding: 8px 10px; border-radius: var(--r-s); background: color-mix(in srgb, var(--wait) 10%, var(--panel)); border: 1px solid color-mix(in srgb, var(--wait) 45%, var(--line)); font-size: 14px; }
+.ig-post { display: grid; gap: 10px; max-width: 440px; }
+.ig-frame { position: relative; aspect-ratio: 4 / 5; border-radius: var(--r-m); overflow: hidden; background: var(--bg2); border: 1px solid var(--line); }
+.ig-frame img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ig-prev, .ig-next { position: absolute; top: 50%; transform: translateY(-50%); width: 32px; height: 32px; border-radius: 50%; border: 0; padding: 0; background: rgb(255 255 255 / 0.85); color: #111; font-size: 20px; line-height: 1; cursor: pointer; }
+.ig-prev { left: 8px; }
+.ig-next { right: 8px; }
+.ig-prev:disabled, .ig-next:disabled { opacity: 0; pointer-events: none; }
+.ig-dots { position: absolute; bottom: 8px; left: 0; right: 0; display: flex; justify-content: center; gap: 5px; }
+.ig-dots button { width: 7px; height: 7px; padding: 0; border: 0; border-radius: 50%; background: rgb(255 255 255 / 0.5); cursor: pointer; }
+.ig-dots button.on { background: #fff; }
+.ig-caption { white-space: pre-wrap; font-size: 14px; line-height: 1.5; }
+.ig-decide { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+.ig-decide form { display: grid; gap: 8px; }
+.ig-decide label { display: grid; gap: 4px; font-size: 13px; color: var(--soft); }
+.ig-review .error ul { margin: 4px 0 0; padding-left: 18px; }
+
+/* The list in Configuración → Plugins: one row per plugin, which opens its configuration. */
+.plugin-list { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 8px; }
+.plugin-row { width: 100%; display: grid; gap: 4px; text-align: left; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-m); background: var(--panel); color: var(--ink); font: inherit; cursor: pointer; white-space: normal; }
+.plugin-row:hover { border-color: var(--acc); }
+.plugin-row-head { display: flex; align-items: center; gap: 10px; }
+.plugin-row-head strong { font: 600 15px var(--disp); }
+.plugin-row-state { font-size: 13px; color: var(--soft); }
+.side-panel .plugin { margin-top: 0; border: 0; padding: 0; background: none; }
+
+/* How to get the token, unfolded in the same panel. */
+.plugin-help { border: 1px solid var(--line); border-radius: var(--r-m); background: var(--panel2); padding: 8px 12px; font-size: 14px; line-height: 1.5; }
+.plugin-help summary { cursor: pointer; color: var(--acc); font-weight: 600; }
+.plugin-help[open] summary { margin-bottom: 8px; }
+.plugin-help ol, .plugin-help ul { margin: 0 0 10px; padding-left: 20px; display: grid; gap: 6px; }
+.plugin-help code { overflow-wrap: anywhere; font-size: 12.5px; }
+.plugin-help h5 { margin: 12px 0 6px; font-size: 13px; }
+.plugin-help p { margin: 0 0 8px; }

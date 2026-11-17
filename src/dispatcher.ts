@@ -9,6 +9,7 @@ import { LOOP_CHECK_MS } from './loop.ts';
 import { SUBAGENT_STEP, subagentArgs } from './subagents.ts';
 import { brainsNote } from './brains.ts';
 import { lanNote } from './lan.ts';
+import { instagramNote } from './instagram.ts';
 import { UsageMeter } from './usage.ts';
 import { machinesNote, MachineStore, OPERATOR_BANS, OPERATOR_TOOLS, operatorProtocol, readSecret, sshBans } from './machines.ts';
 
@@ -56,6 +57,8 @@ Eres parte de Foreman Crew y trabajas sin supervisión dentro de un sistema de t
 
 ${todoRule(config)}
 
+Artifacts: si publicas un artifact (una página en claude.ai, un informe, un diseño, un panel) que sirve al proyecto, apúntalo con add_artifact, con una descripción de qué es y para qué sirve: la persona lo ve en la barra lateral del panel. Si uno deja de valer (otro lo sustituye, era de algo que se descartó), quítalo con remove_artifact. Mira list_artifacts antes de publicar otro sobre lo mismo.
+
 Botones del panel (solo ${planners}): si la persona pide un botón en la barra de arriba para hacer algo en su máquina con un clic (recargar el servidor local, regenerar algo, limpiar una caché), ponlo con set_button, después de mirar list_buttons; no funciona hasta que ella lo aprueba viendo el comando exacto. Cómo tiene que ser el comando, en ${CONTRACT} (*Botones del panel*).
 
 Reglas:
@@ -65,6 +68,7 @@ Reglas:
    - ask_requester: necesitas aclarar algo con el agente que te lo pidió.
    - create_ticket: necesitas trabajo de otro agente. Te despertarán en este ticket con su resultado.
    - wait_for: no puedes seguir hasta que se cierren otros tickets que ya están en el tablero. Te despertarán en este ticket cuando se cierren todos, con sus resultados. No le pidas a la persona ni a nadie que te avise: espera con esto.
+   - ask_spec: para seguir te falta algo concreto de otro ticket del tablero (un nombre, una ruta, un formato, una decisión), no su trabajo terminado. Mira antes su especificación con get_ticket. Te contestará su agente o una copia de su conversación, sin esperar a que acabe; te despertarán en este ticket con la respuesta.
    - check_back: dejaste algo en marcha fuera de tu ejecución (un import, un build, una descarga) y tienes que mirarlo antes de seguir. Te despertarán en este ticket pasados los minutos que digas; si aún no ha terminado, vuelve a llamarlo. Nada de «me avisarán cuando acabe»: nadie te avisa si no usas esto.
    - task_for_human (blocking true): necesitas que la persona haga algo que solo puede hacer ella (iniciar sesión, pagar, crear una clave, ejecutar algo en su máquina). Escríbela clara, con los comandos exactos. Si al terminar tiene que darte varios datos, ponle «form». Te despertarán en este ticket cuando la cierre. Si no necesitas esperarla, pon blocking false y sigue.
    Si terminas sin hacer nada de esto, el ticket vuelve al humano como bloqueado.
@@ -72,6 +76,8 @@ Reglas:
 3. Solo abres tickets para dependencias del ticket en el que trabajas: create_ticket crea un subticket del tuyo. Nada de tareas nuevas por iniciativa propia; si ves algo que habría que hacer, menciónalo en tu cierre (pending) y lo decidirán la persona y ${planners}.
    Lo que sea de otro rol, pídeselo con create_ticket al agente que corresponde. Para saber de quién es un fichero, usa who_owns; para lo demás, las descripciones de list_agents. El otro agente no ve tu conversación: pon todo el contexto en el ticket.
    Si el ticket que te ha llegado no es de tu rol, no lo hagas: pásalo con reassign al agente correcto.
+   Trabajo en paralelo: cuando un ticket depende de otro, decide si necesita su resultado (after: no empieza hasta que el otro se cierre) o solo su especificación (needs_spec: empieza en cuanto el otro publique qué va a hacer y cómo, y trabajan a la vez). Si lo que necesita son nombres, rutas, formatos, endpoints, textos o decisiones, es needs_spec; si necesita que el código o los datos del otro existan y funcionen, o los dos tocan los mismos ficheros, es after.
+   Tu especificación: si otro ticket la espera o te pregunta algo (te llega en tu ticket), publícala con publish_spec o contesta con answer_spec antes de nada, y después sigue con lo tuyo; no hace falta que termines tu turno. Si una copia de tu conversación lo hizo por ti mientras trabajabas, respétalo, o cámbialo con publish_spec explicando qué cambia.
 4. ${DECISION_RULE[mode]} Para que apruebe algo que se ve (una imagen, un diseño, un post), adjúntalo con «images» y da las opciones con «options».
 5. Otros agentes trabajan en el mismo repositorio. Toca solo lo que el ticket necesita.
 6. La memoria del proyecto puede estar escrita desde el punto de vista de otro agente. Tu rol es el que se describe aquí.
@@ -127,7 +133,7 @@ function systemPrompt(config: Config, agent: AgentConfig, ticket: Ticket, mode: 
   return `# Tu rol: ${agent.name} (agente «${agent.id}»)
 
 ${agent.prompt}
-${protocol(config, mode)}${operator}${agent.browser ? browserNote(config) : ''}${agent.lan ? lanNote((t) => `mcp__${config.mcpName}__${t}`) : ''}${brainsNote(config)}${bus?.lessonsNote() ?? ''}${ticket.deploy ? deployProtocol(ticket.deploy.target, config.deployFixAgent) : ''}
+${protocol(config, mode)}${operator}${agent.browser ? browserNote(config) : ''}${agent.lan ? lanNote((t) => `mcp__${config.mcpName}__${t}`) : ''}${instagramNote(config, agent.id)}${brainsNote(config)}${bus?.lessonsNote() ?? ''}${ticket.deploy ? deployProtocol(ticket.deploy.target, config.deployFixAgent) : ''}
 Ahora trabajas en el ticket #${ticket.id}.`;
 }
 
@@ -155,7 +161,8 @@ export function runTools(config: Config, agent: AgentConfig, mcpTools: string[],
 export function mcpSetup(config: Config, agent: AgentConfig, mcpCommand: string[], identity: Record<string, string>) {
   // An operator gets Foreman's server only.
   const extra = agent.machine ? {} : agentMcpServers(config, agent);
-  const mcpServers = { [config.mcpName]: { command: mcpCommand[0], args: mcpCommand.slice(1), env: identity }, ...extra };
+  // FOREMAN_SPECS: this serve knows how to work in parallel on specifications (specs/especificaciones.md); one from before doesn't, and its agents don't get those tools.
+  const mcpServers = { [config.mcpName]: { command: mcpCommand[0], args: mcpCommand.slice(1), env: { ...identity, FOREMAN_SPECS: '1' } }, ...extra };
   return { mcpConfig: JSON.stringify({ mcpServers }), tools: Object.keys(mcpServers).map((name) => `mcp__${name}__*`) };
 }
 
@@ -177,6 +184,20 @@ export const LOGIN_HELP =
 
 /** A failed run's reason, in words the person can act on when Claude Code isn't logged in. */
 export const runError = (text: string) => (NOT_LOGGED_IN.test(text) ? `${LOGIN_HELP} (${text.trim().slice(0, 200)})` : text);
+
+/** Claude Code's words when it, or an MCP server, couldn't authenticate: often gone a while later. */
+const AUTH_FAILED =
+  /failed to authenticate|authentication[_ ]error|oauth token (has )?expired|token (has )?expired|invalid (api key|bearer token|x-api-key)|\b401\b|unauthori[sz]ed|not logged in|please run \/login|needs[- ]auth/i;
+
+/**
+ * Whether a failed run failed for lack of authentication (Claude Code's account or an MCP
+ * server's), from its result event, what it printed on stderr and the MCP servers it started.
+ */
+export function authFailure(out: any, stderr: string, mcpNeedsAuth = false): boolean {
+  if (mcpNeedsAuth) return true;
+  if (out?.api_error_status === 401) return true;
+  return AUTH_FAILED.test(`${typeof out?.result === 'string' ? out.result : ''}\n${stderr.slice(-4000)}`);
+}
 
 /**
  * Whether Claude Code has an account to run with, from «claude auth status». Null when it can't
@@ -525,6 +546,50 @@ export function askClaude(bus: Bus, config: Config, prompt: string, opts: { mode
   });
 }
 
+/**
+ * A read-only copy of an agent's conversation on a ticket (specs/especificaciones.md): resumes its
+ * session as a new one (--fork-session, the original goes on untouched, even mid-run), with only
+ * Read, Glob and Grep, to publish its specification or answer another ticket's question while the
+ * agent keeps working. Gives back its last message, or null.
+ */
+export function forkClaude(bus: Bus, config: Config, input: { agent: AgentConfig; ticketId: number; sessionId: string; prompt: string; purpose: string; timeoutMs?: number }): Promise<string | null> {
+  return new Promise((resolve) => {
+    const read = ['Read', 'Glob', 'Grep'];
+    const child = spawn(
+      config.claudeBin,
+      [
+        '-p', '--output-format', 'stream-json', '--verbose',
+        '--resume', input.sessionId, '--fork-session', '--no-session-persistence',
+        '--model', bus.agentModel(input.agent.id), '--max-turns', '20',
+        '--tools', ...read, '--allowedTools', ...read, '--strict-mcp-config', '--permission-mode', 'default',
+      ],
+      { cwd: input.agent.cwd, env: { ...process.env, ...runEnv(config), FOREMAN_FORK: String(input.ticketId) }, stdio: ['pipe', 'pipe', 'ignore'] },
+    );
+    child.stdin!.on('error', () => {});
+    child.stdin!.end(input.prompt);
+    let pending = '';
+    let answer: string | null = null;
+    const meter = new UsageMeter();
+    bus.tapMeter(meter, { source: 'ask', agent: input.agent.id, where: input.purpose, href: `#/board/t/${input.ticketId}`, steps: false }, describeTool);
+    child.stdout!.on('data', (d: Buffer) => {
+      pending += d;
+      const lines = pending.split('\n');
+      pending = lines.pop()!;
+      for (const line of lines) {
+        try {
+          const event = JSON.parse(line);
+          meter.feed(event);
+          if (event.type === 'rate_limit_event') bus.setQuota(event.rate_limit_info);
+          if (event.type === 'result' && !event.is_error && typeof event.result === 'string') answer = event.result.trim() || null;
+        } catch {}
+      }
+    });
+    const timer = setTimeout(() => child.kill('SIGTERM'), input.timeoutMs ?? 5 * 60_000);
+    child.on('error', () => (clearTimeout(timer), resolve(null)));
+    child.on('close', () => (clearTimeout(timer), bus.recordUsage({ source: 'ask', agent: input.agent.id, ticketId: input.ticketId, ref: input.purpose }, meter), resolve(answer)));
+  });
+}
+
 /** Asks for the plan usage with the smallest call there is. */
 export async function probeQuota(bus: Bus, config: Config): Promise<boolean> {
   return (await askClaude(bus, config, 'Responde solo: ok', { purpose: 'uso del plan' })) !== null;
@@ -657,6 +722,13 @@ export function describeTool(name: string, input: any): string {
     const verb: Record<string, string> = { lan_networks: 'qué redes ve', lan_scan: 'busca aparatos', lan_ping: 'ping', lan_ports: 'puertos', lan_resolve: 'resuelve', lan_http: 'mira la web de' };
     const what = i.host ?? i.network ?? i.name ?? i.url ?? '';
     return `Red local · ${verb[bus[1]] ?? bus[1]}${what ? ` ${clip(String(what), 80)}` : ''}${Array.isArray(i.ports) ? `: ${i.ports.join(', ')}` : ''}`;
+  }
+  // El Consejo (council.ts): what it said to the other projects.
+  if (bus && bus[1].startsWith('council_')) {
+    const verb: Record<string, string> = { council_ask: 'plantea', council_reply: 'contesta', council_say: 'dice', council_invite: 'invita a', council_leave: 'sale del grupo', council_close: 'cierra el grupo', council_status: 'mira lo suyo' };
+    const answer: Record<string, string> = { interest: 'le interesa', contribute: 'aporta', pass: 'pasa' };
+    const what = bus[1] === 'council_reply' ? `T${i.topic_id}: ${answer[i.answer] ?? i.answer}` : (i.title ?? i.project ?? i.body ?? (i.group_id ? `G${i.group_id}` : ''));
+    return `Consejo · ${verb[bus[1]] ?? bus[1]}${what ? ` ${clip(String(what), 80)}` : ''}`;
   }
   if (bus) {
     const what = i.title ?? i.question ?? i.summary ?? i.body ?? i.reason ?? (i.paths ? i.paths.join(', ') : '');

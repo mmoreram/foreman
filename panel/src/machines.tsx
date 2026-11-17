@@ -1,7 +1,7 @@
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { ago, api, duration, PEOPLE, SidePanel, url, type Machine, type MachineCommand, type MachineMode, type MachineView, type State } from './shared.tsx';
+import { ago, api, duration, PEOPLE, SidePanel, url, type Machine, type MachineCommand, type MachineConn, type MachineMode, type MachineView, type State } from './shared.tsx';
 
 /** Operators' machines: the console (live, and to type in), the list, and the card in Configuración. */
 
@@ -536,7 +536,11 @@ Es la VPS de producción de la web (Ubuntu 24.04). Corre nginx, la app en Node c
  * advisors may see, and how Foreman gets in (Acceso). The one place where a machine is configured,
  * opened from Configuración and from its console.
  */
-export function MachineEditor(props: { state: State; id: string | null; close: () => void }) {
+/**
+ * A machine in this project: a new one (Foreman's, assigned here), one of Foreman's to assign
+ * (`assign`: only what is the project's), or one it has (`id`).
+ */
+export function MachineEditor(props: { state: State; id: string | null; assign?: MachineConn | null; close: () => void }) {
   const machines = props.state.machines ?? [];
   const [editing, setEditing] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
@@ -544,8 +548,9 @@ export function MachineEditor(props: { state: State; id: string | null; close: (
   useEffect(() => {
     setError('');
     if (!props.id) {
-      const color = COLORS.find((c) => !machines.some((m) => m.color === c)) ?? COLORS[0];
-      return setEditing({ name: '', host: '', user: '', role: '', model: 'sonnet', mode: 'ask', color, tmux: true, autostart: true, advisorsLook: false, catalog: { services: '', logs: '', containers: '' }, readOnly: '' });
+      const a = props.assign;
+      const color = a?.color ?? COLORS.find((c) => !machines.some((m) => m.color === c)) ?? COLORS[0];
+      return setEditing({ name: a?.name ?? '', host: a?.host ?? '', user: a?.user ?? '', role: '', model: 'sonnet', mode: 'ask', color, tmux: a?.tmux ?? true, autostart: true, advisorsLook: false, catalog: { services: '', logs: '', containers: '' }, readOnly: '' });
     }
     api<Machine[]>('/api/machines').then(
       (list) => {
@@ -567,7 +572,7 @@ export function MachineEditor(props: { state: State; id: string | null; close: (
     setError('');
     try {
       const { catalog, ...rest } = editing;
-      const m = await api<Machine>('/api/machines', { ...rest, advisorCatalog: catalog });
+      const m = await api<Machine>('/api/machines', { ...rest, advisorCatalog: catalog, ...(props.assign ? { machine: props.assign.id } : {}) });
       const isNew = !editing.id;
       props.close();
       // A new one: straight to its console, connecting, so the first login (password, its key) happens there.
@@ -582,9 +587,16 @@ export function MachineEditor(props: { state: State; id: string | null; close: (
     }
   };
   const remove = async () => {
-    if (!editing?.id || !confirm(`¿Quitar la máquina «${editing.name}»? Se cierra su sesión y se borra su contraseña guardada. Sus tickets se quedan.`)) return;
+    if (
+      !editing?.id ||
+      !confirm(
+        `¿Quitar «${editing.name}» de este proyecto? Se cierra la sesión de tmux de este proyecto en la máquina (si había algo en marcha en su consola, se corta) y su operador sale del equipo. Sus tickets se quedan. La máquina sigue en Foreman, con su acceso, para otros proyectos.`,
+      )
+    )
+      return;
     try {
-      await api(`/api/machines/${editing.id}/remove`, {});
+      const r = await api<{ tmuxClosed: boolean | null }>(`/api/machines/${editing.id}/remove`, { closeTmux: true });
+      if (r.tmuxClosed === false) alert('No estaba conectada: su sesión de tmux de este proyecto sigue en la máquina. Puedes cerrarla a mano con «tmux kill-session».');
       props.close();
     } catch (e) {
       setError((e as Error).message);
@@ -593,11 +605,23 @@ export function MachineEditor(props: { state: State; id: string | null; close: (
   const set = (patch: Partial<Draft>) => setEditing((d) => (d ? { ...d, ...patch } : d));
   const view = props.id ? machines.find((x) => x.id === props.id) : null;
   return (
-    <SidePanel config title={props.id ? `Configurar ${editing?.name || view?.name || 'la máquina'}` : 'Nueva máquina'} close={props.close}>
+    <SidePanel config title={props.id ? `Configurar ${editing?.name || view?.name || 'la máquina'}` : props.assign ? `Asignar «${props.assign.name}»` : 'Nueva máquina'} close={props.close}>
       {!editing ? (
         <p class={error ? 'error' : 'meta'}>{error || 'Cargando…'}</p>
       ) : (
         <form class="advisor-form machine-form" onSubmit={(e) => (e.preventDefault(), save())}>
+          {props.assign ? (
+            <p class="machine-shared">
+              <strong>{props.assign.name}</strong> <code>{props.assign.user ? `${props.assign.user}@${props.assign.host}` : props.assign.host}</code>
+              <span class="meta">
+                Es una máquina de Foreman: su conexión y su acceso son los mismos para todos los proyectos. Aquí eliges lo de este proyecto: el papel de su operador, lo que puede hacer solo, su modelo y lo que pueden ver los consejeros. Tendrá su propia conexión y su propia sesión de tmux.
+              </span>
+            </p>
+          ) : (
+          <>
+          {view?.shared && (
+            <p class="meta machine-shared">La conexión (nombre, máquina, usuario, tmux y color) es de Foreman: si la cambias, cambia en todos los proyectos que la tienen. El papel, el modo, el modelo y lo demás son de este proyecto.</p>
+          )}
           <label>
             Nombre
             <input value={editing.name} maxLength={24} onInput={(e) => set({ name: e.currentTarget.value })} placeholder="VPS" />
@@ -616,6 +640,8 @@ export function MachineEditor(props: { state: State; id: string | null; close: (
               conectar (y ahí también puedes cambiar el usuario).
             </span>
           </div>
+          </>
+          )}
           <label>
             Papel
             <textarea rows={6} value={editing.role} onInput={(e) => set({ role: e.currentTarget.value })} placeholder={ROLE_HINT} />
@@ -640,12 +666,14 @@ export function MachineEditor(props: { state: State; id: string | null; close: (
               <option value="haiku">Haiku</option>
             </select>
           </label>
+          {!props.assign && (
           <label class="check">
             <input type="checkbox" checked={editing.tmux} onChange={(e) => set({ tmux: e.currentTarget.checked })} />
             <span>
               Trabajar dentro de tmux <span class="meta">(la sesión sobrevive a cortes y a reinicios de Foreman; si la máquina no lo tiene, la consola ofrece instalarlo)</span>
             </span>
           </label>
+          )}
           <label class="check">
             <input type="checkbox" checked={editing.autostart} onChange={(e) => set({ autostart: e.currentTarget.checked })} />
             <span>Conectar al arrancar Foreman</span>
@@ -686,12 +714,14 @@ export function MachineEditor(props: { state: State; id: string | null; close: (
               <span class="meta">Uno por línea: comandos que solo miran y que el operador puede ejecutar sin preguntar, además de los de siempre (ls, cat, tail, journalctl, systemctl status…).</span>
             </label>
           </details>
+          {!props.assign && (
           <div class="advisor-colors" role="radiogroup" aria-label="Color">
             <span class="meta">Color</span>
             {COLORS.map((c) => (
               <button type="button" key={c} role="radio" aria-checked={editing.color === c} aria-label={c} class={editing.color === c ? 'on' : ''} style={{ background: c }} onClick={() => set({ color: c })} />
             ))}
           </div>
+          )}
           {error && <p class="error">{error}</p>}
           <div class="actions">
             <button type="button" onClick={props.close} disabled={busy}>
@@ -699,11 +729,11 @@ export function MachineEditor(props: { state: State; id: string | null; close: (
             </button>
             {editing.id && (
               <button type="button" class="danger-link" onClick={remove} disabled={busy}>
-                Quitar la máquina
+                Quitar del proyecto
               </button>
             )}
             <button class="primary" type="submit" disabled={busy || !editing.name.trim() || !editing.host.trim() || !editing.role.trim()}>
-              {editing.id ? 'Guardar' : 'Añadir y conectar'}
+              {editing.id ? 'Guardar' : props.assign ? 'Asignar y conectar' : 'Añadir y conectar'}
             </button>
           </div>
         </form>
@@ -722,14 +752,21 @@ export function MachineEditor(props: { state: State; id: string | null; close: (
 export function MachinesSettings(props: { state: State }) {
   const machines = props.state.machines ?? [];
   const [editor, setEditor] = useState<string | null>(null);
+  // Foreman's machines this project doesn't have yet (specs/maquinas-globales.md).
+  const [available, setAvailable] = useState<MachineConn[]>([]);
+  const [assign, setAssign] = useState<MachineConn | null>(null);
+  useEffect(() => {
+    api<MachineConn[]>('/api/machines/available').then(setAvailable, () => setAvailable([]));
+  }, [machines.length, editor, assign]);
   return (
     <section class="settings-card">
       <h2>
         <ScreenIcon /> Máquinas
       </h2>
       <p class="meta">
-        Cada máquina tiene su operador: un agente del equipo que trabaja en ella por SSH y recibe encargos como tickets. Es el único que entra; los demás se
-        los piden a él. Foreman mantiene la sesión abierta y la puedes ver y usar en su consola. Como mucho 10.
+        Las máquinas son de Foreman y cada proyecto se asigna las que usa (todas, en la página de inicio de Foreman → Máquinas). En cada proyecto, la máquina tiene su
+        operador: un agente del equipo que trabaja en ella por SSH y recibe encargos como tickets. Es el único que entra; los demás se los piden a él. Cada proyecto
+        tiene su propia conexión y su propia sesión de tmux, y la puedes ver y usar en su consola. Como mucho 10.
       </p>
       {machines.map((m) => (
         <div class="advisor-setting" key={m.id} style={{ '--c': m.color } as any}>
@@ -740,6 +777,7 @@ export function MachinesSettings(props: { state: State }) {
           <code>{m.user ? `${m.user}@${m.host}` : m.host}</code>
           <span class="meta">
             {MODE_LABEL[m.mode]} · {STATE_LABEL[m.session.state].toLowerCase()} · entra con {m.session.access}
+            {m.shared ? ' · de Foreman' : ''}
           </span>
           <a href={`#/board/m/${m.id}`}>Consola</a>
           <button class="link" onClick={() => setEditor(m.id)}>
@@ -749,10 +787,169 @@ export function MachinesSettings(props: { state: State }) {
       ))}
       {machines.length < 10 && (
         <div class="actions">
-          <button onClick={() => setEditor('new')}>Añadir una máquina</button>
+          {available.length > 0 && (
+            <select
+              value=""
+              onChange={(e) => {
+                const c = available.find((x) => x.id === e.currentTarget.value);
+                if (c) setAssign(c);
+              }}
+              aria-label="Asignar una máquina de Foreman"
+            >
+              <option value="">Asignar una máquina de Foreman…</option>
+              {available.map((c) => (
+                <option value={c.id} key={c.id}>
+                  {c.name} ({c.user ? `${c.user}@${c.host}` : c.host})
+                </option>
+              ))}
+            </select>
+          )}
+          <button onClick={() => setEditor('new')}>Añadir una máquina nueva</button>
         </div>
       )}
       {editor && <MachineEditor state={props.state} id={editor === 'new' ? null : editor} close={() => setEditor(null)} />}
+      {assign && <MachineEditor state={props.state} id={null} assign={assign} close={() => setAssign(null)} />}
     </section>
+  );
+}
+
+/**
+ * Foreman's machines, at the root (specs/maquinas-globales.md): how to reach each and which projects
+ * have it, with its mode and its connection there. The connection is changed here (for every
+ * project); a machine no project uses can be deleted, with its secrets. Assigning, and Acceso, are
+ * done from a project.
+ */
+export function MachinesScreen(props: { projects: { id: string; name: string }[] }) {
+  const [list, setList] = useState<MachineConn[] | null>(null);
+  const [error, setError] = useState('');
+  const [editing, setEditing] = useState<MachineConn | null>(null);
+  const load = () => api<MachineConn[]>('/api/machines').then(setList, (e) => setError((e as Error).message));
+  useEffect(() => {
+    load();
+    const t = setInterval(load, 5000);
+    return () => clearInterval(t);
+  }, []);
+  const remove = async (c: MachineConn) => {
+    if (!confirm(`¿Borrar «${c.name}» de Foreman? Se borran su acceso y sus secretos (contraseña, clave de Foreman) de este ordenador. No toca la máquina.`)) return;
+    try {
+      setList(await api<MachineConn[]>(`/api/machines/${c.id}/remove`, {}));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  return (
+    <section class="machines-root">
+      <p class="meta">
+        Las máquinas son de Foreman: su dirección, su usuario y cómo se entra (con su contraseña o su clave) son los mismos para todos los proyectos. Cada proyecto se
+        asigna las que usa en Configuración → Máquinas, con su operador y su modo, y abre su propia conexión. Una máquina nueva se crea desde un proyecto, que se la
+        asigna a la vez.
+      </p>
+      {error && <p class="error">{error}</p>}
+      {list === null ? (
+        <p class="meta">Cargando…</p>
+      ) : !list.length ? (
+        <p class="empty">Todavía no hay máquinas. Añade una desde un proyecto: Configuración → Máquinas.</p>
+      ) : (
+        <div class="machines-root-list">
+          {list.map((c) => (
+            <article class="machine-card" key={c.id} style={{ '--c': c.color } as any}>
+              <header>
+                <span class="advisor-mark">
+                  <ScreenIcon />
+                </span>
+                <strong>{c.name}</strong>
+                <code>{c.user ? `${c.user}@${c.host}` : c.host}</code>
+              </header>
+              {c.projects?.length ? (
+                <ul>
+                  {c.projects.map((p) => (
+                    <li key={p.id}>
+                      <a href={`/p/${p.id}/#/board/m/${c.id}`}>{p.name}</a> <span class="meta">· {MODE_LABEL[p.mode]} · {(STATE_LABEL as Record<string, string>)[p.state]?.toLowerCase() ?? p.state}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p class="meta">Ningún proyecto la tiene asignada.</p>
+              )}
+              <div class="actions">
+                <button class="link" onClick={() => setEditing(c)}>
+                  Cambiar la conexión
+                </button>
+                {!c.projects?.length && (
+                  <button class="danger-link" onClick={() => remove(c)}>
+                    Borrar de Foreman
+                  </button>
+                )}
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+      {props.projects.length > 0 && list && list.length > 0 && (
+        <p class="meta">Para asignar una a un proyecto: en el proyecto, Configuración → Máquinas → «Asignar una máquina de Foreman».</p>
+      )}
+      {editing && <ConnEditor conn={editing} close={() => setEditing(null)} saved={(l) => (setList(l), setEditing(null))} />}
+    </section>
+  );
+}
+
+/** How to reach one of Foreman's machines: for every project that has it. */
+function ConnEditor(props: { conn: MachineConn; close: () => void; saved: (list: MachineConn[]) => void }) {
+  const [d, setD] = useState({ name: props.conn.name, host: props.conn.host, user: props.conn.user ?? '', tmux: props.conn.tmux, color: props.conn.color });
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const save = async (e: Event) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      props.saved(await api<MachineConn[]>(`/api/machines/${props.conn.id}`, d));
+    } catch (x) {
+      setError((x as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const n = props.conn.projects?.length ?? 0;
+  return (
+    <SidePanel config title={`Conexión de ${props.conn.name}`} close={props.close}>
+      <form class="advisor-form machine-form" onSubmit={save}>
+        {n > 0 && <p class="meta machine-shared">La usa{n === 1 ? '' : 'n'} {props.conn.projects!.map((p) => p.name).join(', ')}: el cambio vale para todos, desde su próxima conexión.</p>}
+        <label>
+          Nombre
+          <input value={d.name} maxLength={24} onInput={(e) => setD({ ...d, name: e.currentTarget.value })} />
+        </label>
+        <div class="machine-login">
+          <label>
+            Máquina
+            <input value={d.host} onInput={(e) => setD({ ...d, host: e.currentTarget.value.trim() })} />
+          </label>
+          <label>
+            Usuario
+            <input value={d.user} onInput={(e) => setD({ ...d, user: e.currentTarget.value.trim() })} autoComplete="off" spellcheck={false} />
+          </label>
+        </div>
+        <label class="check">
+          <input type="checkbox" checked={d.tmux} onChange={(e) => setD({ ...d, tmux: e.currentTarget.checked })} />
+          <span>Trabajar dentro de tmux</span>
+        </label>
+        <div class="advisor-colors" role="radiogroup" aria-label="Color">
+          <span class="meta">Color</span>
+          {COLORS.map((c) => (
+            <button type="button" key={c} role="radio" aria-checked={d.color === c} aria-label={c} class={d.color === c ? 'on' : ''} style={{ background: c }} onClick={() => setD({ ...d, color: c })} />
+          ))}
+        </div>
+        <p class="meta">El acceso (contraseña, la clave de Foreman o una tuya) se prueba y se guarda desde la consola de cualquier proyecto que la tenga: vale para todos.</p>
+        {error && <p class="error">{error}</p>}
+        <div class="actions">
+          <button type="button" onClick={props.close} disabled={busy}>
+            Cancelar
+          </button>
+          <button class="primary" disabled={busy || !d.name.trim() || !d.host.trim()}>
+            Guardar
+          </button>
+        </div>
+      </form>
+    </SidePanel>
   );
 }

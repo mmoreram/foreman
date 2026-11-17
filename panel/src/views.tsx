@@ -96,10 +96,11 @@ export function TicketCard(props: {
       {!running && <WhyLine reason={props.why ?? null} />}
       <div class="tags">
         {!running && t.wake && <span class="badge">en cola</span>}
-        {t.status !== 'done' && !!t.waitFor?.length && (
-          <span class="badge">
-            espera a{' '}
-            {t.waitFor.map((id, i) => (
+        {([['espera a', t.waitFor ?? []], ['espera especificación de', t.specWait ?? []]] as const).map(([what, ids]) =>
+          t.status !== 'done' && ids.length ? (
+          <span class="badge" key={what}>
+            {what}{' '}
+            {ids.map((id, i) => (
               <span key={id}>
                 {i > 0 && ', '}
                 {/* The card is a button: a link can't go inside, so this opens the ticket by hand. */}
@@ -116,6 +117,7 @@ export function TicketCard(props: {
               </span>
             ))}
           </span>
+          ) : null,
         )}
         {t.reassigns > 0 && <span class="badge">reasignado ×{t.reassigns}</span>}
         {t.outcome === 'cancelled' && <span class="badge">cancelado</span>}
@@ -160,7 +162,7 @@ export function CardsView(props: Ctx) {
                 <button
                   class="archive-all"
                   title="Saca del tablero todos los tickets cerrados. Siguen en el Histórico."
-                  onClick={() => confirm(`¿Archivar los ${tickets.length} tickets cerrados? Pasan al Histórico.`) && api('/api/archive', {})}
+                  onClick={() => confirm(`¿Archivar los ${tickets.length} tickets cerrados? Salen del tablero y siguen en el Histórico.`) && api('/api/archive', {})}
                 >
                   Archivar
                 </button>
@@ -448,7 +450,7 @@ export function MapView(props: Ctx) {
         const y = rowY.get(t.id)!;
         const x = T_X + depth * 18;
         const w = T_W - depth * 18;
-        const label = run ? `en marcha · ${elapsed(run.startedAt)}` : col === 'waiting' ? 'te espera' : col === 'blocked' ? (t.waitFor?.length ? `espera a #${t.waitFor.join(', #')}` : 'bloqueado') : 'por hacer';
+        const label = run ? `en marcha · ${elapsed(run.startedAt)}` : col === 'waiting' ? 'te espera' : col === 'blocked' ? (t.waitFor?.length ? `espera a #${t.waitFor.join(', #')}` : t.specWait?.length ? `espera especificación de #${t.specWait.join(', #')}` : t.awaiting === 'spec' ? 'espera especificación' : 'bloqueado') : 'por hacer';
         return (
           <g class="node" key={t.id} onClick={() => props.open(t.id)} role="link" tabIndex={0} onKeyDown={(e) => e.key === 'Enter' && props.open(t.id)}>
             <title>{`#${t.id} ${t.title}`}</title>

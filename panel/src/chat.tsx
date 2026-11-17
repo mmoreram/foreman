@@ -7,7 +7,7 @@ import { ago, api, BASE, Chip, clock, duration, PEOPLE, type ChatConversation, t
 
 /** A watch the Chat put on tickets (watch_tickets): it wakes it when they close. */
 type Watch = { id: number; tickets: number[]; mode: 'all' | 'any'; instruction: string; createdAt: string };
-type View = { conversation: ChatConversation; messages: ChatMessage[]; watches: Watch[]; running: ChatRun | null };
+type View = { conversation: ChatConversation; messages: ChatMessage[]; watches: Watch[]; running: ChatRun | null; compacting?: boolean; compactAt?: number | null };
 
 const STARTERS = ['¿Cómo va el proyecto? Resúmeme lo que está en marcha y lo que espera algo de mí.', 'Quiero que el equipo haga esto: ', 'Revisa esta idea antes de ponerla en marcha: '];
 
@@ -166,7 +166,21 @@ export function ChatView(props: { state: State; version: number; conversation: n
         </nav>
       </aside>
 
-      <section class="advisor-chat">
+      <section class={`advisor-chat ${current != null && shown ? 'with-head' : ''}`}>
+        {/* Out of the scroll: the title and how full the context is stay in sight. */}
+        {current != null && shown && (
+          <div class="chat-head">
+            <h2 class="advisor-title">{shown.conversation.title}</h2>
+            <ContextMeter
+              conversation={shown.conversation}
+              compacting={shown.compacting}
+              compactAt={shown.compactAt}
+              running={!!running}
+              endpoint={`/api/chat/c/${shown.conversation.id}`}
+              onChange={setView}
+            />
+          </div>
+        )}
         <div class="chat chat-log" aria-live="polite">
           {current == null ? (
             <div class="advisor-start">
@@ -184,9 +198,10 @@ export function ChatView(props: { state: State; version: number; conversation: n
             <p class="meta">{error ?? 'Cargando…'}</p>
           ) : (
             <>
-              <h2 class="advisor-title">{shown.conversation.title}</h2>
-              {shown.messages.map((m) =>
-                m.author === 'foreman' ? (
+              {withCompactions(shown.messages, shown.conversation.compactions).map((m) =>
+                'trigger' in m ? (
+                  <CompactedLine key={`c${m.at}`} c={m} />
+                ) : m.author === 'foreman' ? (
                   <BoardNote key={m.id} message={m} />
                 ) : (
                 <div
@@ -340,10 +355,19 @@ export function Steps({ steps }: { steps: string[] }) {
 function BoardNote(props: { message: ChatMessage }) {
   const m = props.message;
   const watch = m.via === 'watch';
+  // From the Council (council.ts): a topic, or what is said in a group, with a way to it.
+  const council = !!m.via?.startsWith('council');
+  const group = council ? m.body.match(/grupo G(\d+)/i)?.[1] : undefined;
   return (
-    <div class={`chat-note ${watch ? 'watch' : ''}`}>
+    <div class={`chat-note ${watch ? 'watch' : ''} ${council ? 'council' : ''}`}>
       <span class="meta">
-        {watch ? 'Aviso que pidió el Chat' : 'Del tablero'} · {clock(m.at)} ({ago(m.at)})
+        {council ? 'Del Consejo' : watch ? 'Aviso que pidió el Chat' : 'Del tablero'} · {clock(m.at)} ({ago(m.at)})
+        {council && (
+          <>
+            {' · '}
+            <a href={group ? `/#/consejo/g/${group}` : '/#/consejo'}>{group ? `Ver el grupo G${group}` : 'Ver el Consejo'}</a>
+          </>
+        )}
       </span>
       <Markdown text={watch ? m.body.replace(/\n\nDijiste que entonces harías esto: [\s\S]*$/, '') : m.body} />
     </div>
@@ -367,5 +391,137 @@ function Watches(props: { watches: Watch[]; onChange: (v: View) => void }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+const tokens = (n: number) => n.toLocaleString('es-ES');
+
+export type Compaction = { trigger: 'manual' | 'auto'; before: number; after: number; at: string };
+
+/** A conversation's messages with its compactions in between, at their time (the Chat's and an advisor's). */
+export function withCompactions<M extends { at: string }>(messages: M[], compactions: Compaction[] | undefined): (M | Compaction)[] {
+  const list: (M | Compaction)[] = [...messages];
+  for (const c of compactions ?? []) {
+    const i = list.findIndex((m) => m.at > c.at);
+    list.splice(i < 0 ? list.length : i, 0, c);
+  }
+  return list;
+}
+
+/** Where a conversation was compacted, in its timeline. */
+export function CompactedLine({ c }: { c: Compaction }) {
+  return (
+    <p class="chat-compacted">
+      Conversación compactada {c.trigger === 'manual' ? 'a mano' : 'sola'}: de {tokens(c.before)} a {tokens(c.after)} tokens · {clock(c.at)}
+    </p>
+  );
+}
+
+/**
+ * How full the conversation's context is, beside its title: quiet most of the time, amber near
+ * the point where it compacts, red past it. It opens to compact now and to choose whether it
+ * compacts by itself.
+ */
+export function ContextMeter(props: {
+  conversation: { id: number; context?: { tokens: number; window: number; at: string } | null; autoCompact?: boolean };
+  compacting?: boolean;
+  compactAt?: number | null;
+  running: boolean;
+  /** The conversation's API: it posts `compact` and `autocompact` under it, and gets its view back. */
+  endpoint: string;
+  onChange: (v: any) => void;
+}) {
+  const c = props.conversation;
+  const [open, setOpen] = useState(false);
+  const [error, setError] = useState('');
+  const box = useRef<HTMLDivElement>(null);
+  // Fixed to the pill: the conversation scrolls and would cut it.
+  const [pos, setPos] = useState<{ top: number; right: number } | null>(null);
+  const toggle = (e: MouseEvent) => {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    setPos({ top: r.bottom + 6, right: Math.max(8, window.innerWidth - r.right) });
+    setOpen(!open);
+  };
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => !box.current?.contains(e.target as Node) && setOpen(false);
+    const esc = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
+    document.addEventListener('mousedown', away);
+    document.addEventListener('keydown', esc);
+    return () => (document.removeEventListener('mousedown', away), document.removeEventListener('keydown', esc));
+  }, [open]);
+  const at = props.compactAt ?? null;
+  const ctx = c.context;
+  const pct = ctx ? Math.min(100, Math.round((ctx.tokens / ctx.window) * 100)) : null;
+  // Where it compacts: the project's threshold when it does it by itself; otherwise close to the model's limit.
+  const limit = c.autoCompact !== false && at ? at : 90;
+  const tone = pct == null ? '' : pct >= limit ? 'over' : pct >= limit * 0.8 ? 'near' : '';
+  const act = async (path: string, body: unknown) => {
+    setError('');
+    try {
+      props.onChange(await api(`${props.endpoint}/${path}`, body));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  return (
+    <div class="ctx-meter" ref={box}>
+      <button
+        class={`ctx-pill ${tone}`}
+        onClick={toggle}
+        aria-expanded={open}
+        title={ctx ? `${tokens(ctx.tokens)} de ${tokens(ctx.window)} tokens de contexto` : 'Todavía no ha respondido: no hay contexto que medir'}
+      >
+        {props.compacting ? (
+          <>
+            <span class="spinner" aria-hidden="true" /> Compactando…
+          </>
+        ) : (
+          <>
+            <span class="ctx-bar" aria-hidden="true">
+              <span style={{ width: `${pct ?? 0}%` }} />
+            </span>
+            Contexto {pct == null ? '—' : `${pct} %`}
+          </>
+        )}
+      </button>
+      {open && (
+        <div class="ctx-pop" role="dialog" aria-label="Contexto de la conversación" style={pos ? { top: `${pos.top}px`, right: `${pos.right}px` } : undefined}>
+          {/* How full it is, big: the bar in its colour, with where it compacts by itself. */}
+          <div class={`ctx-big ${tone}`}>
+            <div class="ctx-big-head">
+              <strong>{pct == null ? '—' : `${pct} %`}</strong>
+              <span class="meta">del contexto</span>
+            </div>
+            <div class="ctx-big-bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct ?? 0} aria-label="Contexto ocupado">
+              <span style={{ width: `${pct ?? 0}%` }} />
+              {c.autoCompact !== false && at ? <i style={{ left: `${at}%` }} title={`Aquí compacta sola: ${at} %`} /> : null}
+            </div>
+            {c.autoCompact !== false && at ? <span class="meta ctx-big-mark">Compacta sola al {at} %</span> : null}
+          </div>
+          <p>
+            {ctx ? (
+              <>
+                <strong>{tokens(ctx.tokens)}</strong> de {tokens(ctx.window)} tokens ({pct} %), tras su última respuesta.
+              </>
+            ) : (
+              'Aún no ha respondido nada en esta conversación.'
+            )}
+          </p>
+          <button class="primary" disabled={!ctx || props.running || !!props.compacting} onClick={() => act('compact', {})}>
+            {props.compacting ? 'Compactando…' : 'Compactar ahora'}
+          </button>
+          {props.running && <p class="meta">Se puede compactar cuando termine de responder.</p>}
+          <label class="check">
+            <input type="checkbox" checked={c.autoCompact !== false} onChange={(e) => act('autocompact', { on: (e.target as HTMLInputElement).checked })} />
+            Compactar sola{at ? ` al ${at} %` : ''}
+          </label>
+          <p class="meta">
+            Compactar resume la conversación para dejar sitio: sigue sabiendo de qué hablabais, pero pierde detalles. Sin marcar, solo se compacta cuando lo pidas o al llegar al límite del modelo, cuando no queda otra.
+          </p>
+          {error && <p class="error">{error}</p>}
+        </div>
+      )}
+    </div>
   );
 }

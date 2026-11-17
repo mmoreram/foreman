@@ -1,4 +1,6 @@
 import { ChecksCard, LessonsCard } from './autonomy.tsx';
+import { LinksSettings } from './links.tsx';
+import { PluginsSettings } from './plugins.tsx';
 import { AdvisorsSettings } from './advisors.tsx';
 import { BrainsCard } from './brains.tsx';
 import { useEffect, useRef, useState } from 'preact/hooks';
@@ -23,9 +25,9 @@ type TestResult = { ok: true; tools: string[] } | { ok: false; error: string };
 /** The sections of the settings window, grouped as its menu shows them. */
 export const SETTINGS_SECTIONS: [string, [string, string][]][] = [
   ['Proyecto', [['proyecto', 'Proyecto'], ['panel', 'Panel y funcionamiento'], ['reiniciar', 'Reiniciar Foreman']]],
-  ['Equipo', [['consejeros', 'Consejeros'], ['maquinas', 'Máquinas'], ['mcp', 'Servidores MCP'], ['cerebros', 'Cerebros montados']]],
+  ['Equipo', [['consejeros', 'Consejeros'], ['maquinas', 'Máquinas'], ['mcp', 'Servidores MCP'], ['plugins', 'Plugins'], ['cerebros', 'Cerebros montados']]],
   ['Calidad', [['comprobaciones', 'Comprobaciones'], ['lecciones', 'Lecciones']]],
-  ['Atajos', [['comandos', 'Comandos']]],
+  ['Atajos', [['comandos', 'Comandos'], ['enlaces', 'Enlaces']]],
 ];
 const SECTION_IDS = SETTINGS_SECTIONS.flatMap(([, items]) => items.map(([id]) => id));
 
@@ -129,6 +131,10 @@ function SettingsSection(props: { section: string; data: Settings; setData: (s: 
       );
     case 'comandos':
       return <ButtonsSettings state={state} />;
+    case 'enlaces':
+      return <LinksSettings state={state} />;
+    case 'plugins':
+      return <PluginsSettings state={state} version={props.version} />;
   }
   return (
     <section class="settings-card">

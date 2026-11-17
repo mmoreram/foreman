@@ -21,7 +21,9 @@ export function ticketLine(t: Ticket): string {
 export function messageText(m: Message): string {
   const options = m.options ? `\nOpciones: ${m.options.join(' · ')}` : '';
   const images = m.images.length ? `\nImágenes (ábrelas con Read):\n${imageList(m.images)}` : '';
-  return `— ${m.author} (${m.kind}, ${m.createdAt}):\n${m.body}${options}${images}`;
+  // The supervisor (supervisor.ts) sends tickets on where the person would only have said «seguir».
+  const who = m.author === 'supervisor' ? 'supervisor (el supervisor de Foreman, en lugar de la persona: solo hacía falta seguir)' : m.author;
+  return `— ${who} (${m.kind}, ${m.createdAt}):\n${m.body}${options}${images}`;
 }
 
 /** The ticket's standard sections, in the order of docs/contract.md. */
@@ -69,6 +71,15 @@ export function ticketText(bus: Bus, t: Ticket, messages = bus.messages(t.id)): 
   const parts = [ticketLine(t)];
   if (t.parentId) parts.push(`Subticket de #${t.parentId}.`);
   parts.push('', specText(bus, t));
+  // Working in parallel (specs/especificaciones.md): what it waits for, its specification, and questions to it.
+  if (t.specWait.length) parts.push('', `Espera la especificación de ${t.specWait.map((n) => `#${n}`).join(', ')} para empezar.`);
+  const waiters = bus.specWaiters(t.id);
+  if (waiters.length && !t.contract)
+    parts.push('', `**${waiters.map((w) => `#${w.id}`).join(', ')} ${waiters.length === 1 ? 'espera' : 'esperan'} tu especificación para empezar: publícala con publish_spec antes de nada.**`);
+  const asked = bus.specQuestions({ to: t.id, status: 'pending' });
+  if (asked.length)
+    parts.push('', `**Preguntas sin contestar sobre tu ticket (contesta con answer_spec antes de nada):**\n${asked.map((q) => `- P${q.id}, de #${q.fromTicket}: ${q.questions.replace(/\n/g, ' ')}`).join('\n')}`);
+  if (t.contract) parts.push('', `## Especificación (versión ${t.contract.version}${t.contract.readers.length ? `; la usan ${t.contract.readers.map((n) => `#${n}`).join(', ')}` : ''})\n${t.contract.text}`);
   if (messages.length) parts.push('\n## Conversación\n' + messages.map(messageText).join('\n\n'));
   const children = bus.children(t.id);
   if (children.length) parts.push('\n## Subtickets\n' + children.map(ticketLine).join('\n'));

@@ -10,6 +10,8 @@ import { HUMAN, type Config } from './config.ts';
 import { describeTool, killTree, runEnv, runError } from './dispatcher.ts';
 import { SUBAGENT_STEP, subagentArgs } from './subagents.ts';
 import { UsageMeter } from './usage.ts';
+import { compactSession, contextOf, windowOf } from './context.ts';
+import type { ChatCompaction } from './bus.ts';
 
 /**
  * Advisors (Consejeros): agents that don't work the board. The person talks to them in saved
@@ -66,6 +68,11 @@ export type Conversation = {
   updatedAt: string;
   /** Answers the person hasn't seen yet. */
   unread: boolean;
+  /** How much of the model's context it takes, as of its last answer (as in the Chat). */
+  context: { tokens: number; window: number; at: string } | null;
+  /** Compacts by itself at the project's threshold; off: only by hand, or at the model's limit. */
+  autoCompact: boolean;
+  compactions: ChatCompaction[];
 };
 
 export type AdvisorMessage = { id: number; conversationId: number; author: string; body: string; steps: string[]; error: boolean; at: string };
@@ -85,7 +92,7 @@ export const ADVISOR_LIMITS = {
 };
 
 /** Foreman's tools an advisor gets: to read how the work goes, never to change it. */
-export const ADVISOR_TOOLS = ['list_agents', 'who_owns', 'get_ticket', 'list_tickets', 'propose_to_chat', 'web_fetch', 'machines_list', 'machine_look', 'machine_log', 'machine_query', 'brain_list', 'brain_search', 'brain_read', ...LAN_TOOLS];
+export const ADVISOR_TOOLS = ['list_agents', 'who_owns', 'get_ticket', 'list_tickets', 'propose_to_chat', 'web_fetch', 'machines_list', 'machine_look', 'machine_log', 'machine_query', 'brain_list', 'brain_search', 'brain_read', 'list_artifacts', 'add_artifact', 'remove_artifact', ...LAN_TOOLS];
 
 const now = () => new Date().toISOString();
 const COLOR = /^#[0-9a-f]{6}$/i;
@@ -193,6 +200,9 @@ export class AdvisorStore {
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
       unread: last != null && Number(last) > Number(r.read_id),
+      context: r.context_tokens != null ? { tokens: Number(r.context_tokens), window: Number(r.context_window ?? 200_000), at: String(r.context_at ?? r.updated_at) } : null,
+      autoCompact: r.auto_compact == null ? true : !!r.auto_compact,
+      compactions: r.compactions ? JSON.parse(String(r.compactions)) : [],
     };
   }
 
@@ -331,6 +341,25 @@ export class AdvisorStore {
 
   setSession(id: number, session: string | null) {
     this.db.prepare('UPDATE advisor_conversations SET session_id = ? WHERE id = ?').run(session, id);
+  }
+
+  // ── Its context (as in the Chat: src/context.ts) ──
+
+  setContext(id: number, tokens: number, window: number | null) {
+    this.db
+      .prepare('UPDATE advisor_conversations SET context_tokens = ?, context_window = COALESCE(?, context_window), context_at = ? WHERE id = ?')
+      .run(Math.max(0, Math.round(tokens)), window, now(), id);
+  }
+
+  addCompaction(id: number, c: Omit<ChatCompaction, 'at'>) {
+    const list = [...this.conversation(id).compactions, { ...c, at: now() }].slice(-50);
+    this.db.prepare('UPDATE advisor_conversations SET compactions = ? WHERE id = ?').run(JSON.stringify(list), id);
+    this.setContext(id, c.after, null);
+  }
+
+  setAutoCompact(id: number, on: boolean) {
+    this.conversation(id);
+    this.db.prepare('UPDATE advisor_conversations SET auto_compact = ? WHERE id = ?').run(on ? 1 : 0, id);
   }
 
   // ── Proposals to the Chat ──
@@ -567,6 +596,7 @@ Eres un consejero del proyecto «${config.name}». No trabajas en el tablero: no
 - Opina y recomienda. Cuando haya que decidir, di qué harías y por qué, qué arriesgas y qué descartarías. Si te falta un dato que solo tiene la persona, pregúntaselo y termina el turno.
 - Escribes documentos solo en ${where}: specs, análisis, decisiones. Un .md por tema, que empieza por un título «# ». Una spec tiene que poder construirla otro agente sin preguntarte: el porqué, qué se quiere y qué no, cómo se sabe que está bien, y lo que queda abierto. Antes de escribir una larga, cuéntale en dos líneas qué vas a escribir; al terminar, dile la ruta (le sale en la pestaña Specs).
 - Fuera de esas carpetas no puedes escribir, y de la terminal solo tienes ls. Si algo hay que construir o hacer, propónselo al Chat (el orquestador, que lo reparte en tickets) con mcp__${config.mcpName}__propose_to_chat: «message» es lo que le pides, claro y completo, apuntando a la spec si la hay; «why», por qué, en una frase para la persona. ${MODE}
+- Artifacts: si publicas un artifact (una página en claude.ai, un informe, un diseño, un panel) que sirve al proyecto, apúntalo con add_artifact, con una descripción de qué es y para qué sirve: la persona lo ve en la barra lateral del panel. Si uno deja de valer (otro lo sustituye, era de algo que se descartó), quítalo con remove_artifact. Mira list_artifacts antes de publicar otro sobre lo mismo.
 - Una propuesta por encargo, y solo cuando de verdad haga falta hacer algo: no le pidas al Chat lo que puedes responder tú.
 ${
     config.agents.some((a) => a.machine)
@@ -591,6 +621,8 @@ const MAX_STEPS = 200;
 export class Advisors {
   readonly store: AdvisorStore;
   private runs = new Map<number, { child: ChildProcess; run: AdvisorRun }>();
+  /** Conversations being compacted by hand: nothing else runs in them meanwhile. */
+  private compacting = new Set<number>();
   private stopped = false;
   private bus: Bus;
   private config: Config;
@@ -607,6 +639,35 @@ export class Advisors {
 
   running(): AdvisorRun[] {
     return [...this.runs.values()].map((r) => r.run);
+  }
+
+  /** Compacts a conversation now, by hand (as in the Chat). Not while it answers. */
+  compact(conversationId: number): Promise<void> {
+    const c = this.store.conversation(conversationId);
+    const advisor = this.store.get(c.advisor);
+    const session = this.store.session(conversationId);
+    if (!session) throw new BusError('esta conversación todavía no tiene nada que compactar');
+    if (this.runs.has(conversationId)) throw new BusError('espera a que termine de responder');
+    if (this.compacting.has(conversationId)) throw new BusError('ya se está compactando');
+    this.compacting.add(conversationId);
+    this.onChange();
+    return compactSession({
+      bus: this.bus,
+      claudeBin: this.config.claudeBin,
+      session,
+      model: advisor.model,
+      cwd: this.config.root,
+      usage: { source: 'advisor', agent: advisor.id, ref: String(conversationId) },
+      onCompacted: (x) => this.store.addCompaction(conversationId, x),
+    }).then(() => {
+      this.compacting.delete(conversationId);
+      this.onChange();
+      this.pump(conversationId);
+    });
+  }
+
+  isCompacting(conversationId: number): boolean {
+    return this.compacting.has(conversationId);
   }
 
   status(conversationId: number): AdvisorRun | null {
@@ -690,7 +751,7 @@ export class Advisors {
   }
 
   private pump(conversationId: number) {
-    if (this.runs.has(conversationId) || this.stopped || this.hold) return;
+    if (this.runs.has(conversationId) || this.compacting.has(conversationId) || this.stopped || this.hold) return;
     let c: Conversation;
     let advisor: Advisor;
     try {
@@ -749,7 +810,8 @@ export class Advisors {
 
     const child = spawn(config.claudeBin, args, {
       cwd: config.root,
-      env: { ...process.env, ...runEnv(config), ...identity, FOREMAN_TAINT_FILE: taintFile(config, conversation.id) },
+      // Compacting by itself at the project's threshold, unless the person turned it off for this conversation.
+      env: { ...process.env, ...(conversation.autoCompact ? runEnv(config) : {}), ...identity, FOREMAN_TAINT_FILE: taintFile(config, conversation.id) },
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: true,
     });
@@ -781,6 +843,8 @@ export class Advisors {
     let cut: string | null = null;
     let settleTimer: NodeJS.Timeout | null = null;
     let settled = false;
+    let lastContext: number | null = null;
+    let contextWindow: number | null = null;
     const onLine = (line: string) => {
       if (!line.trim()) return;
       let event: any;
@@ -790,6 +854,15 @@ export class Advisors {
         return;
       }
       meter.feed(event);
+      // Its context: what the last main-thread message took, the model's window, and compactions.
+      const ctx = contextOf(event);
+      if (ctx.tokens != null) lastContext = ctx.tokens;
+      if (ctx.window != null) contextWindow = ctx.window;
+      if (ctx.compacted) {
+        this.store.addCompaction(conversation.id, ctx.compacted);
+        lastContext = null;
+        this.onChange();
+      }
       if (event.type === 'result') {
         out = event;
         if (!settleTimer) settleTimer = setTimeout(() => ((settled = true), killTree(child)), limits.resultGraceSeconds * 1000);
@@ -830,6 +903,11 @@ export class Advisors {
       log.end();
       onLine(pending);
       this.bus.recordUsage({ source: 'advisor', agent: advisor.id, ref: String(conversation.id) }, meter);
+      if (lastContext != null) {
+        try {
+          this.store.setContext(conversation.id, lastContext, contextWindow ?? windowOf(advisor.model));
+        } catch {}
+      }
       this.runs.delete(conversation.id);
       const ok = !cut && (code === 0 || settled) && out && !out.is_error && typeof out.result === 'string';
       const killed = !spawnError && code === null;

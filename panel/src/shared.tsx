@@ -16,12 +16,16 @@ export type Ticket = {
   status: Status;
   outcome: 'done' | 'failed' | 'cancelled' | null;
   parentId: number | null;
-  awaiting: 'children' | 'requester' | 'human' | 'tickets' | 'task' | 'timer' | 'machine' | null;
+  awaiting: 'children' | 'requester' | 'human' | 'tickets' | 'task' | 'timer' | 'machine' | 'spec' | null;
   /** With awaiting «timer»: when it wakes to check again, and what. */
   wakeAt?: string | null;
   checkBack?: string | null;
   /** Other open tickets it waits on (wait_for, or «after» when it was opened). */
   waitFor?: number[];
+  /** Tickets whose specification it waits for (specs/especificaciones.md). */
+  specWait?: number[];
+  /** Its specification, once published: what others working in parallel rely on. */
+  contract?: { text: string; version: number; at: string; readers: number[] } | null;
   wake: boolean;
   reassigns: number;
   todo: TodoRef | null;
@@ -91,7 +95,7 @@ export type ScheduleRun = {
   ticketId: number | null;
   note: string | null;
 };
-/** One occurrence in the Autopilot calendar: past ones with what happened, the rest to come. */
+/** One occurrence in the Programados calendar: past ones with what happened, the rest to come. */
 export type CalendarOccurrence = {
   scheduleId: number;
   at: string;
@@ -101,6 +105,19 @@ export type CalendarOccurrence = {
   state: 'upcoming' | 'paused' | ScheduleRun['outcome'];
   ticketId: number | null;
   note: string | null;
+};
+/** A post a plugin publishes (Instagram), in Programados beside the schedules (server.ts, publications). */
+export type Publication = {
+  id: number;
+  plugin: 'instagram';
+  title: string;
+  status: 'pending' | 'approved' | 'publishing' | 'published' | 'failed';
+  agent: string | null;
+  at: string;
+  date: string;
+  time: string;
+  permalink: string | null;
+  images: number;
 };
 export type StepStatus = 'running' | 'done' | 'failed' | 'skipped';
 export type Step = { title: string; status: StepStatus; detail: string };
@@ -185,7 +202,7 @@ export type AgentStats = {
   lastRunAt: string | null;
 };
 export type RunningRun = { runId: number; ticketId: number; agent: string; startedAt: string };
-export type ProjectSummary = { id: string; name: string; waiting: number; tasks?: number; running: number };
+export type ProjectSummary = { id: string; name: string; waiting: number; tasks?: number; running: number; machines?: number };
 export type ReportResult = { summary: string; files: string[]; verified: string; pending: string; checks?: CheckResult[] } | { text: string };
 /** A project check Foreman ran before letting a ticket close (src/checks.ts). */
 export type CheckResult = { name: string; ok: boolean; ms: number; output: string };
@@ -254,9 +271,19 @@ export type State = {
   project: { id: string; name: string };
   /** Every project the panel serves, this one included. */
   projects: ProjectSummary[];
+  /** El Consejo: what waits on the person there. Missing from a server before it. */
+  council?: { waiting: number };
   agents: Agent[];
   human: { id: string; name: string; color: string };
   planners: string[];
+  /** Who sees first a ticket that would wait for the person: herself, or the first planner. */
+  unblocker?: 'human' | 'planner';
+  /** The supervisor (supervisor.ts): on or off, its last round and what it did. Missing from a server before it. */
+  supervisor?: {
+    on: boolean;
+    last: { at: string; tidied: number; continued: number; left: number } | null;
+    log: { id: number; at: string; ticketId: number; kind: 'release' | 'wake' | 'continue' | 'left'; summary: string }[];
+  };
   agentStats: AgentStats[];
   tickets: Ticket[];
   running: RunningRun[];
@@ -268,10 +295,18 @@ export type State = {
   blocked: string | null;
   /** The top bar's buttons a planner set up (src/buttons.ts). */
   buttons?: PanelButton[];
+  /** Pages the agents published for the project (src/artifacts.ts), the newest first. */
+  artifacts?: Artifact[];
+  /** The top bar's links (src/links.ts). */
+  links?: BarLink[];
+  /** Plugins (src/plugins.ts): what waits for the person, and what failed to go out. */
+  plugins?: { instagram: { on: true; pending: { id: number; title: string; item: string; agent: string | null; ticketId: number | null; slot: string | null; at: string }[]; failed: { id: number; title: string; error: string }[] } | null };
   /** Consejeros: agents to talk to in saved conversations, outside the board. */
   advisors?: AdvisorSummary[];
   machines?: MachineView[];
   notices?: Notice[];
+  /** Tickets waiting for an answer about another's specification: who they asked. */
+  specAsked?: Record<number, number[]>;
   /** Acciones going or waiting for the agents (src/actions.ts). */
   actions?: { running: number; waiting: number };
   /** Fantasmas: studies being prepared, going or writing their report (src/ghosts.ts). */
@@ -287,8 +322,7 @@ export type State = {
   reports?: { unseen: number; latest: { id: number; title: string } | null };
   deploy: { agent: string | null; open: number | null; steps: string[] };
   /** How many tickets are in the history. */
-  archived: number;
-  autopilot: { enabled: boolean; timezone: string; active: number };
+  autopilot: { enabled: boolean; timezone: string; active: number; publications?: number };
   /** The loop's planner and status; null without one. Missing from a server not yet restarted. */
   loop?: { agent: string; status: LoopStatus | null } | null;
   /** Spec folders from the project root; empty hides the tab. Missing from a server not yet restarted. */
@@ -304,7 +338,20 @@ export type LiveStep = { id: number; at: string; kind: 'text' | 'tool' | 'tool_e
 export type LiveRun = { id: number; agent: string; ticketId: number; title: string; status: string; startedAt: string; endedAt: string | null };
 /** `perMinute[agent]` has `minutes` slots, oldest first; `current` is the step each open run is on, by ticket. */
 export type Live = { at: string; minutes: number; steps: LiveStep[]; perMinute: Record<string, number[]>; tokensPerMinute?: number[]; today: number; current: Record<number, LiveStep>; runs: LiveRun[] };
-export type ChatConversation = { id: number; agent: string; title: string; pinned: boolean; unread: boolean; createdAt: string; updatedAt: string; running?: boolean };
+export type ChatConversation = {
+  id: number;
+  agent: string;
+  title: string;
+  pinned: boolean;
+  unread: boolean;
+  createdAt: string;
+  updatedAt: string;
+  running?: boolean;
+  /** How much of the model's context it takes, as of its last answer (src/chat.ts). */
+  context?: { tokens: number; window: number; at: string } | null;
+  autoCompact?: boolean;
+  compactions?: { at: string; trigger: 'manual' | 'auto'; before: number; after: number }[];
+};
 export type ChatRun = { conversationId: number; agent: string; startedAt: string; steps: string[] };
 export type ChatMessage = { id: number; conversationId: number; agent: string; author: string; body: string; steps: string[]; error: boolean; at: string; form?: Form | null; answers?: FormAnswers | null; via?: string | null };
 export type DaySummary = {
@@ -330,7 +377,10 @@ export type Detail = {
   explanation: Explanation | null;
   explaining: boolean;
   tasks?: HumanTask[];
+  specQuestions?: SpecQuestion[];
 };
+/** A question one ticket asked another about its specification (src/bus.ts). */
+export type SpecQuestion = { id: number; fromTicket: number; toTicket: number; agent: string; questions: string; answer: string | null; answeredBy: 'agent' | 'fork' | null; status: 'pending' | 'answered' | 'dropped'; createdAt: string; answeredAt: string | null };
 export type View = 'advisor' | 'ghosts' | 'usage' | 'recipes' | 'board' | 'tasks' | 'reports' | 'chat' | 'autopilot' | 'loop' | 'todo' | 'activity' | 'agents' | 'talk' | 'specs' | 'deploy' | 'history' | 'settings';
 
 /** An operator's machine and its SSH session (src/machines.ts). */
@@ -352,7 +402,9 @@ export type MachineSessionView = {
   access: string;
   waiting: number;
 };
-export type MachineView = { id: string; name: string; color: string; host: string; user: string | null; model: string; mode: MachineMode; tmux: boolean; autostart: boolean; advisorsLook: boolean; advisorCatalog: AdvisorCatalog; createdAt: string; session: MachineSessionView };
+export type MachineView = { id: string; name: string; color: string; host: string; user: string | null; model: string; mode: MachineMode; tmux: boolean; autostart: boolean; advisorsLook: boolean; advisorCatalog: AdvisorCatalog; createdAt: string; session: MachineSessionView; shared?: boolean };
+/** One of Foreman's machines, as the root and «Asignar» see it (src/machines.ts, MachineConn). */
+export type MachineConn = { id: string; name: string; color: string; host: string; user: string | null; tmux: boolean; createdAt: string; projects?: { id: string; name: string; mode: MachineMode; state: string }[] };
 export type AdvisorCatalog = { services: string[]; logs: string[]; containers: string[] };
 export type Machine = MachineView & { role: string; readOnly: string[] };
 export type MachineCommand = {
@@ -394,7 +446,19 @@ export type Proposal = {
   createdAt: string;
   decidedAt: string | null;
 };
-export type Conversation = { id: number; advisor: string; title: string; createdAt: string; updatedAt: string; unread: boolean; running?: boolean };
+export type Conversation = {
+  id: number;
+  advisor: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  unread: boolean;
+  running?: boolean;
+  /** How much of the model's context it takes, as of its last answer (as in the Chat). */
+  context?: { tokens: number; window: number; at: string } | null;
+  autoCompact?: boolean;
+  compactions?: { at: string; trigger: 'manual' | 'auto'; before: number; after: number }[];
+};
 export type AdvisorMessage = { id: number; conversationId: number; author: string; body: string; steps: string[]; error: boolean; at: string };
 export type AdvisorRun = { conversationId: number; advisor: string; startedAt: string; steps: string[] };
 /** A file an advisor wrote, still there; `inSpecs`: it also shows in the Specs tab. */
@@ -470,7 +534,7 @@ export const COLUMNS: { status: Column; label: string }[] = [
  * Nothing runs for them, so they don't hold up the tickets running at the same time.
  */
 export function columnOf(t: Ticket, running: boolean): Column {
-  if (t.status === 'backlog' && t.waitFor?.length) return 'blocked';
+  if (t.status === 'backlog' && (t.waitFor?.length || t.specWait?.length)) return 'blocked';
   // Woken (what it waited on arrived) but not running yet: it's queued, like a new one.
   if (t.status === 'doing' && t.wake && !running) return 'backlog';
   if (t.status === 'doing' && !running && !t.wake && t.awaiting && t.awaiting !== 'human') return 'blocked';
@@ -484,6 +548,7 @@ export const KIND_LABEL: Record<string, string> = {
   result: 'resultado',
   system: 'sistema',
   step: 'paso',
+  instructions: 'instrucciones para ti',
 };
 
 /** Who is who, for the chips. Filled from /api/state. */
@@ -517,6 +582,12 @@ export const BASE = location.pathname.match(/^\/(p\/[a-z0-9-]+|new)(?=\/|$)/)?.[
 
 /** A server path for this page's project. */
 export const url = (path: string) => BASE + path;
+
+/** A link on the top bar (src/links.ts). */
+export type BarLink = { id: string; label: string; url: string; color: string | null; image?: string | null; imageOnly?: boolean; by: string; at: string };
+
+/** A page an agent published for the project (src/artifacts.ts). */
+export type Artifact = { id: string; url: string; title: string; description: string; by: string; at: string; updatedAt: string };
 
 export async function api<T>(path: string, body?: unknown): Promise<T> {
   const res = await fetch(

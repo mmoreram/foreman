@@ -1,8 +1,10 @@
 import { Fragment } from 'preact';
+import { MachinesScreen } from './machines.tsx';
 import { useEffect, useState } from 'preact/hooks';
 import { BrainIcon, BrainScreen, BrainsScreen } from './brains.tsx';
+import { CouncilScreen } from './council.tsx';
 import { ago, duration, PEOPLE, useTheme, type Live, type LiveStep, type Quota, type QuotaWindow } from './shared.tsx';
-import { UsageView } from './usage.tsx';
+import { UsageView, tok, type UsageData } from './usage.tsx';
 import { Dock, Palette, Pulse, Sidebar, TopBar, TOKENS_TITLE, pace, useDockMin, usePaletteKey, type IconName, type PaletteItem, type YouItem } from './shell.tsx';
 
 /**
@@ -40,14 +42,14 @@ type ProjectOverview = {
   live?: Omit<Live, 'runs'>;
 };
 type BrainSummary = { id: string; name: string; sources: number; ready: number; held: number; mounts: string[] };
-type Overview = { projects: ProjectOverview[]; brains?: BrainSummary[]; quota: Quota | null };
+type Overview = { projects: ProjectOverview[]; brains?: BrainSummary[]; quota: Quota | null; council?: { waiting: number } };
 type Pending = { project: ProjectOverview; at: string; href: string; ref: string; title: string; detail: string | null; kind: string; who: string };
 
 const DAY = 24 * 3600_000;
 const MAX_PENDING = 8;
 const link = (p: { id: string }, hash: string) => `/p/${p.id}/#/${hash}`;
 /** Root views; any other hash is an old link to the plain panel (/#/board), which was the first project's. */
-const ROOT_VIEW = /^#\/(proyectos|cerebros|uso)(\/|$)|^#\/?$/;
+const ROOT_VIEW = /^#\/(proyectos|cerebros|maquinas|consejo|uso)(\/|$)|^#\/?$/;
 
 function useRoute(): string {
   const [hash, setHash] = useState(location.hash);
@@ -92,7 +94,7 @@ export function OverviewScreen() {
 
   const section = route.split('/')[0] || 'inicio';
   useEffect(() => {
-    document.title = `Foreman · ${section === 'proyectos' ? 'Proyectos' : section === 'cerebros' ? 'Cerebros' : section === 'uso' ? 'Uso de la IA' : 'Inicio'}`;
+    document.title = `Foreman · ${section === 'proyectos' ? 'Proyectos' : section === 'cerebros' ? 'Cerebros' : section === 'maquinas' ? 'Máquinas' : section === 'consejo' ? 'Consejo' : section === 'uso' ? 'Uso de la IA' : 'Inicio'}`;
   }, [section]);
 
   const projects = data?.projects ?? [];
@@ -120,12 +122,14 @@ export function OverviewScreen() {
     go: () => (location.href = x.href),
   }));
   const working = projects.reduce((n, p) => n + p.running.length, 0);
-  const title = section === 'proyectos' ? 'Proyectos' : section === 'cerebros' ? 'Cerebros' : section === 'uso' ? 'Uso de la IA' : 'Inicio';
+  const title = section === 'proyectos' ? 'Proyectos' : section === 'cerebros' ? 'Cerebros' : section === 'maquinas' ? 'Máquinas' : section === 'consejo' ? 'Consejo' : section === 'uso' ? 'Uso de la IA' : 'Inicio';
   const sub = data ? `${projects.length} ${projects.length === 1 ? 'proyecto' : 'proyectos'} · ${working ? `${working} ${working === 1 ? 'agente trabajando' : 'agentes trabajando'}` : 'nadie trabajando'}` : '';
   const items: PaletteItem[] = [
     { label: 'Inicio', hint: 'vista', icon: 'home', run: () => (location.hash = '#/') },
     { label: 'Proyectos', hint: 'vista', icon: 'projects', run: () => (location.hash = '#/proyectos') },
     { label: 'Cerebros', hint: 'vista', icon: 'brain', run: () => (location.hash = '#/cerebros') },
+    { label: 'Máquinas', hint: 'vista', icon: 'machines', run: () => (location.hash = '#/maquinas') },
+    { label: 'Consejo', hint: 'vista', icon: 'council', run: () => (location.hash = '#/consejo') },
     { label: 'Uso de la IA', hint: 'vista', icon: 'usage', run: () => (location.hash = '#/uso') },
     ...projects.map((p) => ({ label: p.name, hint: 'proyecto', icon: 'board' as IconName, run: () => (location.href = `/p/${p.id}/`) })),
     { label: 'Nuevo proyecto', hint: 'acción', icon: 'plus', run: () => (location.href = '/new/') },
@@ -135,9 +139,10 @@ export function OverviewScreen() {
   return (
     <div class={`fb-app with-dock ${dockMin ? 'dock-min' : ''} ${sideOpen ? 'side-open' : ''}`}>
       <Sidebar
-        root={section === 'proyectos' ? 'proyectos' : section === 'cerebros' ? 'cerebros' : section === 'uso' ? 'uso' : 'inicio'}
+        root={section === 'proyectos' ? 'proyectos' : section === 'cerebros' ? 'cerebros' : section === 'maquinas' ? 'maquinas' : section === 'consejo' ? 'consejo' : section === 'uso' ? 'uso' : 'inicio'}
         rootWaiting={pending.length}
-        projects={projects.map((p) => ({ id: p.id, name: p.name, running: p.running.length + (p.chat ? 1 : 0), waiting: p.waiting.length + p.tasks.length }))}
+        councilWaiting={data?.council?.waiting}
+        projects={projects.map((p) => ({ id: p.id, name: p.name, running: p.running.length + (p.chat ? 1 : 0), waiting: p.waiting.length + p.tasks.length, machines: p.machines?.length ?? 0 }))}
         quota={data?.quota ?? null}
         theme={theme}
         nextTheme={nextTheme}
@@ -155,6 +160,10 @@ export function OverviewScreen() {
         {error && <p class="error">{error}</p>}
         {section === 'uso' ? (
           <UsageView root />
+        ) : section === 'consejo' ? (
+          <CouncilScreen route={route.split('/').slice(1).join('/')} />
+        ) : section === 'maquinas' ? (
+          <MachinesScreen projects={projects.map((p) => ({ id: p.id, name: p.name }))} />
         ) : section === 'cerebros' ? (
           brainId ? (
             <BrainScreen id={decodeURIComponent(brainId)} key={brainId} />
@@ -316,6 +325,7 @@ function HomeView(props: { data: Overview | null; pending: Pending[] }) {
             {!advisors.length && !machines.length && <li class="meta">Ninguno todavía: se añaden en la Configuración de cada proyecto.</li>}
           </ul>
         </Door>
+        <UsageDoor />
       </div>
 
       <div class="home-row">
@@ -348,6 +358,55 @@ function HomeView(props: { data: Overview | null; pending: Pending[] }) {
         <Today projects={projects} pending={pending.length} />
       </div>
     </div>
+  );
+}
+
+/** Tokens of every project together: today, the last 7 days, the last two weeks day by day, and who used most. */
+function UsageDoor() {
+  const [data, setData] = useState<UsageData | null>(null);
+  useEffect(() => {
+    // Heavier than /api/overview, and it moves slowly: once a minute is plenty.
+    const load = () => fetch('/api/usage?days=14').then((r) => r.json()).then((d) => !d.error && setData(d), () => {});
+    load();
+    const id = setInterval(load, 60_000);
+    return () => clearInterval(id);
+  }, []);
+  const days = data?.days ?? [];
+  const today = days.at(-1)?.tokens ?? 0;
+  const week = days.slice(-7).reduce((n, d) => n + d.tokens, 0);
+  const max = Math.max(1, ...days.map((d) => d.tokens));
+  const lastWeek = new Set(days.slice(-7).map((d) => d.date));
+  const projects = (data?.projects ?? [])
+    .map((p) => ({ ...p, week: Object.entries(p.dayTokens ?? {}).reduce((n, [d, t]) => n + (lastWeek.has(d) ? t : 0), 0) }))
+    .filter((p) => p.week > 0)
+    .sort((a, b) => b.week - a.week);
+  return (
+    <Door href="#/uso" icon={<NavIcon d="M4 20V10M10 20V4M16 20v-7M22 20H2" />} title="Uso de la IA" sub="Los tokens de todos los proyectos juntos" tone="e">
+      <div class="door-stats">
+        <span>
+          <strong>{data ? tok(today) : '…'}</strong>tokens hoy
+        </span>
+        <span>
+          <strong>{data ? tok(week) : '…'}</strong>en 7 días
+        </span>
+      </div>
+      {days.length > 0 && (
+        <div class="door-bars" role="img" aria-label={`Tokens por día, últimos ${days.length} días`}>
+          {days.map((d) => (
+            <span key={d.date} style={{ height: `${Math.max(2, (d.tokens / max) * 100)}%` }} title={`${new Date(`${d.date}T12:00:00`).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' })}: ${tok(d.tokens)} tokens`} />
+          ))}
+        </div>
+      )}
+      <ul class="door-list">
+        {projects.slice(0, 3).map((p) => (
+          <li key={p.id || 'foreman'}>
+            {p.id ? <a href={`/p/${p.id}/#/usage`}>{p.name}</a> : <span>{p.name}</span>}
+            <span class="meta">{tok(p.week)} en 7 días</span>
+          </li>
+        ))}
+        {data && !projects.length && <li class="meta">Nada en los últimos 7 días.</li>}
+      </ul>
+    </Door>
   );
 }
 
@@ -753,7 +812,7 @@ function ProjectBlock(props: { project: ProjectOverview }) {
           {p.loop && <a href={link(p, 'loop')}>Loop {p.loop === 'active' ? 'en marcha' : p.loop === 'paused' ? 'en pausa' : p.loop === 'stopped' ? 'parado' : p.loop}</a>}
           {p.nextSchedule && (
             <a href={link(p, 'autopilot')} title={p.nextSchedule.title}>
-              Autopilot: {p.nextSchedule.title.length > 48 ? `${p.nextSchedule.title.slice(0, 47)}…` : p.nextSchedule.title}, {when(p.nextSchedule.at)}
+              Programado: {p.nextSchedule.title.length > 48 ? `${p.nextSchedule.title.slice(0, 47)}…` : p.nextSchedule.title}, {when(p.nextSchedule.at)}
             </a>
           )}
         </p>

@@ -97,6 +97,8 @@ Las herramientas de Foreman Crew son un servidor MCP llamado `foreman`: aparecen
 | `list_schedules` | `include_finished?` | Solo planificadores. Las programaciones, con su regla, la próxima ocurrencia, su último ticket, y sus `images` (ruta original y copia) y `preview` si los tienen. |
 | `update_schedule` | `id`, cualquier campo de `schedule_ticket`, `paused?` | Solo planificadores. Cambia lo que pases; `paused` pausa o reanuda. No se reanuda lo que pausó la persona. `images` sustituye a las anteriores (`[]` las quita) y `preview: ""` quita la vista previa. |
 | `delete_schedule` | `id`, `reason` | Solo planificadores. Deja de abrir tickets; su historial y sus tickets se quedan. |
+| `add_artifact` | `url`, `title`, `description`, `id?` | Apunta en el proyecto un artifact que has publicado (sale en la barra lateral del panel); con la misma `url` o el `id`, lo cambia. `list_artifacts` los da y `remove_artifact` (`artifact`, `reason`) quita uno que ya no vale. Ver *Artifacts*. |
+| `set_link` | `id?`, `label`, `url`, `color?` | Solo planificadores. Pone o cambia un enlace en la barra de arriba del panel (título, dirección, borde `#rrggbb`); no se aprueba, porque no ejecuta nada. `list_links` y `remove_link` (`id`). |
 | `set_button` | `id`, `label?`, `help?`, `command?`, `cwd?`, `confirm?`, `timeout_seconds?` | Solo planificadores. Pone o cambia un botón en la barra de arriba del panel (ver *Botones del panel*). |
 | `list_buttons` / `remove_button` | — / `id` | Solo planificadores. Los botones, con si están aprobados y cómo acabó la última vez (con el final de su salida); quitar uno. |
 | `list_recipes` / `run_recipe` / `save_recipe` / `delete_recipe` | — / `id`, `params?`, `assign?` / `name`, `description?`, `params?`, `steps` / `id` | Solo planificadores. Las recetas (ver *Recetas*). |
@@ -126,6 +128,16 @@ A veces un ticket depende de trabajo que ya está en el tablero y no es subticke
 - **`after`**, al abrir un ticket con `create_ticket`: el ticket nuevo se queda en Bloqueado y el dispatcher no lo empieza hasta que se cierren esos. Es lo que usa un planificador para ordenar trabajo: «primero #212 y #213, luego esto».
 
 No se puede esperar a uno mismo, a un ticket ya cerrado ni hacer un círculo (que alguno de esos ya espere, directa o indirectamente, al tuyo). Como mucho, 10 a la vez.
+
+## Trabajar en paralelo: la especificación de un ticket
+
+Muchas veces lo que un ticket necesita de otro no es su trabajo terminado, sino un acuerdo: cómo se va a llamar, en qué ruta va, qué formato tiene, qué se ha decidido. Entonces los dos trabajan a la vez (`specs/especificaciones.md` en Foreman):
+
+- **`needs_spec`**, al abrir un ticket con `create_ticket`: el ticket nuevo sale como «Esperando especificación de #N» y empieza en cuanto ese publica su especificación. Úsalo cuando lo que necesita son nombres, rutas, formatos, endpoints, textos o decisiones. Si necesita que el código o los datos del otro existan y funcionen, o los dos tocan los mismos ficheros, es `after`.
+- **`publish_spec`**: la especificación de tu ticket, en el propio ticket: qué vas a hacer y cómo, con lo que otro necesita saber para trabajar a la vez que tú. Es inmediata y no termina tu turno: quien la esperaba empieza en ese momento. Si alguien la espera, publícala antes de nada. Si la cambias, se avisa a quien ya se apoyó en ella.
+- **`ask_spec`**: te falta algo concreto de otro ticket del tablero. Mira antes su especificación con `get_ticket`. Pregunta concreto y termina tu turno: te contesta su agente, o una copia de solo lectura de su conversación si ya ha trabajado, sin esperar a que acabe. La respuesta te despierta.
+- **`answer_spec`**: te han preguntado algo sobre tu ticket (te llega en él, con su número P…). Contéstalo antes de seguir con lo tuyo. La respuesta pasa a tu especificación.
+- **Lo que hizo una copia por ti**: si una copia de tu conversación publicó tu especificación o contestó una pregunta mientras trabajabas, lo verás en tu ticket. Respétalo, o cámbialo con `publish_spec` explicando qué cambia.
 
 ## Algo que sigue en marcha fuera de tu ejecución
 
@@ -264,7 +276,7 @@ La persona puede dejar a un proyecto un **encargo**: un objetivo («Termina la f
 
 ## Especificaciones
 
-Lo que un agente define para que otro lo construya (un diseño, un formato, una API, un flujo) va en un fichero de especificación, no solo en el ticket: el ticket se cierra y la especificación queda.
+Lo que un agente define para que otro lo construya y que vale a largo plazo (un diseño, un formato, una API, un flujo) va en un fichero de especificación, no solo en el ticket: el ticket se cierra y la especificación queda. Lo efímero, para que otro ticket trabaje en paralelo, va en la especificación del propio ticket (`publish_spec`, ver *Trabajar en paralelo*).
 
 - **Dónde:** en las carpetas de `specs` de la configuración del proyecto (por defecto, `docs/` si existe). Valen subcarpetas.
 - **Formato:** un `.md` por tema, con un nombre corto en minúsculas (`feed-format.md`) y un título `# ` en la primera línea. El título es lo que sale en la lista del panel; sin él, sale el nombre del fichero.
@@ -340,4 +352,8 @@ Los planificadores programan tickets con `schedule_ticket`: Foreman los abre sol
 - **Bus parado o proyecto en pausa:** no se abre nada. Al volver, con `catch_up: "once"` (por defecto) se abre **un** ticket si la última ocurrencia perdida es de hace menos de `limits.scheduleCatchUpHours` (12 h); si no, se saltan todas. Con `catch_up: "skip"`, solo si llega con menos de 10 minutos de retraso.
 - **Cuota:** abrir un ticket no gasta cuota; si el plan está al límite, el ticket espera en Por hacer como cualquier otro.
 - **Límites:** `limits.maxSchedules` (20) programaciones por proyecto y `limits.maxScheduledPerDay` (24) tickets programados al día; lo que pase del límite se salta y avisa en el panel.
-- **La persona** las ve en la pestaña Autopilot, como lista o como calendario por semana o por mes. El calendario calcula las ocurrencias con la misma regla que el autopilot; las pasadas salen con su resultado del historial, y las de una programación en pausa, atenuadas. Desde el detalle de cada programación puede pausarla, reanudarla, lanzarla ya o borrarla. Un agente no puede reanudar una programación que pausó la persona.
+- **La persona** las ve en la pestaña Programados (junto con las publicaciones de Instagram aprobadas), como lista o como calendario por semana o por mes. El calendario calcula las ocurrencias con la misma regla que el autopilot; las pasadas salen con su resultado del historial, y las de una programación en pausa, atenuadas. Desde el detalle de cada programación puede pausarla, reanudarla, lanzarla ya o borrarla. Un agente no puede reanudar una programación que pausó la persona.
+
+## Artifacts
+
+Si publicas un artifact (una página en claude.ai, o cualquier dirección https) que sirve al proyecto, apúntalo con `add_artifact`: un `title` corto y una `description` de qué es y para qué sirve, que la persona lee antes de abrirlo. Sale en la barra lateral del panel (los tres últimos, y el resto en un desplegable) y se abre en otra pestaña. Si lo vuelves a publicar en la misma dirección, `add_artifact` con esa `url` lo actualiza en vez de duplicarlo. Si deja de valer (otro lo sustituye, era de algo que se descartó), quítalo con `remove_artifact`; la página publicada no se borra. Los de prueba no se apuntan.

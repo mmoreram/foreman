@@ -205,6 +205,7 @@ test('check_back: tiene un máximo, y responder la persona lo reinicia', () => {
   }
   assert.throws(() => bus.checkBack({ agent: 'dev', ticketId: t.id, minutes: 5, reason: 'build' }), /ya has revisado 2 veces[\s\S]*ask_human/);
   bus.askHuman({ agent: 'dev', ticketId: t.id, question: '¿Sigo esperando?' });
+  bus.passToHuman({ agent: 'lead', ticketId: t.id, instructions: '**Qué necesito de ti:** responde a dev en este ticket.' });
   bus.answer({ ticketId: t.id, body: 'Sí' });
   bus.startRun(t.id);
   assert.doesNotThrow(() => bus.checkBack({ agent: 'dev', ticketId: t.id, minutes: 5, reason: 'build' }));
@@ -306,6 +307,8 @@ test('reply: quien abrió un ticket parado (o un planificador) le hace seguir; l
   const t = ticket(bus, { from: 'human', to: 'dev', title: 'Algo' });
   const run = bus.startRun(t.id).run;
   bus.finishRun(run.id, { status: 'ok', result: 'Espero a la suite', sessionId: 's1' });
+  // Before it reaches the person, the planner writes her instructions.
+  bus.passToHuman({ agent: 'lead', ticketId: t.id, instructions: '**Qué necesito de ti:** responde a dev en este ticket.' });
   assert.deepEqual([bus.ticket(t.id).status, bus.ticket(t.id).awaiting], ['waiting', 'human'], 'parado: terminó sin cerrar ni pedir nada');
   const call = (agent: string, args: Record<string, unknown>) => {
     const tool = tools(bus, { agent }).find((x) => x.name === 'reply')!;
@@ -319,6 +322,7 @@ test('reply: quien abrió un ticket parado (o un planificador) le hace seguir; l
   const run2 = bus.startRun(t.id).run;
   bus.askHuman({ agent: 'dev', ticketId: t.id, question: '¿Despliego a producción?' });
   bus.finishRun(run2.id, { status: 'ok', result: 'Pregunto', sessionId: 's1' });
+  bus.passToHuman({ agent: 'lead', ticketId: t.id, instructions: '**Qué necesito de ti:** responde a dev en este ticket.' });
   assert.match(call('lead', { ticket_id: t.id, body: 'Sí, despliega.' }), /sigue esperando a la persona/);
   w = bus.ticket(t.id);
   assert.deepEqual([w.status, w.awaiting], ['waiting', 'human'], 'una aprobación no la da otro agente');

@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { Steps } from './chat.tsx';
 import { DictateButton } from './dictation.tsx';
 import { Markdown } from './markdown.tsx';
+import { StartChoice } from './templates.tsx';
 import { api, clock, duration, Logo, THEME_LABEL, useTheme, useVersion, type ProjectSummary } from './shared.tsx';
 
 type FolderInfo = { folder: string; exists: boolean; empty: boolean; config: string | null; registered: string | null; signals: string[] };
@@ -147,15 +148,9 @@ function PickFolder(props: { first: boolean }) {
                   ? 'No existe todavía: es un proyecto que empieza de cero. La carpeta se crea al final.'
                   : info.empty
                     ? 'Está vacía: es un proyecto que empieza de cero.'
-                    : `Ya tiene cosas${info.signals.length ? ` (${info.signals.join(', ')})` : ''}: el asistente las leerá para entender el proyecto.`}
+                    : `Ya tiene cosas${info.signals.length ? ` (${info.signals.join(', ')})` : ''}: el asistente las leerá para entender el proyecto, y una plantilla no tocará nada de lo que ya hay.`}
               </p>
-              <p class="meta">
-                Hablarás con un asistente de Claude Code, con tu misma suscripción. Solo puede leer la carpeta: te hará unas preguntas y te propondrá
-                el equipo de agentes. Nada se escribe hasta que pulses «Crear el proyecto».
-              </p>
-              <button class="primary" disabled={busy} onClick={start}>
-                Empezar la conversación
-              </button>
+              <StartChoice folder={info.folder} busy={busy} start={start} />
             </>
           )}
         </section>

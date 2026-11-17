@@ -76,7 +76,7 @@ test('consejeros: cada conversación es una sesión suya, solo lee del tablero y
     advisors.send(one.id, 'Y otra cosa');
     const two = advisors.start(a.id, 'Otro tema');
     await until(() => answers(one.id).length === 2 && answers(two.id).length === 1 && !advisors.running().length);
-    assert.match(answers(one.id)[0].body, /^Consejo: Hola \| herramientas: list_agents,who_owns,get_ticket,list_tickets,propose_to_chat,web_fetch$/);
+    assert.match(answers(one.id)[0].body, /^Consejo: Hola \| herramientas: list_agents,who_owns,get_ticket,list_tickets,list_artifacts,add_artifact,remove_artifact,propose_to_chat,web_fetch$/);
     assert.match(answers(one.id)[1].body, /^Consejo: Y otra cosa/, 'lo enviado mientras piensa va en el siguiente turno');
     assert.ok(advisors.store.conversation(one.id).unread);
     advisors.store.markRead(one.id);
