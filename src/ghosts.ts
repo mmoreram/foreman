@@ -1616,7 +1616,8 @@ export class Ghosts {
       model: 'opus',
       cwd: visits,
       prompt: aggregatePrompt(s, runs, stepsOf, metrics, before?.study ?? null),
-      tools: ['Read', 'Grep', 'Glob'],
+      // The visits carry the product's own text, so a page could try to steer Opus: it reads only this folder.
+      tools: 'visits',
       schema: AGGREGATE_SCHEMA,
       steps: (steps) => this.store.set(id, { steps }),
       minutes: 40,
@@ -1852,7 +1853,7 @@ export class Ghosts {
   /** One Claude Code run: its structured answer, and its tool calls as steps. */
   private claude(
     studyId: number,
-    o: { name: string; model: string; cwd: string; prompt: string; system?: string; tools: string[] | null; schema: object; steps?: (s: string[]) => void; mcpEnv?: Record<string, string>; minutes?: number; runId?: number; pulse?: { agent: string; where: string; href: string } },
+    o: { name: string; model: string; cwd: string; prompt: string; system?: string; tools: string[] | 'visits' | null; schema: object; steps?: (s: string[]) => void; mcpEnv?: Record<string, string>; minutes?: number; runId?: number; pulse?: { agent: string; where: string; href: string } },
   ): Promise<ClaudeOut> {
     const { config } = this;
     const mcp = o.mcpEnv ? { mcpServers: { [config.mcpName]: { command: this.mcpCommand[0], args: this.mcpCommand.slice(1), env: o.mcpEnv } } } : { mcpServers: {} };
@@ -1866,11 +1867,14 @@ export class Ghosts {
       '--mcp-config', JSON.stringify(mcp),
       '--strict-mcp-config',
       '--json-schema', JSON.stringify(o.schema),
-      '--disallowedTools', 'WebSearch', 'WebFetch', 'Edit', 'Write', 'NotebookEdit', 'Agent',
+      '--disallowedTools', 'WebSearch', 'WebFetch', 'Edit', 'Write', 'NotebookEdit', 'Agent', ...(o.tools === 'visits' ? ['Bash'] : []),
     ];
     if (o.system !== undefined) {
       // A ghost: nothing of Claude Code's (no coding prompt, no settings, no skills), only its browser.
       args.push('--system-prompt', o.system, '--setting-sources', '', '--disable-slash-commands', '--tools', '', '--allowedTools', `mcp__${config.mcpName}__*`, 'StructuredOutput');
+    } else if (o.tools === 'visits') {
+      // Only the files in its cwd: Read(./**) also scopes Grep and Glob, and the setting refuses any read outside it.
+      args.push('--tools', 'Read,Grep,Glob', '--allowedTools', 'Read(./**)', 'StructuredOutput', '--settings', JSON.stringify({ permissions: { blockReadsOutsideWorkingDirectories: true } }));
     } else if (o.tools?.length) args.push('--allowedTools', ...o.tools, 'StructuredOutput');
     else args.push('--tools', '', '--allowedTools', 'StructuredOutput');
     const logPath = join(dirname(config.db), 'logs', `ghosts-${o.name.replace(/[^a-z0-9]+/gi, '-')}-${now().replace(/[:.]/g, '-')}.log`);

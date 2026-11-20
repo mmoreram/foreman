@@ -274,7 +274,11 @@ test('fantasmas: preparar, revisar, lanzar con su copia del producto, el informe
     assert.ok(all.filter((c) => c.ghost?.includes('personas')).every((c) => c.args[c.args.indexOf('--model') + 1] === 'haiku'), 'las personas, con Haiku');
     const report = all.filter((c) => c.ghost?.includes('informe')).at(-1);
     assert.match(report.cwd, /recorridos$/);
-    assert.deepEqual(list(report.args, '--allowedTools'), ['Read', 'Grep', 'Glob', 'StructuredOutput']);
+    // The visits carry the product's own text: Opus reads only their folder, never the rest of the machine.
+    assert.deepEqual(list(report.args, '--tools'), ['Read,Grep,Glob']);
+    assert.deepEqual(list(report.args, '--allowedTools'), ['Read(./**)', 'StructuredOutput']);
+    assert.ok(list(report.args, '--disallowedTools').includes('Bash'), 'sin Bash');
+    assert.deepEqual(JSON.parse(list(report.args, '--settings')[0]), { permissions: { blockReadsOutsideWorkingDirectories: true } });
     assert.match(report.prompt, /Esperaba: Ver los ramos\. Recibió: Vio «Ramos»/);
     assert.match(report.prompt, /NO cuadra con sus pasos: Dice que pagó/);
     assert.doesNotMatch(report.prompt, /mirar  →/, 'sin los pasos tal cual: están en la carpeta');
