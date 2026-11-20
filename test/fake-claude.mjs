@@ -103,15 +103,38 @@ if (args.includes('--json-schema')) {
       title: 'Tanda de prueba',
       summary: 'Una floristería.',
       pitch: 'Flores a domicilio.',
-      env: { url: 'http://127.0.0.1:{port}/', start: process.env.FAKE_GHOST_START ?? '', setup: '', allow: ['https://cdn.example.com/x', 'no-es-url'], notes: 'Aislada.', perGhost: false },
-      types: [type('Con prisa', 2, { device: 'mobile' }), type('Con calma', 1)],
+      env: { url: 'http://127.0.0.1:{port}/', start: process.env.FAKE_GHOST_START ?? '', setup: '', allow: ['https://cdn.example.com/x', 'no-es-url'], notes: 'Aislada.', perGhost: false, data: 'Cuenta: prueba@example.com' },
+      missing: [{ text: 'No hay tarjeta de pruebas.', blocking: false }, { text: '', blocking: true }],
+      goals: [...prompt.matchAll(/\[perfil (\d+)\]/g)].map((m) => ({ profile: Number(m[1]), goals: [{ goal: 'Comprar un ramo', success: 'Ve «Pedido hecho»' }] })),
     });
+  }
+  if (name.includes('comprobar entorno')) say({ env: { url: 'http://127.0.0.1:{port}/', start: process.env.FAKE_GHOST_START ?? '', setup: '', allow: [], notes: 'Revisado.', perGhost: false, data: '' }, missing: prompt.includes('ARREGLADO') ? [] : [{ text: 'Sigue faltando la tarjeta.', blocking: false }] });
+  if (name.includes('perfil frase')) say({ name: prompt.match(/descripción: (.*)/)?.[1] ?? 'Nuevo', description: 'Alguien.', limitations: ['desconfia', 'inventada'], limits: '', language: 'es-ES', model: 'haiku', patience: 30, goals: [{ goal: 'Mirar', success: 'Ve algo' }] });
+  if (name.includes('perfiles')) {
+    if (prompt.includes('PERFILES-MAL')) say(null);
+    if (process.env.FAKE_PROFILES_SLOW) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_PROFILES_SLOW)));
+    const p = (n, limitations) => ({ name: n, description: `Quien es ${n}`, limitations, limits: '', language: 'es-ES', model: 'haiku', patience: 30, goals: [{ goal: 'Comprar un ramo', success: 'Ve «Pedido hecho»' }] });
+    say({ profiles: [p('Abuela', ['baja-vision']), p('Estudiante', ['movil'])] });
   }
   if (name.includes('personas')) {
     const n = Number(prompt.match(/Crea (\d+) personas/)?.[1] ?? 1);
     say({ people: Array.from({ length: n }, (_, i) => ({ name: `Persona ${i + 1}`, age: 30 + i, bio: 'Vive en Madrid.', quirk: 'Lee poco.' })) });
   }
   if (name.includes('tipo')) say(type(prompt.match(/Cámbialo así: (.*)/)?.[1] ?? prompt.match(/descripción: (.*)/)?.[1] ?? 'Nuevo', 3));
+  if (name.includes('ficha')) {
+    // A ghost's report, from its steps: it says a goal was met that no step shows.
+    const steps = [...prompt.matchAll(/^(\d+)\. /gm)].length;
+    say({
+      summary: `Hizo ${steps} pasos.`,
+      goals: [{ goal: 'x', result: 'logrado', expected: 'Ver los ramos', received: 'Vio «Ramos»', steps: [2, 0, -1] }],
+      issues: [{ kind: 'friccion', text: 'No encuentra el precio', step: 3 }, { kind: 'raro', text: 'Algo', step: 0 }, null],
+      stoppedAt: '',
+      route: 'Inicio → Ramos',
+      consistent: !prompt.includes('Persona 1,'),
+      integrity: 'Dice que pagó y no se ve.',
+      proposals: ['Enseñar el precio', 'b', 'c', 'd'],
+    });
+  }
   if (name.includes('informe')) {
     // A model that answers badly: what isn't an object is dropped, nothing breaks.
     if (prompt.includes('INFORME-RARO')) say({ headline: 'Raro', report: 'x', findings: [null, 5, { title: 'Bien', kind: 'rarísimo', detail: 'd', runs: 'no', evidence: [null] }], actions: [null, { title: 'Una', findings: 'x' }] });
@@ -155,7 +178,7 @@ if (args.includes('--json-schema')) {
     if (link) await call('pulsar', { ref: Number(link) });
     await call('anotar', { tipo: 'friccion', texto: 'No encuentro el precio' });
     mcp.stdin.end();
-    say({ goals: [{ goal: 'Comprar un ramo', result: link ? 'logrado' : 'no', how: `Vi: ${seen.split('\n')[0]}` }], feeling: `Herramientas: ${tools.join(',')}`, opinions: ['Más color'] });
+    say({ goals: [{ goal: 'Comprar un ramo', result: link ? 'logrado' : 'no', how: `Vi: ${seen.split('\n')[0]}`, expected: 'Ver ramos', received: 'Vi ramos' }], feeling: `Herramientas: ${tools.join(',')}`, opinions: ['Más color'] });
   }
   say(null);
 }

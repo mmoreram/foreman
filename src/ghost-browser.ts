@@ -24,6 +24,16 @@ export type BrowserOptions = {
   /** Accept-Language and navigator.language, e.g. «es-ES». */
   language?: string;
   chrome?: string;
+  /** «Móvil viejo»: the CPU four times slower. */
+  slowCpu?: boolean;
+  /** «Baja visión»: 2 is the page at 200 % (half of it fits). */
+  zoom?: number;
+  /** «Temblor»: how far, in CSS px, a click may land from where it aimed. 0, none. */
+  tremor?: number;
+  /** «Solo teclado»: the screen marks what has the focus. */
+  keyboardOnly?: boolean;
+  /** For tests: the randomness of the tremor. */
+  random?: () => number;
 };
 /** What a person wouldn't see, gathered since the last step. */
 export type Tech = { kind: 'console' | 'exception' | 'http' | 'failed' | 'blocked' | 'dialog'; text: string };
@@ -33,13 +43,16 @@ const VIEWPORT: Record<Device, { width: number; height: number; mobile: boolean 
   mobile: { width: 390, height: 780, mobile: true },
 };
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36';
-const KEYS: Record<string, { code: string; key: string; vk: number; text?: string }> = {
+const KEYS: Record<string, { code: string; key: string; vk: number; text?: string; modifiers?: number }> = {
   Enter: { code: 'Enter', key: 'Enter', vk: 13, text: '\r' },
   Tab: { code: 'Tab', key: 'Tab', vk: 9 },
+  'Mayús+Tab': { code: 'Tab', key: 'Tab', vk: 9, modifiers: 8 },
   Escape: { code: 'Escape', key: 'Escape', vk: 27 },
   Backspace: { code: 'Backspace', key: 'Backspace', vk: 8 },
   ArrowDown: { code: 'ArrowDown', key: 'ArrowDown', vk: 40 },
   ArrowUp: { code: 'ArrowUp', key: 'ArrowUp', vk: 38 },
+  ArrowLeft: { code: 'ArrowLeft', key: 'ArrowLeft', vk: 37 },
+  ArrowRight: { code: 'ArrowRight', key: 'ArrowRight', vk: 39 },
   Space: { code: 'Space', key: ' ', vk: 32, text: ' ' },
 };
 export const KEY_NAMES = Object.keys(KEYS);
@@ -57,7 +70,8 @@ export const originOf = (url: string): string | null => {
  * Runs in the page: numbers what can be touched (data-ghost-ref) and returns the page as lines,
  * marking where the screen ends. Hidden things don't appear; a password's value never does.
  */
-const SNAPSHOT = `(() => {
+const SNAPSHOT = (markFocus: boolean) => `(() => {
+  const MARK_FOCUS = ${markFocus};
   const vh = innerHeight;
   document.querySelectorAll('[data-ghost-ref]').forEach((e) => e.removeAttribute('data-ghost-ref'));
   const INTER = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=tab],[role=checkbox],[role=radio],[role=menuitem],[role=switch],[role=option],[contenteditable=""],[contenteditable=true],[onclick]';
@@ -123,7 +137,7 @@ const SNAPSHOT = `(() => {
         flush();
         n++;
         el.setAttribute('data-ghost-ref', String(n));
-        lines.push('[' + n + '] ' + d);
+        lines.push('[' + n + '] ' + d + (MARK_FOCUS && el === document.activeElement ? ' [foco]' : ''));
         continue;
       }
       if (/^h[1-6]$/.test(name)) {
@@ -231,7 +245,9 @@ export class GhostBrowser {
       source: `document.addEventListener('click', (e) => { const a = e.target && e.target.closest && e.target.closest('a[target]'); if (a) a.removeAttribute('target'); }, true);
         window.open = (u) => { if (u) location.href = u; return window; };`,
     });
-    await this.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height, deviceScaleFactor: 1, mobile: vp.mobile });
+    const css = this.viewport();
+    await this.send('Emulation.setDeviceMetricsOverride', { width: css.width, height: css.height, deviceScaleFactor: css.zoom, mobile: vp.mobile });
+    if (this.opts.slowCpu) await this.send('Emulation.setCPUThrottlingRate', { rate: 4 });
     if (vp.mobile) await this.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
     const language = this.opts.language ?? 'es-ES';
     const ua = vp.mobile ? MOBILE_UA : (await this.send('Browser.getVersion', {}, false)).userAgent.replace('HeadlessChrome', 'Chrome');
@@ -361,7 +377,14 @@ export class GhostBrowser {
   }
 
   snapshot(): Promise<{ title: string; url: string; text: string; refs: number; dialog: boolean }> {
-    return this.evaluate(SNAPSHOT);
+    return this.evaluate(SNAPSHOT(!!this.opts.keyboardOnly));
+  }
+
+  /** The viewport in CSS px: at 200 %, half of the screen's. */
+  private viewport() {
+    const vp = VIEWPORT[this.opts.device ?? 'desktop'];
+    const zoom = this.opts.zoom && this.opts.zoom > 1 ? this.opts.zoom : 1;
+    return { width: Math.round(vp.width / zoom), height: Math.round(vp.height / zoom), mobile: vp.mobile, zoom };
   }
 
   private async locate(ref: number) {
@@ -380,15 +403,33 @@ export class GhostBrowser {
   /** Clicks where the element is: if something covers it, that is what gets the click, as for a person. */
   async click(ref: number): Promise<string | null> {
     const at = await this.locate(ref);
+    const tremor = this.opts.tremor ?? 0;
+    if (tremor > 0) {
+      // The hand shakes: the click lands somewhere around the aim, and whatever is there gets it.
+      const random = this.opts.random ?? Math.random;
+      const x = at.x + (random() * 2 - 1) * tremor;
+      const y = at.y + (random() * 2 - 1) * tremor;
+      const hit = await this.evaluate<string | null>(`(() => { const el = document.elementFromPoint(${x}, ${y}); const r = el && el.closest('[data-ghost-ref]'); return r ? r.getAttribute('data-ghost-ref') : null; })()`);
+      await this.mouse(x, y);
+      await this.settle();
+      if (hit !== String(ref)) return hit ? `Te ha temblado la mano: has pulsado [${hit}] en vez de [${ref}].` : `Te ha temblado la mano: has pulsado fuera de [${ref}].`;
+      return null;
+    }
     await this.mouse(at.x, at.y);
     await this.settle();
     return at.covered ? `Algo tapaba [${ref}] («${at.coveredBy}»): el clic fue a eso.` : null;
   }
 
-  async type(ref: number, text: string, submit: boolean) {
-    const at = await this.locate(ref);
-    if (!at.editable) throw new Error(`[${ref}] no es un campo donde se pueda escribir.`);
-    await this.mouse(at.x, at.y);
+  /** Types into a field by its number or, with `null` (keyboard only), into what has the focus. */
+  async type(ref: number | null, text: string, submit: boolean) {
+    if (ref === null) {
+      const editable = await this.evaluate<boolean>(`(() => { const el = document.activeElement; return !!el && (el.isContentEditable || el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !['checkbox', 'radio', 'submit', 'button', 'reset', 'file', 'hidden'].includes((el.type || '').toLowerCase()))); })()`);
+      if (!editable) throw new Error('No hay ningún campo con el foco: muévete con Tab hasta uno.');
+    } else {
+      const at = await this.locate(ref);
+      if (!at.editable) throw new Error(`[${ref}] no es un campo donde se pueda escribir.`);
+      await this.mouse(at.x, at.y);
+    }
     // What it had is replaced, as when a person selects it all and types.
     await this.evaluate(`(() => { const el = document.activeElement; if (el && el.select) el.select(); else if (el && el.isContentEditable) document.execCommand('selectAll'); })()`);
     await this.send('Input.insertText', { text });
@@ -418,14 +459,14 @@ export class GhostBrowser {
   async key(name: string) {
     const k = KEYS[name];
     if (!k) throw new Error(`Tecla desconocida: ${name} (${KEY_NAMES.join(', ')}).`);
-    const base = { key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk };
+    const base = { key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk, ...(k.modifiers ? { modifiers: k.modifiers } : {}) };
     await this.send('Input.dispatchKeyEvent', { type: k.text ? 'keyDown' : 'rawKeyDown', ...base, ...(k.text ? { text: k.text, unmodifiedText: k.text } : {}) });
     await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
     await this.settle();
   }
 
   async scroll(direction: 'abajo' | 'arriba') {
-    const vp = VIEWPORT[this.opts.device ?? 'desktop'];
+    const vp = this.viewport();
     await this.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: vp.width / 2, y: vp.height / 2, deltaX: 0, deltaY: (direction === 'abajo' ? 1 : -1) * vp.height * 0.8 });
     await this.settle(400, 3000);
   }

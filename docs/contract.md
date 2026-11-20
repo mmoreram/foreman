@@ -120,6 +120,10 @@ Cadenas de tickets que se repiten, con parámetros. Al lanzar una (`run_recipe`)
 
 Un agente con `"browser": true` tiene `browse`: abre una página en un Chrome sin ventana, hace pasos (`click`, `fill`, `select`, `press`, `wait`, `wait_for`, `goto`, `scroll`; el destino es un selector CSS o `text=…`) y devuelve el texto, los controles, los errores de la consola y las peticiones que fallan. Deja una captura en el ticket, que ve la persona. Cada llamada empieza sin sesión. Para probar una web local, arráncala aparte y párala al acabar. Diseño en `specs/qa.md`.
 
+## Fantasmas
+
+Foreman prueba el producto con «fantasmas»: usuarios simulados que lo usan con un navegador, sin ver el código, en una copia aislada que levanta el modo simulación del proyecto (el bloque `ghosts` de su `foreman.json`). Si te piden preparar ese modo, sigue el estándar de Foreman, punto por punto, en `../specs/fantasmas.md` desde la carpeta de este contrato (sección *Cómo preparar un proyecto para los fantasmas*): la copia aislada en primer plano con sus datos aparte, que se comporte como en producción, los servicios de fuera simulados, datos de prueba y nunca un manual de uso, y comprobado antes de darlo por hecho. Lo que no se pueda hacer sin cambios grandes no lo inventes: dilo. Al cambiar el bloque hay que reiniciar Foreman.
+
 ## Esperar a otros tickets
 
 A veces un ticket depende de trabajo que ya está en el tablero y no es subticket suyo: otro agente tiene abierto lo que necesitas. Entonces **no** pidas a la persona ni a nadie que te avise, y **no** esperes dentro de tu ejecución comprobando si ya está: eso ocupa el hueco de ejecución y, con una sola tarea a la vez, el otro ticket no llega a empezar nunca.

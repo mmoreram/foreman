@@ -170,7 +170,32 @@ export type Config = {
   checks: Check[];
   /** The plugins the project uses (plugins.ts, specs/plugins.md), with their settings. */
   plugins: ProjectPlugins;
+  /** The project's simulation mode for the ghosts (specs/fantasmas.md), as it declares it; null if it has none. */
+  ghosts: GhostsConfig | null;
 };
+
+/**
+ * A project's simulation mode for the ghosts: how Foreman brings up an isolated copy of the
+ * product and what test data the ghosts get. Declared by the project, so a study uses it as is
+ * instead of guessing it from the repo.
+ */
+export type GhostsConfig = { url: string; start: string; setup: string; perGhost: boolean; allow: string[]; data: string; notes: string };
+
+export function parseGhosts(raw: unknown): GhostsConfig | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('ghosts: tiene que ser un objeto { url, start, setup, perGhost, allow, data, notes }');
+  const r = raw as Record<string, unknown>;
+  const str = (k: string) => {
+    if (r[k] === undefined) return '';
+    if (typeof r[k] !== 'string') throw new Error(`ghosts.${k}: tiene que ser un texto`);
+    return (r[k] as string).trim();
+  };
+  const url = str('url');
+  if (!url) throw new Error('ghosts.url: dónde empiezan los fantasmas (puede llevar {port})');
+  if (r.perGhost !== undefined && typeof r.perGhost !== 'boolean') throw new Error('ghosts.perGhost: true o false');
+  if (r.allow !== undefined && !(Array.isArray(r.allow) && r.allow.every((a) => typeof a === 'string'))) throw new Error('ghosts.allow: una lista de direcciones');
+  return { url, start: str('start'), setup: str('setup'), perGhost: r.perGhost === true, allow: (r.allow as string[] | undefined) ?? [], data: str('data'), notes: str('notes') };
+}
 
 const DEFAULT_LIMITS: Limits = {
   maxConcurrentRuns: 1,
@@ -284,6 +309,7 @@ export function configFrom(raw: any, file: string): Config {
     subagents: parseSubagents(raw.subagents),
     checks: parseChecks(raw.checks),
     plugins: parsePlugins(raw.plugins, agents.map((a) => a.id), raw.planners ?? []),
+    ghosts: parseGhosts(raw.ghosts),
   };
 }
 

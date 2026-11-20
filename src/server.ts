@@ -24,6 +24,7 @@ import { PLUGINS } from './plugins.ts';
 import { folderPath, Setup } from './setup.ts';
 import { checkConn, GlobalMachines, Machines } from './machines.ts';
 import { Ghosts } from './ghosts.ts';
+import { GHOST_LIMITATIONS } from './ghost-profiles.ts';
 import { lanExtra, lanNetworks, setLanExtra } from './lan.ts';
 import { readTodo } from './todo.ts';
 import { runButton } from './buttons.ts';
@@ -150,6 +151,8 @@ function openProject(
   advisors.toChat = (body, title, via) => chat.start(body, title, via).id;
   // Fantasmas (specs/fantasmas.md): simulated users that try the product. Their actions go to the Chat.
   const ghosts = new Ghosts(bus, config, opts.mcpCommand, changed);
+  /** The profiles' panel: the profiles, the limitations to tick, and how a proposal is going. */
+  const ghostProfiles = () => ({ profiles: ghosts.profiles.list(), limitations: GHOST_LIMITATIONS, proposing: ghosts.proposing(), proposeError: ghosts.proposeError() });
   if (chat.agent()) ghosts.toChat = (body, title) => chat.start(body, title).id;
   ghosts.resume();
   // Working in parallel (specs/especificaciones.md): a read-only copy of an agent's conversation
@@ -331,7 +334,7 @@ function openProject(
   watchFile(project.configPath, { interval: 1000 }, () => {
     try {
       const next = loadConfig(project.configPath);
-      Object.assign(config, { agents: next.agents, planners: next.planners, limits: next.limits, defaults: next.defaults, deployAgent: next.deployAgent, deployFixAgent: next.deployFixAgent, loopAgent: next.loopAgent, docsAgent: next.docsAgent, docsAudience: next.docsAudience, guide: next.guide, specs: next.specs, subagents: next.subagents, timezone: next.timezone, autopilot: next.autopilot, humanColor: next.humanColor, claudeBin: next.claudeBin, plugins: next.plugins });
+      Object.assign(config, { agents: next.agents, planners: next.planners, limits: next.limits, defaults: next.defaults, deployAgent: next.deployAgent, deployFixAgent: next.deployFixAgent, loopAgent: next.loopAgent, docsAgent: next.docsAgent, docsAudience: next.docsAudience, guide: next.guide, specs: next.specs, subagents: next.subagents, timezone: next.timezone, autopilot: next.autopilot, humanColor: next.humanColor, claudeBin: next.claudeBin, plugins: next.plugins, ghosts: next.ghosts });
       // The operators live in the database, not in the file.
       bus.syncMachineAgents();
       console.log(`foreman: ${project.id}: configuración recargada (${config.agents.map((a) => a.id).join(', ')})`);
@@ -729,6 +732,7 @@ function openProject(
       if (path === '/api/lan') return send(200, { networks: lanNetworks(lanExtra(bus)).map(({ cidr, from }) => ({ cidr, from })), extra: lanExtra(bus) });
       // Fantasmas: the studies, one of them, one of its ghosts, and a screenshot.
       if (path === '/api/ghosts') return send(200, ghosts.list());
+      if (path === '/api/ghosts/profiles') return send(200, ghostProfiles());
       const gs = path.match(/^\/api\/ghosts\/(\d+)$/);
       if (gs) return send(200, ghosts.view(Number(gs[1])));
       const gr = path.match(/^\/api\/ghost-runs\/(\d+)$/);
@@ -1236,15 +1240,42 @@ function openProject(
         return send(200, { networks: lanNetworks(lanExtra(bus)).map(({ cidr, from }) => ({ cidr, from })), extra: lanExtra(bus) });
       }
       // Fantasmas: a new study (Opus prepares it), the person's edits to its draft, and what it can do.
-      if (path === '/api/ghosts') return send(201, ghosts.create({ note: body.note, total: body.total }));
-      const ga = path.match(/^\/api\/ghosts\/(\d+)\/(update|type|launch|cancel|retry|report|repeat|send|remove)$/);
+      // Perfiles: the project's audience, that studies are made from (ghost-profiles.ts).
+      if (path === '/api/ghosts/profiles') {
+        if (body.fromText !== undefined) await ghosts.profileFromText(String(body.fromText));
+        else ghosts.profiles.create(body);
+        changed();
+        return send(201, ghostProfiles());
+      }
+      if (path === '/api/ghosts/profiles/propose') {
+        ghosts.proposeProfiles(text(body.note));
+        return send(202, ghostProfiles());
+      }
+      const gfs = path.match(/^\/api\/ghosts\/profiles\/from-study\/(\d+)$/);
+      if (gfs) {
+        ghosts.profilesFromStudy(Number(gfs[1]));
+        return send(201, ghostProfiles());
+      }
+      const gp = path.match(/^\/api\/ghosts\/profiles\/(\d+)\/(update|remove|accept)$/);
+      if (gp) {
+        const id = Number(gp[1]);
+        let peopleCleared = false;
+        if (gp[2] === 'update') peopleCleared = ghosts.profiles.update(id, body).peopleCleared;
+        if (gp[2] === 'remove') ghosts.profiles.remove(id);
+        if (gp[2] === 'accept') ghosts.profiles.accept(id);
+        changed();
+        return send(200, { ...ghostProfiles(), peopleCleared });
+      }
+      if (path === '/api/ghosts') return send(201, ghosts.create({ note: body.note, profiles: Array.isArray(body.profiles) ? body.profiles : [] }));
+      const ga = path.match(/^\/api\/ghosts\/(\d+)\/(update|type|launch|cancel|retry|report|repeat|send|remove|recheck)$/);
       if (ga) {
         const id = Number(ga[1]);
         if (ga[2] === 'update') ghosts.update(id, body);
         if (ga[2] === 'type') await ghosts.editType(id, body.index === null || body.index === undefined ? null : Number(body.index), String(body.instruction ?? ''));
-        if (ga[2] === 'launch') ghosts.launch(id);
+        if (ga[2] === 'launch') ghosts.launch(id, body.force === true);
         if (ga[2] === 'cancel') ghosts.cancel(id);
         if (ga[2] === 'retry') ghosts.retry(id);
+        if (ga[2] === 'recheck') ghosts.recheckEnv(id);
         if (ga[2] === 'report') ghosts.reaggregate(id);
         if (ga[2] === 'repeat') return send(201, ghosts.rerun(id));
         if (ga[2] === 'send') ghosts.send(id, body.action === 'all' ? 'all' : Number(body.action));

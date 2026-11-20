@@ -1,4 +1,6 @@
+import { Fragment } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
+import { ProfileEditor, ProfilesSection, type Profile, type ProfilesPayload } from './ghost-profiles.tsx';
 import { Markdown } from './markdown.tsx';
 import { ago, api, duration, SidePanel, url, type State } from './shared.tsx';
 import './styles/ghosts.css';
@@ -28,7 +30,8 @@ type GType = {
   model: 'haiku' | 'sonnet' | 'opus';
   people?: Persona[];
 };
-type Env = { url: string; start: string; setup: string; allow: string[]; notes: string; perGhost: boolean };
+type Env = { url: string; start: string; setup: string; allow: string[]; notes: string; perGhost: boolean; data: string; declared: boolean };
+type Readiness = { ready: boolean; missing: { text: string; blocking: boolean; source: 'foreman' | 'opus' | 'env' }[] };
 type Status = 'preparing' | 'draft' | 'running' | 'aggregating' | 'done' | 'failed' | 'cancelled';
 type Finding = { title: string; kind: 'fallo' | 'friccion' | 'opinion' | 'bien'; detail: string; runs: number[]; evidence: { run: number; step: number; shot?: string | null }[] };
 type Action = { id: number; title: string; why: string; findings: number[]; priority: 'alta' | 'normal' | 'baja'; message: string; sentAt: string | null; conversationId: number | null };
@@ -42,6 +45,9 @@ type Metrics = {
   techErrors: number;
   goalsMet: number;
   goalsTotal: number;
+  doubtful?: number;
+  stops?: { where: string; n: number; runs: number[] }[];
+  techTop?: { text: string; n: number; runs: number[] }[];
   byType: { type: string; n: number; goals: GoalCount[] }[];
   compare: { type: string; goal: string; before: string; now: string }[] | null;
 };
@@ -64,11 +70,22 @@ type Study = {
   metrics: Metrics | null;
   parentId: number | null;
   steps: string[];
+  readiness: Readiness | null;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
 };
-type Verdict = { goals: { goal: string; result: Result; how: string }[]; feeling: string; opinions: string[] };
+type Verdict = { goals: { goal: string; result: Result; how: string; expected?: string; received?: string }[]; feeling: string; opinions: string[] };
+type Review = {
+  summary: string;
+  goals: { goal: string; result: Result; expected: string; received: string; steps: number[] }[];
+  issues: { kind: Finding['kind']; text: string; step: number | null }[];
+  stoppedAt: string;
+  route: string;
+  consistent: boolean;
+  integrity: string;
+  proposals: string[];
+};
 type Result = 'logrado' | 'a medias' | 'no' | 'rendido';
 type Run = {
   id: number;
@@ -78,6 +95,7 @@ type Run = {
   persona: Persona;
   status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
   verdict: Verdict | null;
+  review: Review | null;
   error: string | null;
   actions: number;
   startedAt: string | null;
@@ -101,10 +119,17 @@ const href = (doc: string) => `#/ghosts/f/${encodeURIComponent(doc)}`;
 export function GhostsView(props: { state: State; version: number; doc: string | null; select: (doc: string | null) => void }) {
   const [list, setList] = useState<ListItem[] | null>(null);
   const [creating, setCreating] = useState(false);
+  const [profiles, setProfiles] = useState<ProfilesPayload | null>(null);
+  const [editing, setEditing] = useState<number | 'new' | null>(null);
   const [studyId, runId] = (props.doc ?? '').split('.').map((n) => Number(n) || null);
   useEffect(() => {
     api<ListItem[]>('/api/ghosts').then(setList, () => setList([]));
+    api<ProfilesPayload>('/api/ghosts/profiles').then(setProfiles, () => setProfiles(null));
   }, [props.version]);
+  const accepted = profiles?.profiles.filter((p) => !p.proposed) ?? [];
+  // Where profiles can be copied from: the latest finished study, made before profiles existed or not.
+  const lastStudy = list?.find((s) => s.status === 'done') ?? null;
+  const editingProfile = typeof editing === 'number' ? profiles?.profiles.find((p) => p.id === editing) ?? null : null;
   // On arrival with nothing open: the latest.
   useEffect(() => {
     if (!props.doc && list?.length && matchMedia('(min-width: 721px)').matches) props.select(String(list[0].id));
@@ -113,9 +138,16 @@ export function GhostsView(props: { state: State; version: number; doc: string |
   return (
     <main class={`ghosts ${studyId ? 'has-doc' : ''}`}>
       <nav class="ghosts-list" aria-label="Tandas de fantasmas">
-        <button class="primary ghosts-new" onClick={() => setCreating(true)} disabled={going} title={going ? 'Hay una tanda en marcha' : 'Opus lee el proyecto y te propone la tanda'}>
+        <button
+          class="primary ghosts-new"
+          onClick={() => setCreating(true)}
+          disabled={going || !accepted.length}
+          title={going ? 'Hay una tanda en marcha' : !accepted.length ? 'Primero define los perfiles' : 'Eliges los perfiles y Opus prepara la tanda'}
+        >
           + Nueva tanda
         </button>
+        <ProfilesSection data={profiles} lastStudy={lastStudy} changed={setProfiles} open={setEditing} />
+        {!!list?.length && <h2 class="ghosts-list-head">Tandas</h2>}
         {!list && <p class="meta">Cargando…</p>}
         {list && !list.length && (
           <p class="meta ghosts-intro">
@@ -137,25 +169,43 @@ export function GhostsView(props: { state: State; version: number; doc: string |
       </nav>
       <section class="ghosts-main">
         {studyId ? (
-          <StudyView id={studyId} runId={runId} version={props.version} select={props.select} />
+          <StudyView key={studyId} id={studyId} runId={runId} version={props.version} select={props.select} />
         ) : (
           <p class="meta ghosts-empty">{list?.length ? 'Elige una tanda.' : 'Empieza con «Nueva tanda».'}</p>
         )}
       </section>
-      {creating && <NewStudy close={() => setCreating(false)} created={(id) => (setCreating(false), props.select(String(id)))} />}
+      {creating && <NewStudy profiles={accepted} close={() => setCreating(false)} created={(id) => (setCreating(false), props.select(String(id)))} />}
+      {editing !== null && profiles && (editing === 'new' || editingProfile) && (
+        <ProfileEditor key={String(editing)} profile={editingProfile} limitations={profiles.limitations} close={() => setEditing(null)} saved={setProfiles} />
+      )}
     </main>
   );
 }
 
-function NewStudy(props: { close: () => void; created: (id: number) => void }) {
+/** `total` shared among `n` profiles, as evenly as it goes; the rest to the first ones. */
+function share(total: number, n: number): number[] {
+  const base = Math.floor(total / n);
+  return Array.from({ length: n }, (_, i) => Math.max(1, base + (i < total % n ? 1 : 0)));
+}
+
+function NewStudy(props: { profiles: Profile[]; close: () => void; created: (id: number) => void }) {
   const [note, setNote] = useState('');
-  const [total, setTotal] = useState(20);
+  const [counts, setCounts] = useState<Record<number, number>>(() => Object.fromEntries(props.profiles.map((p, i) => [p.id, share(Math.max(20, props.profiles.length), props.profiles.length)[i]])));
+  const [chosen, setChosen] = useState<number[]>(() => props.profiles.map((p) => p.id));
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const picked = props.profiles.filter((p) => chosen.includes(p.id));
+  const total = picked.reduce((n, p) => n + (counts[p.id] ?? 1), 0);
+  const all = picked.length === props.profiles.length;
+  const toggle = (id: number, on: boolean) => setChosen(on ? [...chosen, id] : chosen.filter((x) => x !== id));
+  const spread = (t: number) => {
+    const parts = share(Math.max(t, picked.length), picked.length);
+    setCounts({ ...counts, ...Object.fromEntries(picked.map((p, i) => [p.id, parts[i]])) });
+  };
   const go = async () => {
     setBusy(true);
     try {
-      props.created((await api<Study>('/api/ghosts', { note, total })).id);
+      props.created((await api<Study>('/api/ghosts', { note, profiles: picked.map((p) => ({ id: p.id, count: counts[p.id] ?? 1 })) })).id);
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -164,21 +214,37 @@ function NewStudy(props: { close: () => void; created: (id: number) => void }) {
   return (
     <SidePanel title="Nueva tanda de fantasmas" close={props.close} config>
       <div class="ghost-form">
-        <p>
-          Opus lee el proyecto (solo lee) y te propone: un resumen del producto, los tipos de usuario con sus objetivos y cómo se comportan, y dónde jugarán los fantasmas. Lo revisas y lo cambias antes de lanzar nada.
-        </p>
+        <p>Eliges quién la prueba de entre tus perfiles y qué quieres probar. Opus lee el proyecto (solo lee), adapta los objetivos de cada perfil y prepara dónde jugarán los fantasmas. Lo revisas antes de lanzar nada.</p>
         <label>
           <span>Qué quieres probar <span class="meta">(opcional)</span></span>
           <textarea rows={4} value={note} placeholder="Por ejemplo: el alta de una familia nueva y la primera semana usando el asistente" onInput={(e) => setNote(e.currentTarget.value)} />
         </label>
+        <fieldset class="ghost-pick">
+          <legend>Perfiles</legend>
+          <label class="check">
+            <input type="checkbox" checked={all} onChange={(e) => setChosen(e.currentTarget.checked ? props.profiles.map((p) => p.id) : [])} />
+            <span>Todos</span>
+          </label>
+          {props.profiles.map((p) => (
+            <div class="ghost-pick-row" key={p.id}>
+              <label class="check">
+                <input type="checkbox" checked={chosen.includes(p.id)} onChange={(e) => toggle(p.id, e.currentTarget.checked)} />
+                <span>{p.name}</span>
+              </label>
+              {chosen.includes(p.id) && (
+                <input type="number" min={1} max={100} value={counts[p.id] ?? 1} aria-label={`Fantasmas de «${p.name}»`} onInput={(e) => setCounts({ ...counts, [p.id]: Math.max(1, Number(e.currentTarget.value) || 1) })} />
+              )}
+            </div>
+          ))}
+        </fieldset>
         <label>
           Cuántos fantasmas en total
-          <input type="number" min={1} max={100} value={total} onInput={(e) => setTotal(Number(e.currentTarget.value) || 1)} />
-          <span class="meta">De 1 a 100. Con decenas se ven las frecuencias: «31 de 40 se pierden en el pago».</span>
+          <input type="number" min={picked.length || 1} max={100} value={total} disabled={!picked.length} onInput={(e) => spread(Number(e.currentTarget.value) || 1)} />
+          <span class="meta">Se reparten a partes iguales entre los perfiles elegidos. De 1 a 100: con decenas se ven las frecuencias («31 de 40 se pierden en el pago»).</span>
         </label>
         {error && <p class="error">{error}</p>}
         <div class="actions">
-          <button class="primary" onClick={go} disabled={busy}>
+          <button class="primary" onClick={go} disabled={busy || !picked.length || total > 100}>
             Preparar la tanda
           </button>
         </div>
@@ -246,17 +312,52 @@ function StudyView(props: { id: number; runId: number | null; version: number; s
       {s.error && s.status !== 'cancelled' && (
         <div class="ghost-callout bad">
           <p>{s.error}</p>
-          {s.status === 'failed' && !s.types.length && <button onClick={() => act('retry')}>Reintentar la preparación</button>}
+          {s.status === 'failed' && !s.summary && !view.runs.length && <button onClick={() => act('retry')}>Reintentar la preparación</button>}
           {s.status === 'failed' && view.runs.some((r) => r.status === 'done') && <button onClick={() => act('report')}>Rehacer el informe</button>}
         </div>
       )}
       {s.status === 'preparing' && <Working title="Opus está leyendo el proyecto para proponerte la tanda" steps={s.steps} />}
-      {s.status === 'draft' && <Draft view={view} onSaved={setView} launch={() => act('launch')} />}
+      {s.status === 'draft' && <Draft view={view} onSaved={setView} launch={(force) => act('launch', { force })} recheck={() => act('recheck')} />}
       {['running', 'aggregating', 'done', 'cancelled', 'failed'].includes(s.status) && s.types.length > 0 && view.runs.length > 0 && (
         <Results view={view} send={(action) => act('send', { action })} open={(run) => props.select(`${s.id}.${run}`)} />
       )}
-      {s.status === 'running' && view.busy && <Working title={view.busy} steps={[]} />}
+      {['running', 'aggregating'].includes(s.status) && view.busy && <Working title={view.busy} steps={[]} />}
       {props.runId && <GhostPanel studyId={s.id} runId={props.runId} version={props.version} close={() => props.select(String(s.id))} />}
+    </div>
+  );
+}
+
+type Tab<T extends string> = { id: T; label: string; count?: string | number; dot?: 'bad' | 'wait' | null };
+
+/** The study's tabs: one row, sticky over the content; arrows move between them. */
+function Tabs<T extends string>(props: { tabs: Tab<T>[]; value: T; set: (t: T) => void; label: string }) {
+  const move = (e: KeyboardEvent) => {
+    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+    const i = props.tabs.findIndex((t) => t.id === props.value);
+    const next = props.tabs[(i + (e.key === 'ArrowRight' ? 1 : props.tabs.length - 1)) % props.tabs.length];
+    props.set(next.id);
+    (e.currentTarget as HTMLElement).querySelector<HTMLElement>(`[data-tab="${next.id}"]`)?.focus();
+    e.preventDefault();
+  };
+  return (
+    <div class="study-tabs" role="tablist" aria-label={props.label} onKeyDown={move}>
+      {props.tabs.map((t) => (
+        <button
+          key={t.id}
+          role="tab"
+          data-tab={t.id}
+          id={`tab-${t.id}`}
+          aria-selected={t.id === props.value}
+          aria-controls={`pane-${t.id}`}
+          tabIndex={t.id === props.value ? 0 : -1}
+          class={t.id === props.value ? 'on' : ''}
+          onClick={() => props.set(t.id)}
+        >
+          {t.label}
+          {t.count !== undefined && <span class="study-tab-count">{t.count}</span>}
+          {t.dot && <span class={`study-tab-dot ${t.dot}`} aria-label={t.dot === 'bad' ? 'algo bloquea' : 'falta algo'} />}
+        </button>
+      ))}
     </div>
   );
 }
@@ -280,7 +381,7 @@ function Working(props: { title: string; steps: string[] }) {
 
 // ── The draft ─────────────────────────────────────────────────────────────
 
-function Draft(props: { view: View; onSaved: (v: View) => void; launch: () => void }) {
+function Draft(props: { view: View; onSaved: (v: View) => void; launch: (force: boolean) => void; recheck: () => void }) {
   const s = props.view.study;
   const [d, setD] = useState({ title: s.title, summary: s.summary, pitch: s.pitch, env: s.env, types: s.types, parallel: s.parallel });
   const [dirty, setDirty] = useState(false);
@@ -320,12 +421,27 @@ function Draft(props: { view: View; onSaved: (v: View) => void; launch: () => vo
   const total = d.types.reduce((n, t) => n + t.count, 0);
   const rounds = Math.ceil(total / Math.max(1, d.parallel));
   const busy = props.view.busy;
+  // What the server says is missing; a study from before it has none, and then only the copy counts.
+  const readiness: Readiness = s.readiness ?? { ready: !!s.env.start, missing: s.env.start ? [] : [{ text: 'No hay una copia aislada del producto: los fantasmas usarían la dirección tal cual.', blocking: true, source: 'foreman' }] };
+  const blocked = !readiness.ready;
+  const [tab, setTab] = useState<'producto' | 'perfiles' | 'entorno'>('producto');
   return (
     <div class="draft">
-      <p class="meta draft-lead">Revísalo antes de lanzar: es lo que van a ser y a hacer los fantasmas. Puedes cambiarlo todo a mano, o pedirle a Opus que cambie un tipo con una frase.</p>
+      <Tabs
+        label="Partes de la tanda"
+        value={tab}
+        set={setTab}
+        tabs={[
+          { id: 'producto', label: 'Producto' },
+          { id: 'perfiles', label: 'Perfiles', count: d.types.length },
+          { id: 'entorno', label: 'Entorno', dot: blocked ? 'bad' : readiness.missing.length ? 'wait' : null },
+        ]}
+      />
+      {busy && <Working title={busy === 'comprobando el entorno' ? 'Opus vuelve a mirar el entorno de pruebas' : busy} steps={[]} />}
 
-      <section class="draft-section">
-        <h2>El producto</h2>
+      {tab === 'producto' && (
+      <section class="draft-section study-pane" role="tabpanel" id="pane-producto" aria-labelledby="tab-producto">
+        <p class="pane-lead">Lo que Opus ha entendido del producto. Si se equivoca aquí, se equivoca en todo lo demás.</p>
         <label>
           Título de la tanda
           <input value={d.title} onInput={(e) => edit({ title: e.currentTarget.value })} />
@@ -333,7 +449,7 @@ function Draft(props: { view: View; onSaved: (v: View) => void; launch: () => vo
         <label>
           Lo que entendió Opus del producto
           <textarea rows={8} value={d.summary} onInput={(e) => edit({ summary: e.currentTarget.value })} />
-          <span class="meta">Si se equivoca aquí, se equivoca en todo lo demás. Los fantasmas no lo leen: es para preparar y para el informe.</span>
+          <span class="meta">Los fantasmas no lo leen: es para preparar y para el informe.</span>
         </label>
         <label>
           Lo que sabe un usuario antes de entrar
@@ -341,23 +457,53 @@ function Draft(props: { view: View; onSaved: (v: View) => void; launch: () => vo
           <span class="meta">Es lo único del producto que sabe cada fantasma, como si se lo hubiera contado un amigo.</span>
         </label>
       </section>
+      )}
 
-      <section class="draft-section">
-        <h2>
-          Tipos de usuario <span class="count">{d.types.length}</span>
-        </h2>
+      {tab === 'perfiles' && (
+      <section class="draft-section study-pane" role="tabpanel" id="pane-perfiles" aria-labelledby="tab-perfiles">
+        <p class="pane-lead">Una copia de tus perfiles con los objetivos de esta tanda. Lo que cambies aquí vale solo para ella; para cambiar el perfil, ábrelo en la barra lateral.</p>
         <div class="ghost-types">
           {d.types.map((t, i) => (
             <TypeCard key={i} t={t} onChange={(x) => setType(i, x)} remove={() => edit({ types: d.types.filter((_, k) => k !== i) })} ai={(text) => ai(i, text)} busy={!!busy} />
           ))}
         </div>
         <AddType ai={(text) => ai(null, text)} busy={!!busy} />
-        {busy && <Working title={busy} steps={[]} />}
       </section>
+      )}
 
-      <section class="draft-section">
-        <h2>Dónde juegan</h2>
+      {tab === 'entorno' && (
+      <section class="draft-section study-pane" role="tabpanel" id="pane-entorno" aria-labelledby="tab-entorno">
+        <p class="pane-lead">
+          Dónde juegan los fantasmas:{' '}
+          {s.env.declared ? (
+            <span class="ghost-env-tag ok" title="El bloque «ghosts» de su foreman.json">el modo simulación del proyecto</span>
+          ) : (
+            <span class="ghost-env-tag" title="El proyecto no tiene un bloque «ghosts» en su foreman.json">propuesto por Opus</span>
+          )}
+        </p>
+        {readiness.missing.length > 0 && (
+          <div class={`ghost-callout ${blocked ? 'bad' : 'wait'} ghost-missing`}>
+            <strong>{blocked ? 'Falta algo para lanzar sin riesgo' : 'Lo que le falta al modo simulación'}</strong>
+            <ul>
+              {readiness.missing.map((m, i) => (
+                <li key={i} class={m.blocking ? 'blocking' : ''}>
+                  {m.blocking && <span class="ghost-kind fallo">Bloquea</span>} {m.text}
+                </li>
+              ))}
+            </ul>
+            <p class="meta">Si el proyecto ya lo ha arreglado (su modo simulación en el foreman.json), vuelve a comprobarlo: se revisa solo el entorno y lo demás se queda como lo tienes.</p>
+            <button onClick={props.recheck} disabled={!!busy || dirty} title={dirty ? 'Guarda antes tus cambios' : undefined}>
+              Volver a comprobar el entorno
+            </button>
+          </div>
+        )}
+        {readiness.missing.length === 0 && (
+          <button class="link" onClick={props.recheck} disabled={!!busy || dirty}>
+            Volver a comprobar el entorno
+          </button>
+        )}
         {d.env.notes && <div class="ghost-callout wait"><Markdown text={d.env.notes} /></div>}
+        <h3>La copia del producto</h3>
         <label>
           Dirección donde empiezan
           <input class="mono" value={d.env.url} onInput={(e) => edit({ env: { ...d.env, url: e.currentTarget.value } })} placeholder="http://127.0.0.1:{port}/" />
@@ -377,20 +523,28 @@ function Draft(props: { view: View; onSaved: (v: View) => void; launch: () => vo
             </span>
           </label>
         )}
+        <h3>La entrada de cada fantasma</h3>
         <label>
           <span>Comando por fantasma <span class="meta">(opcional)</span></span>
           <textarea class="mono" rows={2} value={d.env.setup} onInput={(e) => edit({ env: { ...d.env, setup: e.currentTarget.value } })} />
-          <span class="meta">Con FOREMAN_GHOST_N y FOREMAN_GHOST_NAME; su última línea es la dirección de entrada de ese fantasma (una invitación, una cuenta de prueba).</span>
+          <span class="meta">Con FOREMAN_GHOST_PROFILE y FOREMAN_GHOST_PROFILE_NAME (su perfil), FOREMAN_GHOST_N y FOREMAN_GHOST_NAME; su última línea es la dirección de entrada de ese fantasma (una invitación, una cuenta de prueba).</span>
         </label>
+        <h3>Lo que pueden usar</h3>
         <label>
           <span>Otras webs que pueden visitar <span class="meta">(una por línea; el resto se bloquea)</span></span>
           <textarea class="mono" rows={2} value={d.env.allow.join('\n')} onInput={(e) => edit({ env: { ...d.env, allow: e.currentTarget.value.split('\n').map((x) => x.trim()).filter(Boolean) } })} />
+        </label>
+        <label>
+          <span>Datos de prueba para los fantasmas <span class="meta">(opcional)</span></span>
+          <textarea rows={3} value={d.env.data} onInput={(e) => edit({ env: { ...d.env, data: e.currentTarget.value } })} placeholder="Cuenta: demo@example.com / contraseña: prueba1234 · Tarjeta de pruebas: 4242 4242 4242 4242" />
+          <span class="meta">Cuentas, contraseñas o una tarjeta de pruebas, que cada fantasma recibe tal cual. Nunca cómo se usa el producto: eso lo tienen que descubrir ellos.</span>
         </label>
         <label>
           Notas para ti
           <textarea rows={3} value={d.env.notes} onInput={(e) => edit({ env: { ...d.env, notes: e.currentTarget.value } })} />
         </label>
       </section>
+      )}
 
       <div class="draft-launch">
         <div>
@@ -411,6 +565,15 @@ function Draft(props: { view: View; onSaved: (v: View) => void; launch: () => vo
               Al lanzar, Foreman ejecuta en la raíz del repo{d.env.perGhost ? ', una vez por fantasma' : ''}: <code>{d.env.start}</code>
             </p>
           )}
+          {blocked && tab !== 'entorno' && (
+            <p class="meta">
+              El entorno no está listo:{' '}
+              <button class="link" onClick={() => setTab('entorno')}>
+                mira lo que falta
+              </button>
+              .
+            </p>
+          )}
           {!props.view.chrome && <p class="error">No encuentro Chrome en esta máquina: los fantasmas lo necesitan.</p>}
         </div>
         <div class="actions">
@@ -419,9 +582,23 @@ function Draft(props: { view: View; onSaved: (v: View) => void; launch: () => vo
               Guardar cambios
             </button>
           )}
-          <button class="primary" disabled={saving || !!busy || !d.types.length || !props.view.chrome} onClick={async () => (!dirty || (await save())) && props.launch()}>
-            Lanzar
-          </button>
+          {blocked ? (
+            <button
+              class="danger"
+              disabled={saving || !!busy || !d.types.length || !props.view.chrome}
+              title="El entorno no está listo: mira lo que falta en «Entorno»"
+              onClick={async () => {
+                if (!confirm('El entorno de pruebas no está listo (mira «Entorno»). Si los fantasmas acaban en producción, crearán datos de verdad. ¿Lanzar igualmente?')) return;
+                if (!dirty || (await save())) props.launch(true);
+              }}
+            >
+              Lanzar igualmente
+            </button>
+          ) : (
+            <button class="primary" disabled={saving || !!busy || !d.types.length || !props.view.chrome} onClick={async () => (!dirty || (await save())) && props.launch(false)}>
+              Lanzar
+            </button>
+          )}
         </div>
       </div>
       {error && <p class="error">{error}</p>}
@@ -575,7 +752,7 @@ function AddType(props: { ai: (text: string) => void; busy: boolean }) {
         setText('');
       }}
     >
-      <input value={text} placeholder="Añadir un tipo: descríbelo en una frase («un adolescente que lo usa para sus abuelos»)" onInput={(e) => setText(e.currentTarget.value)} />
+      <input value={text} placeholder="Añadir alguien solo a esta tanda: descríbelo en una frase («un adolescente que lo usa para sus abuelos»)" onInput={(e) => setText(e.currentTarget.value)} />
       <button disabled={!text.trim() || props.busy}>Añadir</button>
     </form>
   );
@@ -583,47 +760,203 @@ function AddType(props: { ai: (text: string) => void; busy: boolean }) {
 
 // ── Going, and the report ─────────────────────────────────────────────────
 
+type ResultTab = 'informe' | 'hallazgos' | 'fantasmas' | 'comparacion' | 'planteamiento';
+
 function Results(props: { view: View; send: (action: number | 'all') => void; open: (run: number) => void }) {
   const { study: s, runs } = props.view;
   const m = s.metrics;
   const unsent = s.actions.filter((a) => !a.sentAt).length;
   const ended = runs.filter((r) => ['done', 'failed', 'cancelled'].includes(r.status)).length;
+  const going = ['running', 'aggregating'].includes(s.status);
+  // Going, what there is to see is the ghosts; finished, the report.
+  const [tab, setTab] = useState<ResultTab>(s.status === 'running' ? 'fantasmas' : 'informe');
+  const tabs: Tab<ResultTab>[] = [
+    { id: 'informe', label: 'Informe' },
+    { id: 'hallazgos', label: 'Hallazgos', count: s.findings.length || undefined },
+    { id: 'fantasmas', label: 'Fantasmas', count: going ? `${ended}/${runs.length}` : runs.length },
+    ...(m?.compare?.length ? [{ id: 'comparacion' as const, label: 'Comparación' }] : []),
+    { id: 'planteamiento', label: 'Planteamiento' },
+  ];
+  const pane = (id: ResultTab) => ({ role: 'tabpanel' as const, id: `pane-${id}`, 'aria-labelledby': `tab-${id}`, class: 'study-pane' });
   return (
     <div class="results">
-      {s.status === 'aggregating' && <Working title="Opus está agrupando lo que les ha pasado y escribiendo el informe" steps={[]} />}
-      {s.headline && <p class="ghost-headline">{s.headline}</p>}
-      {m && (
-        <dl class="ghost-numbers">
-          <div>
-            <dt>Objetivos logrados</dt>
-            <dd>
-              {m.goalsMet} <small>de {m.goalsTotal}</small>
-            </dd>
-          </div>
-          <div>
-            <dt>Se rindieron</dt>
-            <dd>
-              {m.gaveUp} <small>de {m.finished}</small>
-            </dd>
-          </div>
-          <div>
-            <dt>Acciones de media</dt>
-            <dd>{m.avgActions}</dd>
-          </div>
-          <div>
-            <dt>Errores técnicos</dt>
-            <dd>{m.techErrors}</dd>
-          </div>
-        </dl>
+      <Tabs label="Resultados de la tanda" value={tab} set={setTab} tabs={tabs} />
+
+      {tab === 'informe' && (
+        <div {...pane('informe')}>
+          {s.status === 'aggregating' && !props.view.busy && <Working title="Opus está agrupando las fichas de los fantasmas y escribiendo el informe" steps={[]} />}
+          {!m && s.status === 'running' && (
+            <div class="study-empty">
+              <p>El informe sale cuando terminen los fantasmas.</p>
+              <p class="meta">
+                Han terminado {ended} de {runs.length}.{' '}
+                <button class="link" onClick={() => setTab('fantasmas')}>
+                  Verlos ahora
+                </button>
+              </p>
+            </div>
+          )}
+          {s.headline && <p class="ghost-headline">{s.headline}</p>}
+          {m && (
+            <dl class="ghost-numbers">
+              <div>
+                <dt>Objetivos logrados</dt>
+                <dd>
+                  {m.goalsMet} <small>de {m.goalsTotal}</small>
+                </dd>
+              </div>
+              <div>
+                <dt>Se rindieron</dt>
+                <dd>
+                  {m.gaveUp} <small>de {m.finished}</small>
+                </dd>
+              </div>
+              <div>
+                <dt>Acciones de media</dt>
+                <dd>{m.avgActions}</dd>
+              </div>
+              <div>
+                <dt>Errores técnicos</dt>
+                <dd>{m.techErrors}</dd>
+              </div>
+              {!!m.doubtful && (
+                <div title="Fantasmas cuyo veredicto no cuadra con lo que se ve en sus pasos, según su ficha">
+                  <dt>Veredictos que no cuadran</dt>
+                  <dd>
+                    {m.doubtful} <small>de {m.finished}</small>
+                  </dd>
+                </div>
+              )}
+            </dl>
+          )}
+          {m && <GoalBars metrics={m} />}
+          {s.actions.length > 0 && (
+            <section class="results-section">
+              <div class="results-section-head">
+                <h2>Qué proponen</h2>
+                {unsent > 1 && (
+                  <button class="primary" onClick={() => props.send('all')}>
+                    Pasar todas al Chat
+                  </button>
+                )}
+              </div>
+              <ol class="ghost-actions">
+                {s.actions.map((a) => (
+                  <li key={a.id} class={`prio-${a.priority}`}>
+                    <div>
+                      <strong>{a.title}</strong> <span class={`ghost-prio ${a.priority}`}>{a.priority}</span>
+                      <p class="meta">{a.why}</p>
+                    </div>
+                    {a.sentAt ? (
+                      <a href={`#/chat/c/${a.conversationId}`} class="ghost-sent">
+                        Pasada al Chat ›
+                      </a>
+                    ) : (
+                      <button onClick={() => props.send(a.id)}>Pasar al Chat</button>
+                    )}
+                  </li>
+                ))}
+              </ol>
+            </section>
+          )}
+          {s.report && (
+            <section class="results-section">
+              <details open={!s.findings.length}>
+                <summary>
+                  <h2>El informe completo</h2>
+                </summary>
+                <div class="ghost-report">
+                  <Markdown text={s.report} />
+                </div>
+              </details>
+            </section>
+          )}
+        </div>
       )}
-      {m && <GoalBars metrics={m} />}
-      {m?.compare && m.compare.length > 0 && (
-        <section class="results-section">
-          <h2>Frente a la tanda anterior</h2>
+
+      {tab === 'hallazgos' && (
+        <div {...pane('hallazgos')}>
+          {!s.findings.length && !m?.stops?.length && <p class="study-empty meta">{going ? 'Los hallazgos salen con el informe, cuando terminen los fantasmas.' : 'El informe no ha agrupado ningún hallazgo.'}</p>}
+          {s.findings.length > 0 && (
+            <section class="results-section">
+              <h2>Lo que les ha pasado</h2>
+              <ul class="ghost-findings">
+                {s.findings.map((f, i) => (
+                  <li key={i} class={`kind-${f.kind}`}>
+                    <div class="finding-head">
+                      <span class={`ghost-kind ${f.kind}`}>{KIND[f.kind]}</span>
+                      <strong>{f.title}</strong>
+                      <span class="meta">
+                        {f.runs.length} de {runs.length}
+                      </span>
+                    </div>
+                    <p>{f.detail}</p>
+                    {f.evidence.length > 0 && (
+                      <div class="finding-evidence">
+                        {f.evidence.map((e, k) => {
+                          const r = runs.find((x) => x.id === e.run);
+                          return (
+                            <a key={k} href={href(`${s.id}.${e.run}.${e.step}`)} title={`Paso ${e.step} de ${r?.persona.name ?? `fantasma ${e.run}`}`}>
+                              {e.shot ? <img src={shot(s.id, e.shot)} alt="" loading="lazy" /> : <span class="finding-noshot meta">sin pantalla</span>}
+                              <span class="meta">
+                                {r?.persona.name ?? `#${e.run}`} · paso {e.step}
+                              </span>
+                            </a>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          {!!m?.stops?.length && (
+            <section class="results-section">
+              <h2>Dónde se paran</h2>
+              <p class="meta">La última pantalla de los que no lograron todos sus objetivos.</p>
+              <ul class="ghost-tally">
+                {m.stops.map((x, i) => (
+                  <li key={i}>
+                    <strong>{x.n}</strong> <span class="mono">{x.where}</span> <RunLinks studyId={s.id} runs={runs} ids={x.runs} />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          {!!m?.techTop?.some((x) => x.n > 1) && (
+            <section class="results-section">
+              <h2>Errores técnicos que se repiten</h2>
+              <p class="meta">Los fantasmas no los ven; ayudan a explicar un fallo.</p>
+              <ul class="ghost-tally">
+                {m.techTop.filter((x) => x.n > 1).map((x, i) => (
+                  <li key={i}>
+                    <strong>{x.n}</strong> <span class="mono">{x.text}</span> <RunLinks studyId={s.id} runs={runs} ids={x.runs} />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+        </div>
+      )}
+
+      {tab === 'fantasmas' && (
+        <div {...pane('fantasmas')}>
+          <div class="ghost-grid">
+            {runs.map((r) => (
+              <GhostCard key={r.id} run={r} studyId={s.id} patience={s.types[r.typeIdx]?.patience ?? 30} open={() => props.open(r.id)} />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === 'comparacion' && m?.compare && (
+        <div {...pane('comparacion')}>
+          <p class="pane-lead">Los mismos perfiles y las mismas personas que la tanda que repite: cuántos logran cada objetivo, antes y ahora.</p>
           <table class="ghost-compare">
             <thead>
               <tr>
-                <th>Tipo</th>
+                <th>Perfil</th>
                 <th>Objetivo</th>
                 <th>Antes</th>
                 <th>Ahora</th>
@@ -642,94 +975,107 @@ function Results(props: { view: View; send: (action: number | 'all') => void; op
               ))}
             </tbody>
           </table>
-        </section>
+        </div>
       )}
-      {s.actions.length > 0 && (
-        <section class="results-section">
-          <div class="results-section-head">
-            <h2>Qué proponen</h2>
-            {unsent > 1 && (
-              <button class="primary" onClick={() => props.send('all')}>
-                Pasar todas al Chat
-              </button>
-            )}
-          </div>
-          <ol class="ghost-actions">
-            {s.actions.map((a) => (
-              <li key={a.id} class={`prio-${a.priority}`}>
-                <div>
-                  <strong>{a.title}</strong> <span class={`ghost-prio ${a.priority}`}>{a.priority}</span>
-                  <p class="meta">{a.why}</p>
-                </div>
-                {a.sentAt ? (
-                  <a href={`#/chat/c/${a.conversationId}`} class="ghost-sent">
-                    Pasada al Chat ›
-                  </a>
-                ) : (
-                  <button onClick={() => props.send(a.id)}>Pasar al Chat</button>
-                )}
-              </li>
-            ))}
-          </ol>
-        </section>
+
+      {tab === 'planteamiento' && (
+        <div {...pane('planteamiento')}>
+          <Plan study={s} />
+        </div>
       )}
-      {s.findings.length > 0 && (
-        <section class="results-section">
-          <h2>Lo que les ha pasado</h2>
-          <ul class="ghost-findings">
-            {s.findings.map((f, i) => (
-              <li key={i} class={`kind-${f.kind}`}>
-                <div class="finding-head">
-                  <span class={`ghost-kind ${f.kind}`}>{KIND[f.kind]}</span>
-                  <strong>{f.title}</strong>
-                  <span class="meta">
-                    {f.runs.length} de {runs.length}
-                  </span>
-                </div>
-                <p>{f.detail}</p>
-                {f.evidence.length > 0 && (
-                  <div class="finding-evidence">
-                    {f.evidence.map((e, k) => {
-                      const r = runs.find((x) => x.id === e.run);
-                      return (
-                        <a key={k} href={href(`${s.id}.${e.run}.${e.step}`)} title={`Paso ${e.step} de ${r?.persona.name ?? `fantasma ${e.run}`}`}>
-                          {e.shot ? <img src={shot(s.id, e.shot)} alt="" loading="lazy" /> : <span class="finding-noshot meta">sin pantalla</span>}
-                          <span class="meta">
-                            {r?.persona.name ?? `#${e.run}`} · paso {e.step}
-                          </span>
-                        </a>
-                      );
-                    })}
-                  </div>
-                )}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-      {s.report && (
-        <section class="results-section">
-          <details open={!s.findings.length}>
-            <summary>
-              <h2>El informe completo</h2>
-            </summary>
-            <div class="ghost-report">
-              <Markdown text={s.report} />
-            </div>
-          </details>
-        </section>
-      )}
+    </div>
+  );
+}
+
+/** What the study was launched with, to read: the product, its profiles and where they played. */
+function Plan(props: { study: Study }) {
+  const s = props.study;
+  return (
+    <div class="plan">
       <section class="results-section">
-        <h2>
-          Los fantasmas <span class="count">{ended}/{runs.length}</span>
-        </h2>
-        <div class="ghost-grid">
-          {runs.map((r) => (
-            <GhostCard key={r.id} run={r} studyId={s.id} patience={s.types[r.typeIdx]?.patience ?? 30} open={() => props.open(r.id)} />
-          ))}
+        <h2>Producto</h2>
+        <p class="plan-pitch">{s.pitch}</p>
+        <div class="ghost-report">
+          <Markdown text={s.summary} />
         </div>
       </section>
+      <section class="results-section">
+        <h2>
+          Perfiles <span class="count">{s.types.length}</span>
+        </h2>
+        <ul class="plan-types">
+          {s.types.map((t, i) => (
+            <li key={i}>
+              <div class="plan-type-head">
+                <strong>{t.name}</strong>
+                <span class="meta">
+                  {t.count} {t.count === 1 ? 'fantasma' : 'fantasmas'}
+                </span>
+              </div>
+              <p class="meta">{t.who}</p>
+              {t.limits && <p class="plan-limits">{t.limits}</p>}
+              <ol class="ghost-goals">
+                {t.goals.map((g, k) => (
+                  <li key={k}>
+                    {g.goal} <span class="meta">— lo logra si {g.success.charAt(0).toLowerCase() + g.success.slice(1)}</span>
+                  </li>
+                ))}
+              </ol>
+            </li>
+          ))}
+        </ul>
+      </section>
+      <section class="results-section">
+        <h2>Entorno</h2>
+        <dl class="plan-env">
+          <dt>Dirección</dt>
+          <dd class="mono">{s.env.url}</dd>
+          {s.env.start && (
+            <>
+              <dt>Copia del producto</dt>
+              <dd class="mono">
+                {s.env.start}
+                {s.env.perGhost ? ' (una por fantasma)' : ''}
+              </dd>
+            </>
+          )}
+          {s.env.setup && (
+            <>
+              <dt>Entrada de cada fantasma</dt>
+              <dd class="mono">{s.env.setup}</dd>
+            </>
+          )}
+          {s.env.data && (
+            <>
+              <dt>Datos de prueba</dt>
+              <dd>{s.env.data}</dd>
+            </>
+          )}
+          {s.env.allow.length > 0 && (
+            <>
+              <dt>Otras webs</dt>
+              <dd class="mono">{s.env.allow.join(', ')}</dd>
+            </>
+          )}
+        </dl>
+      </section>
     </div>
+  );
+}
+
+/** Who a count is about: their names, each opening the ghost. */
+function RunLinks(props: { studyId: number; runs: Run[]; ids: number[] }) {
+  const shown = props.ids.slice(0, 6);
+  return (
+    <span class="meta ghost-runlinks">
+      {shown.map((id, i) => (
+        <Fragment key={id}>
+          {i > 0 && ', '}
+          <a href={href(`${props.studyId}.${id}`)}>{props.runs.find((r) => r.id === id)?.persona.name ?? `#${id}`}</a>
+        </Fragment>
+      ))}
+      {props.ids.length > shown.length && ` y ${props.ids.length - shown.length} más`}
+    </span>
   );
 }
 
@@ -746,7 +1092,7 @@ function GoalBars(props: { metrics: Metrics }) {
       {props.metrics.byType.map((t) => (
         <div key={t.type} class="goal-type">
           <h3>
-            {t.type} <span class="meta">{t.n} terminados</span>
+            {t.type} <span class="meta">{t.n} {t.n === 1 ? "terminado" : "terminados"}</span>
           </h3>
           {t.goals.map((g) => {
             const total = g.logrado + g['a medias'] + g.no + g.rendido;
@@ -834,6 +1180,14 @@ function GhostPanel(props: { studyId: number; runId: number; version: number; cl
                 <li key={i}>
                   <span class={`ghost-dot ${g.result.replace(' ', '-')}`} /> <strong>{g.goal}</strong>: {RESULT[g.result]}
                   <p class="meta">{g.how}</p>
+                  {(g.expected || g.received) && (
+                    <dl class="ghost-expect">
+                      <dt>Esperaba</dt>
+                      <dd>{g.expected || '—'}</dd>
+                      <dt>Se encontró</dt>
+                      <dd>{g.received || '—'}</dd>
+                    </dl>
+                  )}
                 </li>
               ))}
             </ul>
@@ -858,6 +1212,7 @@ function GhostPanel(props: { studyId: number; runId: number; version: number; cl
             </ol>
           )
         )}
+        {r.review ? <ReviewCard review={r.review} studyId={props.studyId} runId={r.id} /> : r.status === 'done' && <p class="meta">Su ficha se escribe al terminar (Haiku lee todos sus pasos).</p>}
         <h3>Paso a paso</h3>
         <ol class="ghost-steps">
           {steps.map((x) => (
@@ -901,5 +1256,68 @@ function GhostPanel(props: { studyId: number; runId: number; version: number; cl
         </div>
       )}
     </SidePanel>
+  );
+}
+
+/** A ghost's report, written by Haiku from its steps: what it expected and got, and whether its word holds. */
+function ReviewCard(props: { review: Review; studyId: number; runId: number }) {
+  const f = props.review;
+  const step = (n: number) => (
+    <a key={n} href={href(`${props.studyId}.${props.runId}.${n}`)}>
+      paso {n}
+    </a>
+  );
+  return (
+    <section class="ghost-review">
+      <h3>
+        Su ficha <span class="meta">(Haiku, leyendo sus pasos)</span>
+      </h3>
+      {!f.consistent && (
+        <div class="ghost-callout bad">
+          <strong>Lo que dice no cuadra con lo que hizo.</strong> {f.integrity}
+        </div>
+      )}
+      {f.summary && <p>{f.summary}</p>}
+      <ul class="ghost-review-goals">
+        {f.goals.map((g, i) => (
+          <li key={i}>
+            <span class={`ghost-dot ${g.result.replace(' ', '-')}`} /> <strong>{g.goal}</strong>: {RESULT[g.result]}
+            {g.steps.length > 0 && <span class="meta"> · {g.steps.map((n, k) => (k ? [', ', step(n)] : step(n)))}</span>}
+            <dl class="ghost-expect">
+              <dt>Esperaba</dt>
+              <dd>{g.expected || '—'}</dd>
+              <dt>Se encontró</dt>
+              <dd>{g.received || '—'}</dd>
+            </dl>
+          </li>
+        ))}
+      </ul>
+      {f.issues.length > 0 && (
+        <ul class="ghost-review-issues">
+          {f.issues.map((x, i) => (
+            <li key={i}>
+              <span class={`ghost-kind ${x.kind}`}>{KIND[x.kind] ?? x.kind}</span> {x.text}
+              {x.step ? <span class="meta"> · {step(x.step)}</span> : null}
+            </li>
+          ))}
+        </ul>
+      )}
+      {f.stoppedAt && (
+        <p>
+          <strong>Se paró:</strong> {f.stoppedAt}
+        </p>
+      )}
+      {f.route && <p class="meta">Recorrido: {f.route}</p>}
+      {f.proposals.length > 0 && (
+        <>
+          <h4>Qué cambiaría</h4>
+          <ul>
+            {f.proposals.map((x, i) => (
+              <li key={i}>{x}</li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
   );
 }

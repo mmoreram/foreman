@@ -1080,6 +1080,7 @@ CREATE TABLE IF NOT EXISTS ghost_studies (
   metrics TEXT,
   parent_id INTEGER,
   steps TEXT,
+  readiness TEXT,
   created_at TEXT NOT NULL,
   started_at TEXT,
   finished_at TEXT
@@ -1094,12 +1095,30 @@ CREATE TABLE IF NOT EXISTS ghost_runs (
   status TEXT NOT NULL,
   entry_url TEXT,
   verdict TEXT,
+  review TEXT,
   error TEXT,
   actions INTEGER NOT NULL DEFAULT 0,
   started_at TEXT,
   finished_at TEXT
 );
 CREATE INDEX IF NOT EXISTS ghost_runs_study ON ghost_runs(study_id, id);
+CREATE TABLE IF NOT EXISTS ghost_profiles (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  limitations TEXT NOT NULL DEFAULT '[]',
+  limits TEXT NOT NULL DEFAULT '',
+  device TEXT NOT NULL DEFAULT 'desktop',
+  network TEXT NOT NULL DEFAULT 'normal',
+  patience INTEGER NOT NULL DEFAULT 30,
+  language TEXT NOT NULL DEFAULT 'es-ES',
+  model TEXT NOT NULL DEFAULT 'haiku',
+  goals TEXT NOT NULL DEFAULT '[]',
+  people TEXT NOT NULL DEFAULT '[]',
+  proposed INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS ghost_steps (
   id INTEGER PRIMARY KEY,
   run_id INTEGER NOT NULL,
@@ -1574,6 +1593,11 @@ export class Bus {
     if (!advisorConversationColumns.has('context_at')) this.db.exec('ALTER TABLE advisor_conversations ADD COLUMN context_at TEXT');
     if (!advisorConversationColumns.has('auto_compact')) this.db.exec('ALTER TABLE advisor_conversations ADD COLUMN auto_compact INTEGER NOT NULL DEFAULT 1');
     if (!advisorConversationColumns.has('compactions')) this.db.exec('ALTER TABLE advisor_conversations ADD COLUMN compactions TEXT');
+    // Fantasmas: what a study's environment lacks (readiness), and each ghost's report written from its steps (review).
+    const ghostStudyColumns = new Set(this.db.prepare('PRAGMA table_info(ghost_studies)').all().map((c) => String(c.name)));
+    if (!ghostStudyColumns.has('readiness')) this.db.exec('ALTER TABLE ghost_studies ADD COLUMN readiness TEXT');
+    const ghostRunColumns = new Set(this.db.prepare('PRAGMA table_info(ghost_runs)').all().map((c) => String(c.name)));
+    if (!ghostRunColumns.has('review')) this.db.exec('ALTER TABLE ghost_runs ADD COLUMN review TEXT');
     const commandColumns = new Set(this.db.prepare('PRAGMA table_info(machine_commands)').all().map((c) => String(c.name)));
     if (!commandColumns.has('actor')) this.db.exec('ALTER TABLE machine_commands ADD COLUMN actor TEXT');
     if (!machineColumns.has('user')) {
