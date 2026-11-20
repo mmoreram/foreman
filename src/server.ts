@@ -12,7 +12,7 @@ import { globalUsage, loadPrices, pricesPath, savePrices, summarize, type UsageR
 import { Chat } from './chat.ts';
 import { ACTIONS, Actions, COLLECTIONS } from './actions.ts';
 import { advisorFolders, Advisors } from './advisors.ts';
-import { askClaude, Dispatcher, explainTicket, forkClaude, probeQuota } from './dispatcher.ts';
+import { askClaude, Dispatcher, explainTicket, forkClaude, probeQuota, QUOTA_PROBE_GAP_MS, quotaProbeDue } from './dispatcher.ts';
 import { LOOP_MEASURE_TIMEOUT_S, weeklyPace } from './loop.ts';
 import { runCheck } from './checks.ts';
 import { catalogView } from './catalog.ts';
@@ -36,8 +36,8 @@ const RESTART_CODE = 75;
 /** An uploaded brain document, as base64. */
 
 const MAX_BODY = 256 * 1024;
-/** How old the plan usage can get before the server asks for it again (only while the panel is open). */
-const QUOTA_STALE_MS = 10 * 60_000;
+/** When serve last probed the plan usage, from any project: the usage is one for all of them. */
+let lastQuotaProbe = 0;
 /** A new ticket can carry images, sent as base64 (a third bigger than the files). */
 const MAX_TICKET_BODY = MAX_BODY + Math.ceil((MAX_IMAGES * MAX_IMAGE_BYTES * 4) / 3);
 
@@ -252,12 +252,14 @@ function openProject(
   setInterval(() => {
     for (const c of clients) c.write(': ping\n\n');
   }, 25_000);
-  // Plan usage comes with every run. When nothing has run for a while and the panel is open,
-  // ask for it with a minimal call so the numbers at the top stay current.
+  // Plan usage comes with every run (rate_limit_event). With nothing running and the panel open,
+  // ask for it with a minimal call only when it's an hour old or a window has reset since
+  // (quotaProbeDue); the loop asks when it's about to decide on it.
   let probing = false;
   const refreshQuota = async () => {
     if (probing) return;
     probing = true;
+    lastQuotaProbe = Date.now();
     changed();
     try {
       await probeQuota(bus, config);
@@ -267,11 +269,11 @@ function openProject(
     }
   };
   setInterval(() => {
-    const at = bus.quota()?.at;
-    const stale = !at || Date.now() - Date.parse(at) > QUOTA_STALE_MS;
-    if (stale && clients.size && !bus.isPaused() && !dispatcher.runningRuns().length) refreshQuota();
+    if (dispatcher.runningRuns().length) return;
+    const nowMs = Date.now();
+    if (clients.size && !bus.isPaused() && quotaProbeDue(bus.quota(), nowMs, lastQuotaProbe)) refreshQuota();
     // The loop decides on the plan's usage, panel open or not.
-    else if (opts.dispatch && !dispatcher.runningRuns().length && bus.loopGate().quotaStale) refreshQuota();
+    else if (opts.dispatch && nowMs - lastQuotaProbe >= QUOTA_PROBE_GAP_MS && bus.loopGate().quotaStale) refreshQuota();
   }, 60_000);
 
   // The loop's metric (specs/loop.md): measured by serve, like a check, before a turn opens.

@@ -2,7 +2,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createWriteStream, mkdirSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEPLOY_FIX_STEPS, DEPLOY_STEPS, DEPLOY_TARGETS, type Bus, type DecisionMode, type DeployTarget, type Message, type RunDigest, type Ticket } from './bus.ts';
+import { DEPLOY_FIX_STEPS, DEPLOY_STEPS, DEPLOY_TARGETS, type Bus, type DecisionMode, type DeployTarget, type Message, type Quota, type RunDigest, type Ticket } from './bus.ts';
 import { agentMcpServers, type AgentConfig, type Config } from './config.ts';
 import { messageText, ticketText } from './format.ts';
 import { LOOP_CHECK_MS } from './loop.ts';
@@ -587,6 +587,30 @@ export function forkClaude(bus: Bus, config: Config, input: { agent: AgentConfig
     const timer = setTimeout(() => child.kill('SIGTERM'), input.timeoutMs ?? 5 * 60_000);
     child.on('error', () => (clearTimeout(timer), resolve(null)));
     child.on('close', () => (clearTimeout(timer), bus.recordUsage({ source: 'ask', agent: input.agent.id, ticketId: input.ticketId, ref: input.purpose }, meter), resolve(answer)));
+  });
+}
+
+/**
+ * How old the plan usage may get, with nothing of Foreman running, before `serve` asks for it.
+ * Every run already brings it (`rate_limit_event`), so then only the person's own sessions move it.
+ */
+export const QUOTA_IDLE_STALE_MS = 60 * 60_000;
+/** Probes, from any project, at least this far apart: one that fails doesn't repeat every minute. */
+export const QUOTA_PROBE_GAP_MS = 10 * 60_000;
+
+/**
+ * Whether an idle `serve` should probe the plan usage now: never twice within the gap; then when
+ * there's none, when it's over an hour old, or when a window has reset since it was read (its
+ * figure is from before the reset).
+ */
+export function quotaProbeDue(quota: Quota | null, nowMs: number, lastProbeMs: number): boolean {
+  if (nowMs - lastProbeMs < QUOTA_PROBE_GAP_MS) return false;
+  if (!quota) return true;
+  const at = Date.parse(quota.at);
+  if (nowMs - at > QUOTA_IDLE_STALE_MS) return true;
+  return [quota.fiveHour, quota.sevenDay].some((w) => {
+    const resets = w?.resetsAt ? Date.parse(w.resetsAt) : NaN;
+    return resets > at && resets <= nowMs;
   });
 }
 
