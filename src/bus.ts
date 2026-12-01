@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, closeSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { canMessage, HUMAN, type AgentConfig, type Config } from './config.ts';
 import {
@@ -19,11 +19,12 @@ import {
 import { checksLine, type CheckResult } from './checks.ts';
 import { RecipeStore } from './recipes.ts';
 import { UsageStore, type UsageContext, type UsageMeter } from './usage.ts';
+import { contextOf } from './context.ts';
 
 export type Status = 'backlog' | 'doing' | 'waiting' | 'done';
 export type Outcome = 'done' | 'failed' | 'cancelled';
 /** What a `doing` ticket is waiting on while no agent runs it. `waiting` tickets always wait on the human. */
-export type Awaiting = 'children' | 'requester' | 'human' | 'tickets' | 'task' | 'timer' | 'machine' | 'spec';
+export type Awaiting = 'children' | 'requester' | 'human' | 'tickets' | 'task' | 'timer' | 'machine' | 'spec' | 'permission';
 
 /**
  * A ticket's specification (specs/especificaciones.md): what it will do and how, with what others
@@ -268,6 +269,8 @@ export type Ticket = {
   /** What it said it would check when it wakes. */
   checkBack: string | null;
   sessionId: string | null;
+  /** Tokens its conversation held after its last run (or the one going), for the card's bar; null if unknown or started afresh. */
+  context: number | null;
   runsSinceHuman: number;
   reassigns: number;
   lastSeenMessageId: number;
@@ -617,7 +620,7 @@ export type ChatConversation = {
   unread: boolean;
   /** How much of the model's context the conversation takes, as of its last answer; null before the first. */
   context: { tokens: number; window: number; at: string } | null;
-  /** Compacts by itself at the project's threshold (limits.compactAtPercent); off: only by hand, or at the model's limit. */
+  /** Compacts by itself at the project's threshold (limits.compactAtTokens); off: only by hand, or at the model's limit. */
   autoCompact: boolean;
   /** Each time it was compacted: by hand or by itself, and tokens before and after (the latest 50). */
   compactions: ChatCompaction[];
@@ -641,7 +644,14 @@ export type ChatMessage = {
   answers: FormAnswers | null;
   /** Sent by an advisor (its id), with the person's permission. */
   via: string | null;
+  /** Files the person attached (chat-files/, next to the database). */
+  files: ChatFile[];
 };
+
+/** A file attached to a Chat message: its own name for display, and where it is kept. */
+export type ChatFile = { name: string; type: string; size: number; path: string };
+/** What the person can attach to one Chat message. Any kind: the agent opens them with Read. */
+export const CHAT_FILES = { perMessage: 10, bytes: 25 * 1024 * 1024, total: 50 * 1024 * 1024 };
 
 export class BusError extends Error {}
 
@@ -650,7 +660,7 @@ export const SUPERVISOR = 'supervisor';
 /** How many times the supervisor sends one ticket on, at most: past that, the person sees it. */
 export const SUPERVISOR_MAX_CONTINUES = 2;
 /** What the supervisor did: let go of a ticket waiting on closed ones, woke one nobody would, sent one on, or left it to the person. */
-export type SupervisorAction = { id: number; at: string; ticketId: number; kind: 'release' | 'wake' | 'continue' | 'left'; summary: string; ref: number | null };
+export type SupervisorAction = { id: number; at: string; ticketId: number; kind: 'release' | 'wake' | 'continue' | 'left' | 'chat'; summary: string; ref: number | null };
 /** A ticket waiting on the person that may only need «seguir»: what Haiku reads to decide. */
 export type SupervisorCandidate = { ticket: Ticket; ask: Message; question: Message | null; lastResult: string | null };
 
@@ -658,8 +668,10 @@ export type SupervisorCandidate = { ticket: Ticket; ask: Message; question: Mess
 export const FOREMAN = 'foreman';
 
 /** A Chat message that gets the agent going: the person's, a watch it asked for, or the Council (council.ts). */
+/** Foreman's lines that wake the Chat: a watch fired, the Council, a permission, the last open ticket closed. */
+export const CHAT_WAKING_VIAS = ['watch', 'council', 'permission', 'closed'] as const;
 export function chatWakes(m: { author: string; via: string | null }): boolean {
-  return m.author === HUMAN || (m.author === FOREMAN && (m.via === 'watch' || m.via === 'council'));
+  return m.author === HUMAN || (m.author === FOREMAN && !!m.via && (CHAT_WAKING_VIAS as readonly string[]).includes(m.via));
 }
 
 /** A watch the Chat put on tickets (watch_tickets). */
@@ -1144,6 +1156,27 @@ CREATE TABLE IF NOT EXISTS supervisor_log (
   ref INTEGER
 );
 CREATE INDEX IF NOT EXISTS supervisor_log_ticket ON supervisor_log(ticket_id, kind);
+
+-- Permissions (specs/permisos.md, permissions.ts): what an agent or the Chat asks the person to
+-- allow expressly. Only the person decides, with the buttons of the panel's notice.
+CREATE TABLE IF NOT EXISTS permissions (
+  id INTEGER PRIMARY KEY,
+  action TEXT NOT NULL,
+  title TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  payload TEXT,
+  agent TEXT,
+  ticket_id INTEGER,
+  chat_message_id INTEGER,
+  status TEXT NOT NULL,
+  note TEXT,
+  result TEXT,
+  requested_at TEXT NOT NULL,
+  decided_at TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS permissions_status ON permissions(status);
+CREATE INDEX IF NOT EXISTS permissions_ticket ON permissions(ticket_id, status);
 `;
 
 const now = () => new Date().toISOString();
@@ -1180,6 +1213,7 @@ function toTicket(r: Record<string, any>): Ticket {
     wakeAt: r.wake_at ?? null,
     checkBack: r.check_back ?? null,
     sessionId: r.session_id,
+    context: r.context_tokens == null ? null : Number(r.context_tokens),
     runsSinceHuman: r.runs_since_human,
     reassigns: r.reassigns,
     lastSeenMessageId: r.last_seen_message_id,
@@ -1269,6 +1303,17 @@ function toChatConversation(r: Record<string, any>): ChatConversation {
   };
 }
 
+/** What the person attaches to a Chat message: how many, and how big. */
+function checkChatFiles(files: Upload[]) {
+  if (files.length > CHAT_FILES.perMessage) throw new BusError(`como mucho ${CHAT_FILES.perMessage} adjuntos por mensaje`);
+  const mb = (n: number) => `${n / 1024 / 1024} MB`;
+  for (const f of files) {
+    if (!f.data.length) throw new BusError(`«${f.name}» está vacío`);
+    if (f.data.length > CHAT_FILES.bytes) throw new BusError(`«${f.name}» pasa de ${mb(CHAT_FILES.bytes)}`);
+  }
+  if (files.reduce((n, f) => n + f.data.length, 0) > CHAT_FILES.total) throw new BusError(`los adjuntos de un mensaje no pueden pasar de ${mb(CHAT_FILES.total)} en total`);
+}
+
 function toChatMessage(r: Record<string, any>): ChatMessage {
   return {
     id: Number(r.id),
@@ -1282,6 +1327,7 @@ function toChatMessage(r: Record<string, any>): ChatMessage {
     form: r.form ? JSON.parse(String(r.form)) : null,
     answers: r.answers ? JSON.parse(String(r.answers)) : null,
     via: r.via ? String(r.via) : null,
+    files: r.files ? JSON.parse(String(r.files)) : [],
   };
 }
 
@@ -1513,6 +1559,8 @@ export class Bus {
     if (!columns.has('todo')) this.db.exec('ALTER TABLE tickets ADD COLUMN todo TEXT');
     if (!columns.has('attachments')) this.db.exec('ALTER TABLE tickets ADD COLUMN attachments TEXT');
     if (!columns.has('explanation')) this.db.exec('ALTER TABLE tickets ADD COLUMN explanation TEXT');
+    // How full its conversation is (specs/contexto.md): for the card's bar and to start afresh.
+    if (!columns.has('context_tokens')) this.db.exec('ALTER TABLE tickets ADD COLUMN context_tokens INTEGER');
     const runColumns = new Set(this.db.prepare('PRAGMA table_info(runs)').all().map((c) => c.name));
     if (!columns.has('deploy')) this.db.exec('ALTER TABLE tickets ADD COLUMN deploy TEXT');
     if (!columns.has('archived_at')) this.db.exec('ALTER TABLE tickets ADD COLUMN archived_at TEXT');
@@ -1564,6 +1612,7 @@ export class Bus {
     if (!chatColumns.has('answers')) this.db.exec('ALTER TABLE chat ADD COLUMN answers TEXT');
     // A message an advisor sent to the Chat: its id (the author stays the person, who allowed it).
     if (!chatColumns.has('via')) this.db.exec('ALTER TABLE chat ADD COLUMN via TEXT');
+    if (!chatColumns.has('files')) this.db.exec('ALTER TABLE chat ADD COLUMN files TEXT');
     // A conversation's context: how full it is, whether it compacts by itself, and when it was compacted.
     const convColumns = new Set(this.db.prepare('PRAGMA table_info(chat_conversations)').all().map((c) => String(c.name)));
     if (!convColumns.has('context_tokens')) this.db.exec('ALTER TABLE chat_conversations ADD COLUMN context_tokens INTEGER');
@@ -2256,6 +2305,39 @@ export class Bus {
       .run(String(runs));
   }
 
+  /** Which agents may work on several tickets at once, as chosen in the panel. */
+  agentParallels(): Record<string, boolean> {
+    try {
+      return JSON.parse(this.setting('agentParallel') ?? '{}');
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * Whether an agent may work on several of its tickets at once (as many as the project's
+   * «tareas a la vez» allow): the panel's choice, else its foreman.json's `parallel`, else no. An
+   * operator has one terminal and the deploy agent one deploy, so they always go one at a time.
+   */
+  agentParallel(agent: string): boolean {
+    if (!this.canRunParallel(agent)) return false;
+    const a = this.config.agents.find((x) => x.id === agent)!;
+    return !!(this.agentParallels()[agent] ?? a.parallel ?? false);
+  }
+
+  /** Whether the agent may work on several tickets at once at all (see agentParallel). */
+  canRunParallel(agent: string): boolean {
+    const a = this.config.agents.find((x) => x.id === agent);
+    return !!a && !a.machine && agent !== this.config.deployAgent;
+  }
+
+  setAgentParallel(agent: string, on: boolean) {
+    this.assertAgent(agent);
+    if (on && !this.canRunParallel(agent))
+      throw new BusError(`${agent} va de uno en uno: ${this.config.agents.find((a) => a.id === agent)?.machine ? 'es el operador de una máquina y tiene un solo terminal' : 'es el agente de deploy'}`);
+    this.setSetting('agentParallel', JSON.stringify({ ...this.agentParallels(), [agent]: on }));
+  }
+
   /** Each agent's decision mode, as chosen in the panel; those not in it use «safe». */
   decisionModes(): Record<string, DecisionMode> {
     const raw = this.db.prepare("SELECT value FROM settings WHERE key = 'decisionModes'").get()?.value;
@@ -2323,17 +2405,17 @@ export class Bus {
 
   /** A new conversation, with the person's first message. Returns it. */
   /** A new conversation. Its first message is the person's, or Foreman's (`author`: the Council opens some). */
-  startChat(input: { agent: string; body: string; title?: string; via?: string; author?: string }): ChatConversation {
-    const body = input.body?.trim();
-    if (!body) throw new BusError('el mensaje está vacío');
+  startChat(input: { agent: string; body: string; title?: string; via?: string; author?: string; files?: Upload[] }): ChatConversation {
+    const body = input.body?.trim() ?? '';
+    if (!body && !input.files?.length) throw new BusError('el mensaje está vacío');
     return this.tx(() => {
       const at = now();
       const id = Number(
         this.db
           .prepare('INSERT INTO chat_conversations (agent, title, created_at, updated_at) VALUES (?, ?, ?, ?)')
-          .run(input.agent, chatTitle(input.title ?? body), at, at).lastInsertRowid,
+          .run(input.agent, chatTitle(input.title ?? (body || basename(input.files![0].name) || 'adjunto')), at, at).lastInsertRowid,
       );
-      this.addChat({ conversationId: id, author: input.author === FOREMAN ? FOREMAN : HUMAN, body, via: input.via });
+      this.addChat({ conversationId: id, author: input.author === FOREMAN ? FOREMAN : HUMAN, body, via: input.via, files: input.files });
       return this.chatConversation(id);
     });
   }
@@ -2352,15 +2434,43 @@ export class Bus {
     return r ? toChatMessage(r) : null;
   }
 
-  addChat(input: { conversationId: number; author: string; body: string; steps?: string[]; error?: boolean; form?: Form | null; via?: string | null }): number {
-    if (!input.body.trim()) throw new BusError('el mensaje está vacío');
+  addChat(input: { conversationId: number; author: string; body: string; steps?: string[]; error?: boolean; form?: Form | null; via?: string | null; files?: Upload[] }): number {
+    const files = input.files ?? [];
+    if (!input.body.trim() && !files.length) throw new BusError('el mensaje está vacío');
+    checkChatFiles(files);
     const c = this.chatConversation(input.conversationId);
     const at = now();
     const r = this.db
       .prepare('INSERT INTO chat (agent, conversation_id, author, body, steps, error, form, via, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(c.agent, c.id, input.author, input.body, input.steps?.length ? JSON.stringify(input.steps) : null, input.error ? 1 : 0, input.form ? JSON.stringify(input.form) : null, input.via ?? null, at);
+    const id = Number(r.lastInsertRowid);
+    if (files.length) {
+      // Our own file names (the message id, its place and a clean version of the name): the original is for display.
+      const dir = this.chatFilesDir(c.id);
+      mkdirSync(dir, { recursive: true });
+      const saved: ChatFile[] = files.map((f, i) => {
+        const name = basename(f.name || `adjunto-${i + 1}`).slice(0, 200) || `adjunto-${i + 1}`;
+        const path = join(dir, `${id}-${i + 1}-${name.replace(/[^\p{L}\p{N}._-]+/gu, '_')}`);
+        writeFileSync(path, f.data);
+        return { name, type: f.type || 'application/octet-stream', size: f.data.length, path };
+      });
+      this.db.prepare('UPDATE chat SET files = ? WHERE id = ?').run(JSON.stringify(saved), id);
+    }
     this.db.prepare('UPDATE chat_conversations SET updated_at = ? WHERE id = ?').run(at, c.id);
-    return Number(r.lastInsertRowid);
+    return id;
+  }
+
+  /** Where a conversation's attachments live: next to the database, one folder per conversation. */
+  chatFilesDir(conversationId: number): string {
+    return join(dirname(this.config.db), 'chat-files', String(conversationId));
+  }
+
+  /** One attachment of a Chat message, to show or download it. */
+  chatFile(messageId: number, n: number): ChatFile {
+    const m = this.chatMessage(messageId);
+    const f = m?.files[n];
+    if (!f || !existsSync(f.path)) throw new BusError('no existe ese adjunto');
+    return f;
   }
 
   renameChat(id: number, title: string) {
@@ -2404,6 +2514,7 @@ export class Bus {
       this.db.prepare('DELETE FROM chat WHERE conversation_id = ?').run(id);
       this.db.prepare('DELETE FROM chat_conversations WHERE id = ?').run(id);
     });
+    rmSync(this.chatFilesDir(id), { recursive: true, force: true });
   }
 
   /**
@@ -2461,9 +2572,9 @@ export class Bus {
     return this.db
       .prepare(
         `SELECT c.id FROM chat_conversations c WHERE c.agent = ?
-           AND EXISTS (SELECT 1 FROM chat m WHERE m.conversation_id = c.id AND m.id > c.seen_id AND (m.author = ? OR (m.author = ? AND m.via IN ('watch', 'council')))) ORDER BY c.id`,
+           AND EXISTS (SELECT 1 FROM chat m WHERE m.conversation_id = c.id AND m.id > c.seen_id AND (m.author = ? OR (m.author = ? AND m.via IN (${CHAT_WAKING_VIAS.map(() => '?').join(', ')})))) ORDER BY c.id`,
       )
-      .all(agent, HUMAN, FOREMAN)
+      .all(agent, HUMAN, FOREMAN, ...CHAT_WAKING_VIAS)
       .map((r) => Number(r.id));
   }
 
@@ -4030,6 +4141,31 @@ export class Bus {
     });
   }
 
+  /**
+   * A ticket asked the person for a permission (permissions.ts): it waits for her, and nothing but
+   * her decision wakes it (the supervisor leaves `permission` alone).
+   */
+  awaitPermission(ticketId: number, body: string) {
+    this.tx(() => {
+      const t = this.ticketOrNull(ticketId);
+      if (!t) return;
+      this.addMessage(t.id, 'system', 'note', body);
+      if (t.status === 'doing') this.update(t.id, { awaiting: 'permission', wake: 0 });
+    });
+  }
+
+  /** The person decided on a permission: the ticket hears it and, once no other of hers is pending, carries on. */
+  permissionDecided(ticketId: number, body: string) {
+    this.tx(() => {
+      const t = this.ticketOrNull(ticketId);
+      if (!t) return;
+      this.addMessage(t.id, 'system', 'note', body);
+      const left = Number(this.db.prepare("SELECT COUNT(*) AS n FROM permissions WHERE ticket_id = ? AND status = 'pending'").get(t.id)!.n);
+      if (left || t.status !== 'doing') return;
+      if (t.awaiting === 'permission' || !t.awaiting) this.goOnIfFree(t);
+    });
+  }
+
   /** A command the person approved has finished: what it printed goes on the ticket, and its operator wakes. */
   machineCommandDone(ticketId: number, body: string) {
     this.tx(() => {
@@ -4086,6 +4222,7 @@ export class Bus {
         awaiting: null,
         wake: 0,
         session_id: null,
+        context_tokens: null,
         last_seen_message_id: 0,
         reassigns: t.reassigns + 1,
       });
@@ -4489,9 +4626,20 @@ export class Bus {
     const from = this.db.prepare('SELECT chat_conversation_id AS c FROM tickets WHERE id = ?').get(closed.id)?.c;
     const conversation = from == null ? null : Number(from);
     if (conversation !== null && !woken.has(conversation) && alive(conversation)) {
+      // The last ticket the conversation had open: it wakes the Chat even without a watch, so
+      // nothing stays waiting on a turn nobody would start (via 'closed', see chatWakes).
+      if (!this.chatOpenTickets(conversation)) {
+        this.addChat({ conversationId: conversation, author: FOREMAN, via: 'closed', body: `#${closed.id} «${closed.title}» (${closed.owner}): ${label(outcome)}.${summary.trim() ? `\n\n${short(summary.trim(), 1500)}` : ''}` });
+        return;
+      }
       const first = summary.split('\n').find((l) => l.trim()) ?? '';
       this.addChat({ conversationId: conversation, author: FOREMAN, via: 'note', body: `#${closed.id} «${closed.title}» (${closed.owner}): ${label(outcome)}. ${short(first.trim(), 300)}`.trim() });
     }
+  }
+
+  /** How many tickets opened from a Chat conversation are still open. */
+  chatOpenTickets(conversationId: number): number {
+    return Number(this.db.prepare("SELECT COUNT(*) AS n FROM tickets WHERE chat_conversation_id = ? AND status != 'done' AND archived_at IS NULL").get(conversationId)!.n);
   }
 
   /** The last close-out written on a ticket. */
@@ -4927,7 +5075,8 @@ export class Bus {
       // In the task's own thread the panel shows the answers apart: there, just the note.
       const note = body;
       if (answers) body = formatAnswers(task.form!, answers, body);
-      else if (input.outcome === 'done' && task.giveBack && !body) throw new BusError(`la tarea pide que devuelvas algo: ${task.giveBack}`);
+      // It asked for something back and she sent nothing: often there's nothing to give but «hecho». Said plainly, so the agent doesn't wait for it.
+      else if (input.outcome === 'done' && task.giveBack && !body) body = `Hecha, sin nada más que devolver (pedías: ${task.giveBack}).`;
       this.db
         .prepare('UPDATE human_tasks SET status = ?, resolution = ?, answers = ?, asking = 0, resolved_at = ?, updated_at = ? WHERE id = ?')
         .run(input.outcome, body || null, answers ? JSON.stringify(answers) : null, now(), now(), task.id);
@@ -5236,7 +5385,7 @@ ${rows.map((r) => `- ${String(r.text).replace(/\s*\n\s*/g, ' ')}`).join('\n')}
       // The agent should leave the ticket closed, waiting on someone, or with new input to read.
       // If it just stopped, the human decides what happens next.
       const t = this.ticket(run.ticketId);
-      if (t.status !== 'doing' || t.wake || t.awaiting === 'requester' || t.awaiting === 'machine') return;
+      if (t.status !== 'doing' || t.wake || t.awaiting === 'requester' || t.awaiting === 'machine' || t.awaiting === 'permission') return;
       if (this.openChildren(t.id) > 0) return this.update(t.id, { awaiting: 'children' });
       if (t.waitFor.length) return this.update(t.id, { awaiting: 'tickets' });
       if (this.blockingTasks(t.id)) return this.update(t.id, { awaiting: 'task' });
@@ -5396,7 +5545,47 @@ ${rows.map((r) => `- ${String(r.text).replace(/\s*\n\s*/g, ' ')}`).join('\n')}
         note(t, 'wake', `${why}: lo despierto`);
       });
     }
+    for (const c of this.supervisorQuietChats(staleMs)) {
+      this.tx(() => {
+        const t = this.ticket(c.ticketId);
+        this.addChat({
+          conversationId: c.conversationId,
+          author: FOREMAN,
+          via: 'closed',
+          body: `Ya no queda abierto ningún ticket de esta conversación y nadie te había avisado. El último en cerrarse: #${t.id} «${t.title}» (${t.owner}): ${label(t.outcome)}.`,
+        });
+        note(t, 'chat', `Se cerraron todos los tickets de una conversación del Chat y nadie lo despertó: lo despierto`);
+      });
+    }
     return done;
+  }
+
+  /**
+   * Chat conversations left waiting on nothing: their tickets all closed after the Chat's last
+   * answer, and only notes came of it (closed before the Chat woke on its last ticket, or a turn
+   * that ended while one was closing). Only recent ones (`windowMs`), quiet for `staleMs`, and
+   * once per closed ticket. The last ticket closed in each, to wake it about.
+   */
+  supervisorQuietChats(staleMs = 15 * 60_000, windowMs = 6 * 3600_000): { conversationId: number; ticketId: number }[] {
+    const stale = new Date(Date.now() - staleMs).toISOString();
+    const since = new Date(Date.now() - windowMs).toISOString();
+    const out: { conversationId: number; ticketId: number }[] = [];
+    for (const r of this.db.prepare('SELECT DISTINCT chat_conversation_id AS c FROM tickets WHERE chat_conversation_id IS NOT NULL AND updated_at > ?').all(since)) {
+      const conversationId = Number(r.c);
+      if (this.chatOpenTickets(conversationId)) continue;
+      const last = this.db.prepare("SELECT author, via, created_at FROM chat WHERE conversation_id = ? AND author != 'system' ORDER BY id DESC LIMIT 1").get(conversationId);
+      // Only when the last word is a note nobody answered: anything else, someone is on it.
+      if (!last || String(last.author) !== FOREMAN || last.via !== 'note' || String(last.created_at) > stale || String(last.created_at) < since) continue;
+      const answered = String(this.db.prepare("SELECT MAX(created_at) AS at FROM chat WHERE conversation_id = ? AND author NOT IN (?, ?, 'system')").get(conversationId, HUMAN, FOREMAN)?.at ?? '');
+      const closed = this.db
+        .prepare("SELECT id FROM tickets WHERE chat_conversation_id = ? AND status = 'done' AND updated_at > ? ORDER BY updated_at DESC LIMIT 1")
+        .get(conversationId, answered);
+      if (!closed) continue;
+      const ticketId = Number(closed.id);
+      if (this.db.prepare("SELECT 1 FROM supervisor_log WHERE ticket_id = ? AND kind = 'chat'").get(ticketId)) continue;
+      out.push({ conversationId, ticketId });
+    }
+    return out;
   }
 
   /**
@@ -5710,8 +5899,47 @@ ${rows.map((r) => `- ${String(r.text).replace(/\s*\n\s*/g, ' ')}`).join('\n')}
     for (const f of readdirSync(dir)) if (!kept.has(join(dir, f))) rmSync(join(dir, f), { force: true });
   }
 
+  /** Drops a ticket's session: its next run starts afresh, with an empty context. */
   forgetSession(ticketId: number) {
-    this.db.prepare('UPDATE tickets SET session_id = NULL WHERE id = ?').run(ticketId);
+    this.db.prepare('UPDATE tickets SET session_id = NULL, context_tokens = NULL WHERE id = ?').run(ticketId);
+  }
+
+  /**
+   * Open tickets that ran before their context was kept (specs/contexto.md): read once from their
+   * last run's log, so their card shows it too. Only those that still resume a session. Returns how many.
+   */
+  backfillTicketContext(): number {
+    const rows = this.db
+      .prepare("SELECT t.id, (SELECT MAX(r.id) FROM runs r WHERE r.ticket_id = t.id) AS run FROM tickets t WHERE t.status != 'done' AND t.session_id IS NOT NULL AND t.context_tokens IS NULL")
+      .all();
+    let filled = 0;
+    for (const r of rows) {
+      if (r.run == null) continue;
+      const path = join(dirname(this.config.db), 'logs', `run-${r.run}.log`);
+      if (!existsSync(path)) continue;
+      let last: number | null = null;
+      for (const line of readFileSync(path, 'utf8').split('\n')) {
+        if (!line.startsWith('{')) continue;
+        let event: unknown;
+        try {
+          event = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const ctx = contextOf(event);
+        if (ctx.tokens != null) last = ctx.tokens;
+        if (ctx.compacted) last = ctx.compacted.after;
+      }
+      if (last == null) continue;
+      this.setTicketContext(Number(r.id), last);
+      filled++;
+    }
+    return filled;
+  }
+
+  /** How full a ticket's conversation is, in tokens. Doesn't touch updated_at: nothing changed for the person. */
+  setTicketContext(ticketId: number, tokens: number | null) {
+    this.db.prepare('UPDATE tickets SET context_tokens = ? WHERE id = ?').run(tokens, ticketId);
   }
 
   /** The session of a run in progress, as soon as Claude Code says it (see recoverOrphanRuns). */

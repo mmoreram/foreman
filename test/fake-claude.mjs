@@ -13,9 +13,26 @@ if (args[0] === 'auth') {
 const AGENT = process.env.FOREMAN_AGENT;
 const TICKET = process.env.FOREMAN_TICKET;
 const flag = (name) => args[args.indexOf(name) + 1];
+// With --input-format stream-json (the Chat), its prompt is the first user message, and stdin stays
+// open: what arrives later while it works goes into `extra`, as Claude Code takes it mid-turn.
+const streamed = args.includes('--input-format') && args[args.indexOf('--input-format') + 1] === 'stream-json';
+const extra = [];
 const prompt = await new Promise((resolve) => {
   let s = '';
-  process.stdin.on('data', (d) => (s += d)).on('end', () => resolve(s));
+  let first = null;
+  const content = (m) => { const c = m?.message?.content; return typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => x.text ?? '').join('') : ''; };
+  process.stdin.on('data', (d) => {
+    s += d;
+    if (!streamed) return;
+    const lines = s.split('\n');
+    s = lines.pop();
+    for (const l of lines) {
+      if (!l.trim()) continue;
+      const text = content(JSON.parse(l));
+      if (first === null) resolve((first = text));
+      else extra.push(text);
+    }
+  }).on('end', () => resolve(streamed ? (first ?? '') : s));
 });
 if (process.env.FAKE_CLAUDE_LOG) {
   // The values of a variadic flag: everything up to the next flag.
@@ -29,6 +46,7 @@ if (process.env.FAKE_CLAUDE_LOG) {
     agent: AGENT,
     mcp: args.includes('--mcp-config') ? JSON.parse(flag('--mcp-config')).mcpServers : null,
     compactAt: process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE ?? null,
+    env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW ?? null, BASH_MAX_OUTPUT_LENGTH: process.env.BASH_MAX_OUTPUT_LENGTH ?? null },
     resume: args.includes('--resume') ? flag('--resume') : null,
     model: args.includes('--model') ? flag('--model') : null,
     subagents: args.includes('--agents') ? JSON.parse(flag('--agents')) : null,
@@ -298,7 +316,9 @@ const SESSION = process.env.FOREMAN_ADVISOR ? `sess-adv-${process.env.FOREMAN_CO
 console.log(JSON.stringify({ type: 'system', subtype: 'init', model: 'fake', session_id: SESSION }));
 // «lento»: takes a while, to test what happens to a run in progress.
 if (prompt.includes('lento')) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_CLAUDE_SLOW_MS ?? 8000)));
-console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Voy a ello' }, { type: 'tool_use', name: 'Read', input: { file_path: 'PLAN.md' } }] } }));
+// FAKE_CLAUDE_CONTEXT: the context its main-thread messages say they took.
+const usage = process.env.FAKE_CLAUDE_CONTEXT ? { input_tokens: 10, cache_read_input_tokens: Number(process.env.FAKE_CLAUDE_CONTEXT) - 10, cache_creation_input_tokens: 0, output_tokens: 50 } : undefined;
+console.log(JSON.stringify({ type: 'assistant', message: { usage, content: [{ type: 'text', text: 'Voy a ello' }, { type: 'tool_use', name: 'Read', input: { file_path: 'PLAN.md' } }] } }));
 console.log(JSON.stringify({ type: 'assistant', message: { content: [
   { type: 'tool_use', name: 'Edit', input: { file_path: `${process.cwd()}/src/${agent}.ts` } },
   { type: 'tool_use', name: 'Bash', input: { command: 'npm test' } },
@@ -314,6 +334,12 @@ if (process.env.FOREMAN_ADVISOR && prompt.includes('spec')) {
 }
 const windows = { five_hour: { utilization: 0.42, resetsAt: 1793238000, status: 'allowed' }, seven_day: { utilization: 0.08, resetsAt: 1793775600, status: 'allowed' } };
 console.log(JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: windows } }));
+// The Chat: a moment's work, in which what the person writes reaches it; it answers all of it at once.
+if (streamed && !TICKET) {
+  await new Promise((r) => setTimeout(r, Number(process.env.FAKE_CHAT_WORK_MS ?? 400)));
+  if (extra.length) result = `${result}\n\n${extra.join('\n\n')}`;
+  if (extra.length && process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ midTurn: extra }) + '\n');
+}
 console.log(JSON.stringify({ type: 'result', is_error: false, result, session_id: SESSION, total_cost_usd: 0.01 }));
 
 // Done, but it doesn't exit: like Claude Code waiting on a command its agent left in the

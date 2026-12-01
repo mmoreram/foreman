@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { CompactedLine, type Compaction, ContextMeter, Steps } from './chat.tsx';
-import { DictateButton } from './dictation.tsx';
 import { Markdown } from './markdown.tsx';
 import {
   ago,
@@ -552,7 +551,6 @@ export function AdvisorView(props: {
             }}
           />
           <div class="advisor-send">
-            <DictateButton value={draft} onChange={setDraft} onError={setError} disabled={sending} />
             <button class="primary" type="submit" disabled={!draft.trim() || sending}>
               Enviar
             </button>

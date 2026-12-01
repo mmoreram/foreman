@@ -23,6 +23,8 @@ export type UsageData = {
   /** At the root: each project. */
   projects?: { id: string; name: string; totals: UsageData['totals']; tokens: (Tokens & { calls: number }) | null; days: Record<string, number>; dayTokens?: Record<string, number> }[];
   prices?: Prices;
+  /** Images made with Gemini in the period (real money, unlike the plan): a project's by model, the root's by project. */
+  images?: { images: number; usd: number; byModel?: Record<string, { images: number; usd: number }>; projects?: { id: string; name: string; images: number; usd: number }[] } | null;
 };
 
 const usd = new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'USD', maximumFractionDigits: 2, minimumFractionDigits: 2 });
@@ -111,6 +113,34 @@ export function UsageView(props: { root?: boolean; version?: number }) {
         <Legend items={series.map((s) => ({ label: s.label, color: s.color }))} />
         <DailyBars days={data.days} series={series} />
       </section>
+
+      {data.images && (
+        <section class="usage-card usage-images">
+          <h2>Imágenes con Gemini</h2>
+          <p class="meta">
+            Esto sí es dinero de verdad: Google cobra cada imagen a tu clave de la API (no tiene nivel gratuito para imágenes). En los últimos {range === 365 ? '365' : range} días,{' '}
+            <strong>{data.images.images.toLocaleString('es-ES')} {data.images.images === 1 ? 'imagen' : 'imágenes'}</strong>, unos <strong>{usd.format(data.images.usd)}</strong> según la lista de precios de Google.
+          </p>
+          <table class="usage-table">
+            <thead>
+              <tr>
+                <th>{data.images.projects ? 'Proyecto' : 'Modelo'}</th>
+                <th class="n">Imágenes</th>
+                <th class="r">Coste</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(data.images.projects ?? Object.entries(data.images.byModel ?? {}).map(([id, v]) => ({ id, name: id, ...v }))).map((r) => (
+                <tr key={r.id}>
+                  <td>{r.name}</td>
+                  <td class="n">{r.images.toLocaleString('es-ES')}</td>
+                  <td class="r">{usd.format(r.usd)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
 
       <div class="usage-grid">
         <section class="usage-card">

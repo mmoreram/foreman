@@ -1,9 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { bucket } from './advisors.tsx';
-import { DictateButton } from './dictation.tsx';
 import { Markdown } from './markdown.tsx';
 import { FormAnswersView, FormFields, missingText, useForm, withoutJson } from './form.tsx';
-import { ago, api, BASE, Chip, clock, duration, PEOPLE, type ChatConversation, type ChatMessage, type ChatRun, type State } from './shared.tsx';
+import { ago, api, BASE, Chip, clock, duration, PEOPLE, url, type ChatConversation, type ChatFile, type ChatMessage, type ChatRun, type State } from './shared.tsx';
 
 /** A watch the Chat put on tickets (watch_tickets): it wakes it when they close. */
 type Watch = { id: number; tickets: number[]; mode: 'all' | 'any'; instruction: string; createdAt: string };
@@ -26,6 +25,21 @@ export function ChatView(props: { state: State; version: number; conversation: n
   const [sending, setSending] = useState(false);
   const draftKey = `chat-draft${BASE}:${current ?? 'new'}`;
   const [draft, setDraft] = useState('');
+  // Files to send with the next message: picked with the clip, pasted, or dropped on the chat.
+  const [files, setFiles] = useState<File[]>([]);
+  const [dropping, setDropping] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
+  const addFiles = (list: FileList | File[] | null | undefined) => {
+    const add = Array.from(list ?? []);
+    if (!add.length) return;
+    const next = [...files, ...add];
+    const big = add.find((f) => f.size > CHAT_FILES.bytes);
+    if (big) return setError(`«${big.name}» pasa de ${CHAT_FILES.bytes / 1024 / 1024} MB`);
+    if (next.length > CHAT_FILES.perMessage) return setError(`Como mucho ${CHAT_FILES.perMessage} adjuntos por mensaje.`);
+    if (next.reduce((n, f) => n + f.size, 0) > CHAT_FILES.total) return setError(`Los adjuntos de un mensaje no pueden pasar de ${CHAT_FILES.total / 1024 / 1024} MB en total.`);
+    setError(null);
+    setFiles(next);
+  };
   const end = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
 
@@ -77,17 +91,20 @@ export function ChatView(props: { state: State; version: number; conversation: n
 
   const send = async () => {
     const body = draft.trim();
-    if (!body || sending) return;
+    if ((!body && !files.length) || sending) return;
     setSending(true);
     setError(null);
     try {
+      const payload = { body, files: await Promise.all(files.map(encodeFile)) };
       if (current == null) {
-        const c = await api<ChatConversation>('/api/chat', { body });
+        const c = await api<ChatConversation>('/api/chat', payload);
         setDraft('');
+        setFiles([]);
         props.go(c.id);
       } else {
-        setView(await api<View>(`/api/chat/c/${current}/send`, { body }));
+        setView(await api<View>(`/api/chat/c/${current}/send`, payload));
         setDraft('');
+        setFiles([]);
       }
     } catch (e) {
       setError((e as Error).message);
@@ -122,8 +139,8 @@ export function ChatView(props: { state: State; version: number; conversation: n
     if (groups.at(-1)?.[0] !== b) groups.push([b, []]);
     groups.at(-1)![1].push(c);
   }
-  // Messages sent while it is answering wait for the next turn.
-  const queued = running && shown ? shown.messages.filter((m) => m.author === 'human' && Date.parse(m.at) > Date.parse(running.startedAt)) : [];
+  // Messages sent while it is answering reach it in the same turn; only those that came after it finished wait for the next one.
+  const queued = running && shown ? shown.messages.filter((m) => m.author === 'human' && Date.parse(m.at) > Date.parse(running.startedAt) && !running.took?.includes(m.id)) : [];
 
   return (
     <main class="advisor-view chat-convs-view" style={{ '--c': PEOPLE.get(agent)?.color } as any}>
@@ -166,7 +183,22 @@ export function ChatView(props: { state: State; version: number; conversation: n
         </nav>
       </aside>
 
-      <section class={`advisor-chat ${current != null && shown ? 'with-head' : ''}`}>
+      <section
+        class={`advisor-chat ${current != null && shown ? 'with-head' : ''} ${dropping ? 'dropping' : ''}`}
+        onDragOver={(e) => {
+          if (![...(e.dataTransfer?.types ?? [])].includes('Files')) return;
+          e.preventDefault();
+          setDropping(true);
+        }}
+        onDragLeave={(e) => e.currentTarget === e.target && setDropping(false)}
+        onDrop={(e) => {
+          if (!e.dataTransfer?.files.length) return;
+          e.preventDefault();
+          setDropping(false);
+          addFiles(e.dataTransfer.files);
+          input.current?.focus();
+        }}
+      >
         {/* Out of the scroll: the title and how full the context is stay in sight. */}
         {current != null && shown && (
           <div class="chat-head">
@@ -217,6 +249,7 @@ export function ChatView(props: { state: State; version: number; conversation: n
                     </span>
                   </div>
                   {m.error ? <p class="meta">No ha podido responder: {m.body}</p> : <Markdown text={m.via ? m.body.replace(/^Mensaje del consejero[^\n]*\n+/, '') : m.author === 'human' ? withoutJson(m.body) : m.body} />}
+                  {!!m.files?.length && <MessageFiles message={m} />}
                   {m.form && (m.answers ? <FormAnswersView form={m.form} answers={m.answers} /> : <ChatForm message={m} onSent={setView} />)}
                   {m.steps.length > 0 && <Steps steps={m.steps} />}
                 </div>
@@ -260,13 +293,35 @@ export function ChatView(props: { state: State; version: number; conversation: n
           }}
         >
           {shown && shown.watches.length > 0 && <Watches watches={shown.watches} onChange={setView} />}
-          {error && shown && <p class="error">{error}</p>}
+          {error && <p class="error">{error}</p>}
+          {files.length > 0 && (
+            <ul class="chat-attach-list" aria-label="Adjuntos del mensaje">
+              {files.map((f, i) => (
+                <li key={`${f.name}-${i}`}>
+                  <span class="chat-attach-name" title={f.name}>
+                    {f.name}
+                  </span>
+                  <span class="meta">{fileSize(f.size)}</span>
+                  <button type="button" class="link" onClick={() => setFiles(files.filter((_, j) => j !== i))} aria-label={`Quitar ${f.name}`}>
+                    ×
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           <textarea
             ref={input}
             rows={3}
             value={draft}
             placeholder={`${current == null ? 'Empieza una conversación con' : 'Escribe a'} ${who}… (Intro envía, Mayús+Intro salta de línea)`}
             onInput={(e) => setDraft(e.currentTarget.value)}
+            onPaste={(e) => {
+              // A screenshot or a file copied: it goes as an attachment, not as text.
+              const pasted = Array.from(e.clipboardData?.files ?? []);
+              if (!pasted.length) return;
+              e.preventDefault();
+              addFiles(pasted.map((f, i) => (f.name && f.name !== 'image.png' ? f : new File([f], `pegado-${Date.now()}-${i + 1}.${(f.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}`, { type: f.type }))));
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
                 e.preventDefault();
@@ -275,14 +330,61 @@ export function ChatView(props: { state: State; version: number; conversation: n
             }}
           />
           <div class="advisor-send">
-            <DictateButton value={draft} onChange={setDraft} onError={(m) => setError(m)} disabled={sending} />
-            <button class="primary" type="submit" disabled={!draft.trim() || sending}>
+            <input ref={picker} type="file" multiple hidden onChange={(e) => (addFiles(e.currentTarget.files), (e.currentTarget.value = ''))} />
+            <button type="button" class="chat-attach" onClick={() => picker.current?.click()} disabled={sending} title="Adjuntar ficheros (también puedes pegarlos o arrastrarlos aquí)" aria-label="Adjuntar ficheros">
+              <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 11.5l-8.6 8.6a5 5 0 0 1-7.1-7.1l8.6-8.6a3.4 3.4 0 0 1 4.8 4.8l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9" />
+              </svg>
+              Adjuntar
+            </button>
+            <button class="primary" type="submit" disabled={(!draft.trim() && !files.length) || sending}>
               Enviar
             </button>
           </div>
         </form>
       </section>
     </main>
+  );
+}
+
+/** What the person can attach to a message: the same limits as the server (CHAT_FILES in src/bus.ts). */
+const CHAT_FILES = { perMessage: 10, bytes: 25 * 1024 * 1024, total: 50 * 1024 * 1024 };
+
+const fileSize = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1).replace('.', ',')} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+/** A picked file, as the API takes it: its name, its type and its bytes in base64. */
+function encodeFile(f: File): Promise<{ name: string; type: string; data: string }> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve({ name: f.name, type: f.type || 'application/octet-stream', data: String(r.result).replace(/^data:[^,]*,/, '') });
+    r.onerror = () => reject(new Error(`No he podido leer «${f.name}».`));
+    r.readAsDataURL(f);
+  });
+}
+
+/** A message's attachments: images as thumbnails (open them full size), the rest to download. */
+function MessageFiles(props: { message: ChatMessage }) {
+  const files = props.message.files ?? [];
+  const href = (i: number) => url(`/api/chat/files/${props.message.id}/${i}`);
+  const image = (f: ChatFile) => /^image\/(png|jpeg|gif|webp)$/.test(f.type);
+  const video = (f: ChatFile) => /^video\/(mp4|quicktime|webm)$/.test(f.type) || /\.(mp4|m4v|mov|webm)$/i.test(f.name);
+  return (
+    <div class="chat-files">
+      {files.map((f, i) =>
+        video(f) ? (
+          <video class="chat-file-video" src={href(i)} controls playsInline preload="metadata" key={i} title={`${f.name} · ${fileSize(f.size)}`} />
+        ) : image(f) ? (
+          <a class="chat-file-image" href={href(i)} target="_blank" rel="noopener" key={i} title={`${f.name} · ${fileSize(f.size)}`}>
+            <img src={href(i)} alt={f.name} loading="lazy" />
+          </a>
+        ) : (
+          <a class="chat-file" href={href(i)} download={f.name} key={i} title="Descargar">
+            <span class="chat-attach-name">{f.name}</span>
+            <span class="meta">{fileSize(f.size)}</span>
+          </a>
+        ),
+      )}
+    </div>
   );
 }
 
@@ -355,13 +457,17 @@ export function Steps({ steps }: { steps: string[] }) {
 function BoardNote(props: { message: ChatMessage }) {
   const m = props.message;
   const watch = m.via === 'watch';
+  // A permission she granted or denied (permissions.ts): it wakes the Chat, like a watch.
+  const permission = m.via === 'permission';
+  // The last ticket the conversation had open has closed: it wakes the Chat without a watch.
+  const closed = m.via === 'closed';
   // From the Council (council.ts): a topic, or what is said in a group, with a way to it.
   const council = !!m.via?.startsWith('council');
   const group = council ? m.body.match(/grupo G(\d+)/i)?.[1] : undefined;
   return (
-    <div class={`chat-note ${watch ? 'watch' : ''} ${council ? 'council' : ''}`}>
+    <div class={`chat-note ${watch || permission || closed ? 'watch' : ''} ${council ? 'council' : ''}`}>
       <span class="meta">
-        {council ? 'Del Consejo' : watch ? 'Aviso que pidió el Chat' : 'Del tablero'} · {clock(m.at)} ({ago(m.at)})
+        {council ? 'Del Consejo' : watch ? 'Aviso que pidió el Chat' : permission ? 'Tu permiso' : closed ? 'Del tablero · era el último abierto' : 'Del tablero'} · {clock(m.at)} ({ago(m.at)})
         {council && (
           <>
             {' · '}

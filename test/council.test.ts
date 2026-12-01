@@ -60,8 +60,12 @@ test('consejo: un tema sale con permiso, los que levantan la mano forman un grup
   assert.throws(() => store.say({ groupId: g.id, author: 'api', body: 'uno más' }), /límite de mensajes/);
   store.say({ groupId: g.id, author: 'human', body: 'La persona siempre puede.' });
   assert.equal(store.extend(g.id).status, 'open');
+  // «Con permiso», only the person brings someone in.
+  assert.throws(() => store.invite({ groupId: g.id, by: 'api', project: 'blog', why: 'También pinta precios.' }), /solo la persona invita/);
+  store.setMode('free');
   store.invite({ groupId: g.id, by: 'api', project: 'blog', why: 'También pinta precios.' });
   assert.throws(() => store.invite({ groupId: g.id, by: 'api', project: 'blog', why: 'otra vez' }), /ya está en el grupo/);
+  store.setMode('permission');
   store.leave({ groupId: g.id, project: 'blog' });
   assert.throws(() => store.closeGroup({ groupId: g.id, by: 'api' }), /falta el acta/);
   const closed = store.closeGroup({ groupId: g.id, by: 'api', minutes: 'Céntimos desde el lunes. Tienda: migrar. API: versión 2.' });

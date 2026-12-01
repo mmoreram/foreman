@@ -10,6 +10,9 @@
 .plugin-agents { display: flex; flex-wrap: wrap; gap: 6px 14px; border: 0; padding: 0; margin: 0; }
 .plugin-agents legend { font-size: 13px; color: var(--soft); margin-bottom: 4px; padding: 0; }
 .plugin-agents label.check { display: flex; align-items: center; gap: 6px; }
+.plugin-nc { flex-direction: column; flex-wrap: nowrap; margin-top: 12px; }
+.plugin-nc label.check { align-items: flex-start; }
+.plugin-nc label.check input { flex: none; width: auto; margin-top: 3px; }
 .plugin-form { display: grid; gap: 8px; }
 .plugin-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .plugin-posts { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
@@ -23,6 +26,19 @@
 .ig-status.failed, .ig-status.rejected { color: var(--bad); }
 
 .ig-review { display: grid; gap: 12px; }
+/* Which platform a video goes to (TikTok, YouTube, X), and its texts with their names. */
+.video-platform { font: 600 11px var(--data); letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink); padding: 2px 8px; border: 1px solid var(--line); border-radius: var(--r-s); }
+.video-field { display: grid; gap: 4px; }
+.video-cover { display: grid; grid-template-columns: 72px 1fr; gap: 10px; align-items: center; }
+.video-cover img { width: 72px; aspect-ratio: 9 / 16; object-fit: cover; border-radius: var(--r-s); border: 1px solid var(--line); }
+.video-cover p { margin: 0; }
+/* The same video, to several platforms: where else it goes, and deciding them all at once. */
+.video-group { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-m); background: color-mix(in srgb, var(--acc) 5%, var(--panel)); }
+.video-group p { margin: 0; }
+.video-group ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.video-group li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.video-group li.here > a:first-child { font-weight: 600; color: var(--ink); }
+.video-field > .meta { font: 600 11px var(--data); letter-spacing: 0.04em; text-transform: uppercase; }
 .ig-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 13px; color: var(--soft); }
 .ig-when { margin: 0; }
 .ig-note { margin: 0; padding: 8px 10px; border-radius: var(--r-s); background: color-mix(in srgb, var(--wait) 10%, var(--panel)); border: 1px solid color-mix(in srgb, var(--wait) 45%, var(--line)); font-size: 14px; }
@@ -44,6 +60,9 @@
 
 /* The list in Configuración → Plugins: one row per plugin, which opens its configuration. */
 .plugin-list { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 8px; }
+.plugin-search { width: 100%; margin: 14px 0 0; }
+.plugin-group { margin: 18px 0 0; font: 600 12px var(--disp); text-transform: uppercase; letter-spacing: .06em; color: var(--soft); }
+.plugin-group + .plugin-list { margin-top: 8px; }
 .plugin-row { width: 100%; display: grid; gap: 4px; text-align: left; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-m); background: var(--panel); color: var(--ink); font: inherit; cursor: pointer; white-space: normal; }
 .plugin-row:hover { border-color: var(--acc); }
 .plugin-row-head { display: flex; align-items: center; gap: 10px; }
@@ -59,3 +78,37 @@
 .plugin-help code { overflow-wrap: anywhere; font-size: 12.5px; }
 .plugin-help h5 { margin: 12px 0 6px; font-size: 13px; }
 .plugin-help p { margin: 0 0 8px; }
+
+/* TikTok (plugins.tsx) */
+.plugin-window { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; border: 0; padding: 0; margin: 10px 0 0; }
+.plugin-window legend { width: 100%; margin-bottom: 4px; font-weight: 600; }
+.plugin-window label { display: inline-flex; align-items: center; gap: 6px; }
+.plugin-channel { display: grid; gap: 6px; border: 0; padding: 0; margin: 10px 0 0; }
+.plugin-channel legend { margin-bottom: 4px; font-weight: 600; }
+.plugin-channel label { display: grid; gap: 4px; }
+.plugin-channel label.check { display: flex; align-items: center; gap: 8px; }
+.plugin-channel p { margin: 0; }
+.plugin-window input[type="time"] { width: auto; }
+.plugin-window select { width: auto; }
+.plugin-window .meta { width: 100%; margin: 2px 0 0; }
+.plugin-live { display: flex; align-items: center; gap: 8px; }
+.plugin-live.tt-captcha { color: var(--wait); font-weight: 600; }
+.tt-post { display: grid; justify-items: center; gap: 10px; }
+.tt-video { width: min(320px, 100%); aspect-ratio: 9 / 16; background: #000; border-radius: 12px; }
+.tt-shot img { display: block; max-width: 100%; border: 1px solid var(--line2); border-radius: 8px; margin-top: 6px; }
+.pub-plugin { font-size: 11px; padding: 1px 7px; border-radius: 6px; border: 1px solid var(--line2); color: var(--muted); }
+
+/* Gemini (plugins.tsx) */
+.gemini-images { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+.gemini-images li { display: grid; gap: 4px; font-size: 12px; min-width: 0; }
+.gemini-images img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; border: 1px solid var(--line2); }
+.gemini-images .meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gemini-failed { display: grid; place-items: center; aspect-ratio: 1; border-radius: 8px; border: 1px dashed var(--line2); color: var(--bad); }
+
+/* Instagram on hold (Meta blocked it): why, and the button to try again. */
+.plugin-paused { display: grid; gap: 8px; justify-items: start; margin: 8px 0; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--line)); border-radius: 10px; }
+.plugin-paused p { margin: 0; }
+
+/* A connection disconnected but kept: what that means, and connecting it again. */
+.plugin-off { display: grid; gap: 8px; margin: 8px 0; padding: 10px 12px; border: 1px dashed var(--line2); border-radius: 10px; }
+.plugin-off p { margin: 0; }

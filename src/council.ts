@@ -474,7 +474,11 @@ export class CouncilStore {
     return this.tx(() => {
       const g = this.group(input.groupId);
       if (g.status === 'closed') throw new BusError(`el grupo ${g.id} está cerrado`);
-      if (input.by !== HUMAN) this.member(g, input.by);
+      if (input.by !== HUMAN) {
+        this.member(g, input.by);
+        // «Con permiso»: who joins a group is the person's call, as which topics go out.
+        if (this.mode() !== 'free') throw new BusError(`el Consejo está «con permiso»: solo la persona invita a otro proyecto a un grupo. Pídeselo en el grupo (council_say), diciendo a quién y por qué`);
+      }
       this.project(input.project);
       const was = g.members.find((m) => m.project === input.project);
       if (was && !was.leftAt) throw new BusError(`${this.name(input.project)} ya está en el grupo`);

@@ -16,10 +16,12 @@ export type Ticket = {
   status: Status;
   outcome: 'done' | 'failed' | 'cancelled' | null;
   parentId: number | null;
-  awaiting: 'children' | 'requester' | 'human' | 'tickets' | 'task' | 'timer' | 'machine' | 'spec' | null;
+  awaiting: 'children' | 'requester' | 'human' | 'tickets' | 'task' | 'timer' | 'machine' | 'spec' | 'permission' | null;
   /** With awaiting «timer»: when it wakes to check again, and what. */
   wakeAt?: string | null;
   checkBack?: string | null;
+  /** Tokens its conversation holds, as of its last run or the one going (src/dispatcher.ts). */
+  context?: number | null;
   /** Other open tickets it waits on (wait_for, or «after» when it was opened). */
   waitFor?: number[];
   /** Tickets whose specification it waits for (specs/especificaciones.md). */
@@ -106,10 +108,10 @@ export type CalendarOccurrence = {
   ticketId: number | null;
   note: string | null;
 };
-/** A post a plugin publishes (Instagram), in Programados beside the schedules (server.ts, publications). */
+/** A post a plugin publishes (Instagram, TikTok), in Programados beside the schedules (server.ts, publications). */
 export type Publication = {
   id: number;
-  plugin: 'instagram';
+  plugin: 'instagram' | 'tiktok' | 'youtube' | 'x';
   title: string;
   status: 'pending' | 'approved' | 'publishing' | 'published' | 'failed';
   agent: string | null;
@@ -186,6 +188,10 @@ export type Agent = {
   decisions?: DecisionMode;
   /** The model it runs with (Bus.agentModel). */
   model?: string;
+  /** It may work on several of its tickets at once (Bus.agentParallel). */
+  parallel?: boolean;
+  /** False for an operator or the deploy agent, which always go one at a time. */
+  canParallel?: boolean;
   /** MCP servers it has besides Foreman's (mcpServers in foreman.json). */
   mcp?: string[];
   /** An operator: the machine it works on. */
@@ -261,6 +267,9 @@ export type HumanTask = {
   ticketOwner?: string | null;
   messages?: TaskMessage[];
 };
+/** A plugin that publishes videos with Chrome (TikTok, YouTube, X), as the state carries it. */
+export type VideoPluginState = { on: true; pending: { id: number; title: string }[]; failed: { id: number; title: string; error: string }[]; captcha: { id: number | null; since: string } | null };
+
 /** Something that needs the person now, settled in a click (server.ts, notices): shown under the bar. */
 export type NoticeAction = { label: string; primary?: boolean; post?: string; body?: unknown; href?: string; confirm?: string };
 export type Notice = { id: string; who: string; color: string | null; text: string; tickets: number[]; since: string; actions: NoticeAction[] };
@@ -282,13 +291,13 @@ export type State = {
   supervisor?: {
     on: boolean;
     last: { at: string; tidied: number; continued: number; left: number } | null;
-    log: { id: number; at: string; ticketId: number; kind: 'release' | 'wake' | 'continue' | 'left'; summary: string }[];
+    log: { id: number; at: string; ticketId: number; kind: 'release' | 'wake' | 'continue' | 'left' | 'chat'; summary: string }[];
   };
   agentStats: AgentStats[];
   tickets: Ticket[];
   running: RunningRun[];
   usage: { lastHour: number; today: number; freesAt: string | null };
-  limits: { maxRunsPerHour: number | null; maxConcurrentRuns: number; scheduleCatchUpHours: number };
+  limits: { maxRunsPerHour: number | null; maxConcurrentRuns: number; scheduleCatchUpHours: number; contextTokens?: number; compactAtTokens?: number | null; freshAtTokens?: number | null };
   /** The most runs at the same time the panel offers. */
   maxConcurrency: number;
   paused: boolean;
@@ -299,8 +308,15 @@ export type State = {
   artifacts?: Artifact[];
   /** The top bar's links (src/links.ts). */
   links?: BarLink[];
+  /** The widgets installed in the top bar (src/widgets.ts), in order. */
+  widgets?: Widget[];
   /** Plugins (src/plugins.ts): what waits for the person, and what failed to go out. */
-  plugins?: { instagram: { on: true; pending: { id: number; title: string; item: string; agent: string | null; ticketId: number | null; slot: string | null; at: string }[]; failed: { id: number; title: string; error: string }[] } | null };
+  plugins?: {
+    instagram: { on: true; pending: { id: number; title: string; item: string; agent: string | null; ticketId: number | null; slot: string | null; at: string }[]; failed: { id: number; title: string; error: string }[] } | null;
+    tiktok?: VideoPluginState | null;
+    youtube?: VideoPluginState | null;
+    x?: VideoPluginState | null;
+  };
   /** Consejeros: agents to talk to in saved conversations, outside the board. */
   advisors?: AdvisorSummary[];
   machines?: MachineView[];
@@ -352,8 +368,10 @@ export type ChatConversation = {
   autoCompact?: boolean;
   compactions?: { at: string; trigger: 'manual' | 'auto'; before: number; after: number }[];
 };
-export type ChatRun = { conversationId: number; agent: string; startedAt: string; steps: string[] };
-export type ChatMessage = { id: number; conversationId: number; agent: string; author: string; body: string; steps: string[]; error: boolean; at: string; form?: Form | null; answers?: FormAnswers | null; via?: string | null };
+export type ChatRun = { conversationId: number; agent: string; startedAt: string; steps: string[]; took?: number[] };
+/** A file the person attached to a Chat message (src/bus.ts, CHAT_FILES). */
+export type ChatFile = { name: string; type: string; size: number };
+export type ChatMessage = { id: number; conversationId: number; agent: string; author: string; body: string; steps: string[]; error: boolean; at: string; form?: Form | null; answers?: FormAnswers | null; via?: string | null; files?: ChatFile[] };
 export type DaySummary = {
   opened: number;
   closed: number;
@@ -383,6 +401,19 @@ export type Detail = {
 export type SpecQuestion = { id: number; fromTicket: number; toTicket: number; agent: string; questions: string; answer: string | null; answeredBy: 'agent' | 'fork' | null; status: 'pending' | 'answered' | 'dropped'; createdAt: string; answeredAt: string | null };
 export type View = 'advisor' | 'ghosts' | 'usage' | 'recipes' | 'board' | 'tasks' | 'reports' | 'chat' | 'autopilot' | 'loop' | 'todo' | 'activity' | 'agents' | 'talk' | 'specs' | 'deploy' | 'history' | 'settings';
 
+/** A widget of the top bar (src/widgets.ts): data from its provider, drawn by widgets.tsx. */
+export type Widget = {
+  id: string;
+  provider: string;
+  title: string;
+  mark: { icon: string; color: string };
+  href: string | null;
+  value: { n: number; approx: boolean; unit: string } | { text: string } | null;
+  lines: string[];
+  status: 'ok' | 'stale' | 'error' | 'off';
+  readAt: string | null;
+};
+
 /** An operator's machine and its SSH session (src/machines.ts). */
 export type MachineMode = 'look' | 'ask' | 'free';
 export type MachineSessionView = {
@@ -401,10 +432,12 @@ export type MachineSessionView = {
   /** How it gets in, in words. */
   access: string;
   waiting: number;
+  /** Locked from the root's Máquinas: nobody connects to it. */
+  locked?: boolean;
 };
-export type MachineView = { id: string; name: string; color: string; host: string; user: string | null; model: string; mode: MachineMode; tmux: boolean; autostart: boolean; advisorsLook: boolean; advisorCatalog: AdvisorCatalog; createdAt: string; session: MachineSessionView; shared?: boolean };
+export type MachineView = { id: string; name: string; color: string; host: string; user: string | null; model: string; mode: MachineMode; tmux: boolean; warp?: boolean; autostart: boolean; advisorsLook: boolean; advisorCatalog: AdvisorCatalog; createdAt: string; session: MachineSessionView; shared?: boolean };
 /** One of Foreman's machines, as the root and «Asignar» see it (src/machines.ts, MachineConn). */
-export type MachineConn = { id: string; name: string; color: string; host: string; user: string | null; tmux: boolean; createdAt: string; projects?: { id: string; name: string; mode: MachineMode; state: string }[] };
+export type MachineConn = { id: string; name: string; color: string; host: string; user: string | null; tmux: boolean; warp?: boolean; locked?: boolean; createdAt: string; projects?: { id: string; name: string; mode: MachineMode; state: string }[] };
 export type AdvisorCatalog = { services: string[]; logs: string[]; containers: string[] };
 export type Machine = MachineView & { role: string; readOnly: string[] };
 export type MachineCommand = {
@@ -537,6 +570,8 @@ export function columnOf(t: Ticket, running: boolean): Column {
   if (t.status === 'backlog' && (t.waitFor?.length || t.specWait?.length)) return 'blocked';
   // Woken (what it waited on arrived) but not running yet: it's queued, like a new one.
   if (t.status === 'doing' && t.wake && !running) return 'backlog';
+  // Asleep until she grants or denies a permission (specs/permisos.md): it's hers, like a question.
+  if (t.status === 'doing' && !running && !t.wake && t.awaiting === 'permission') return 'waiting';
   if (t.status === 'doing' && !running && !t.wake && t.awaiting && t.awaiting !== 'human') return 'blocked';
   return t.status;
 }
@@ -827,3 +862,6 @@ export function useDropdown(inside: string, width = 240) {
   };
   return { open, setOpen, at, button, toggle, style: { left: `${at.left}px`, top: `${at.top}px` } };
 }
+
+/** Cloudflare WARP on this computer, for the machines that need it (src/warp.ts). */
+export type WarpView = { installed: boolean; service: boolean | null; connected: boolean | null; ours: boolean; users: string[]; canManage: boolean | null; setup: string; error: string | null; checkedAt: string | null };

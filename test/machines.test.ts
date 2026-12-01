@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { AdvisorStore } from '../src/advisors.ts';
@@ -407,5 +408,73 @@ test('máquinas: Acceso cambia cómo entra Foreman, siempre probándolo antes, s
   } finally {
     s.disconnect();
     for (const k of ['FOREMAN_SSH_DIR', 'FAKE_SSH_KEYAUTH', 'FAKE_SSH_PASSWORD']) delete process.env[k];
+  }
+});
+
+test('máquinas: «Desconectar de todo» y «Bloquear» cierran la conexión de cada proyecto; bloqueada, nadie se conecta hasta desbloquearla', async () => {
+  const { bus, store, config, dir } = setup();
+  store.save({ name: 'VPS', host: 'root@vps.test', role: ROLE, tmux: false, mode: 'free' });
+  // A second project with the same machine (Foreman's machines are shared through its secrets folder).
+  const other = join(dir, 'otro');
+  mkdirSync(other);
+  writeFileSync(join(other, 'foreman.json'), JSON.stringify({ db: 'bus.db', planners: ['lead'], agents: [{ id: 'lead', name: 'lead', description: 'x', prompt: 'x' }] }));
+  const config2 = loadConfig(join(other, 'foreman.json'));
+  const bus2 = new Bus(config2);
+  new MachineStore(bus2).save({ machine: 'vps', role: ROLE, mode: 'look' });
+  const hubs = [new Machines(bus, config, () => {}), new Machines(bus2, config2, () => {})];
+  hubs.forEach((h) => h.start(false));
+  const g = GlobalMachines.open()!;
+  try {
+    const [a, b] = hubs.map((h) => h.session('vps'));
+    a.connect();
+    b.connect();
+    await until(() => a.state === 'on' && b.state === 'on');
+
+    // «Desconectar de todo»: each project's connection, the assignments stay.
+    assert.deepEqual(hubs.map((h) => h.disconnect('vps')), [true, true]);
+    await until(() => a.state === 'off' && b.state === 'off');
+    assert.equal(store.get('vps').id, 'vps', 'sigue asignada');
+    a.connect();
+    await until(() => a.state === 'on');
+
+    // «Bloquear»: locked, then every connection closed.
+    g.setLocked('vps', true);
+    hubs.forEach((h) => h.disconnect('vps'));
+    await until(() => a.state === 'off');
+    assert.equal(store.get('vps').locked, true);
+    a.connect();
+    b.connect();
+    assert.deepEqual([a.state, b.state], ['off', 'off'], 'bloqueada, no se conecta nadie');
+    assert.equal(hubs[1].views()[0].session.locked, true);
+    assert.match(a.view().detail ?? '', /bloqueada/);
+    // Its operator hears it plainly, without going round it.
+    const t = ticket(bus, { from: 'human', to: 'vps' });
+    await assert.rejects(tools(bus, { agent: 'vps', ticketId: t.id }).find((x) => x.name === 'terminal_run')!.run!({ command: 'pwd' }), /bloqueada/);
+
+    // «Desbloquear»: it connects again.
+    g.setLocked('vps', false);
+    a.connect();
+    await until(() => a.state === 'on');
+    assert.equal(a.view().locked, false);
+  } finally {
+    hubs.forEach((h) => h.stop());
+  }
+});
+
+test('máquinas: un machines.db de antes del bloqueo se abre con todas desbloqueadas', () => {
+  const { dir } = setup();
+  const path = join(dir, 'viejo.db');
+  const db = new DatabaseSync(path);
+  db.exec("CREATE TABLE machines (id TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL, host TEXT NOT NULL, user TEXT, tmux INTEGER NOT NULL DEFAULT 1, auth_method TEXT, auth_key TEXT, created_at TEXT NOT NULL)");
+  db.exec("INSERT INTO machines VALUES ('vps', 'VPS', '#3d6b8a', 'vps.test', 'root', 1, NULL, NULL, '2026-11-17T00:00:00Z')");
+  db.close();
+  process.env.FOREMAN_MACHINES_DB = path;
+  try {
+    const g = GlobalMachines.open()!;
+    assert.equal(g.get('vps')!.locked, false);
+    g.setLocked('vps', true);
+    assert.equal(g.get('vps')!.locked, true);
+  } finally {
+    delete process.env.FOREMAN_MACHINES_DB;
   }
 });

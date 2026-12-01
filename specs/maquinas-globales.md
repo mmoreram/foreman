@@ -20,6 +20,8 @@ Cada proyecto con la máquina asignada abre su propia conexión SSH y su propia 
 ## En el panel
 
 - **La raíz** tiene «Máquinas», como «Cerebros»: cada máquina con su dirección, su usuario y los proyectos que la tienen asignada; se cambia la conexión (afecta a todos) y se borra cuando ningún proyecto la usa.
+- **Desconectar de todo** (en la tarjeta de la máquina, en la raíz, si algún proyecto la tiene conectada): cierra a la vez la conexión de cada proyecto. Siguen asignadas, y con tmux lo que corre en la máquina sigue; un comando de un operador a medias se corta.
+- **Bloquear / Desbloquear** (pedido el 18 de noviembre de 2026): bloquear la desconecta antes de todos los proyectos (pidiendo confirmación si alguno la tiene conectada) y, mientras esté bloqueada, nadie se conecta: ni la persona desde una consola, ni la reconexión sola, ni «Conectar al arrancar», ni probar un Acceso, ni los operadores (su herramienta les dice que está bloqueada y que no insistan) ni los consejeros. El bloqueo es de la máquina (`locked` en `machines.db`) y cada conexión lo mira justo antes de abrirse. La consola de cada proyecto enseña «Bloqueada» y no ofrece Conectar.
 - **Configuración → Máquinas** de cada proyecto: las asignadas, con su operador, su modo y lo demás del proyecto; **«Asignar una máquina»** elige una de las globales y pide el papel del operador; **«Nueva máquina»** crea una global y se la asigna a la vez. El Acceso (probar cómo entrar y guardarlo) se hace desde la consola de cualquier proyecto que la tenga: vale para todos.
 
 ## Migración

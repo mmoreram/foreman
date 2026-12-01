@@ -1,10 +1,12 @@
+import { live } from './kept.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { BusError, type Bus } from './bus.ts';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { BusError, FOREMAN, type Bus } from './bus.ts';
 import { fromEnv, type Config } from './config.ts';
 import { secretsDir, secretsRoot } from './machines.ts';
-import { Approvals, type Approval, type PluginSettings } from './plugins.ts';
+import { Approvals, publicUrl, type Approval, type PluginSettings } from './plugins.ts';
+import { checkCoverFile, checkVideoFile, VIDEO_EXT, VIDEO_TYPE, type CoverFile, type VideoFile } from './video.ts';
 
 /**
  * The Instagram plugin (specs/plugins.md). It doesn't keep the project's posts: each project keeps
@@ -19,10 +21,10 @@ import { Approvals, type Approval, type PluginSettings } from './plugins.ts';
 
 // ── What a post is ──────────────────────────────────────────────────────────────────────────────
 
-export const IG = { title: 120, ref: 300, caption: 2200, hashtags: 30, images: 10, width: 1080, height: 1350, imageBytes: 8 * 1024 * 1024 };
+export const IG = { title: 120, ref: 300, caption: 2200, hashtags: 30, images: 10, width: 1080, height: 1350, imageBytes: 8 * 1024 * 1024, reelBytes: 300 * 1024 * 1024 };
 
 /** A post as an agent hands it over, checked. */
-export type PostInput = { title: string; caption: string; slot: string | null; ref: string; images: { path: string; bytes: number; width: number; height: number }[] };
+export type PostInput = { title: string; caption: string; slot: string | null; ref: string; images: { path: string; bytes: number; width: number; height: number }[]; video: VideoFile | null; cover?: CoverFile | null };
 
 /** Width and height of a JPEG, from its frame header; null if it isn't one. */
 export function jpegSize(buf: Buffer): { width: number; height: number } | null {
@@ -71,7 +73,15 @@ export function checkPost(config: Config, raw: Record<string, unknown>): { post:
   if (slot && (!/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/.test(slot) || Number.isNaN(Date.parse(slot))))
     problems.push(`«slot: ${slot}» tiene que ser una fecha ISO 8601 con desfase (2026-11-20T20:00:00+01:00)`);
   const list = Array.isArray(raw.images) ? raw.images.map(text) : [];
-  if (!list.length) problems.push('faltan las imágenes: «images», las rutas de los JPEG en orden');
+  // A reel: one video instead of the images.
+  const reel = text(raw.video) !== '';
+  if (reel && list.length) problems.push('o imágenes o «video» (un reel), no las dos cosas');
+  const video = reel ? checkVideoFile(config, raw.video, problems, { maxBytes: IG.reelBytes, kinds: ['mp4', 'mov'] }) : null;
+  // A reel's cover: a JPEG of the project, which Instagram reads from the same storage.
+  const cover = reel ? checkCoverFile(config, raw.cover, problems, ['jpg']) : null;
+  if (!reel && text(raw.cover)) problems.push('«cover» solo vale para un reel (con «video»)');
+  if (reel) return { post: { title, caption, slot, ref, images: [], video, cover }, problems };
+  if (!list.length) problems.push('faltan las imágenes: «images», las rutas de los JPEG en orden (o «video», para un reel)');
   if (list.length > IG.images) problems.push(`hay ${list.length} imágenes (como mucho ${IG.images})`);
   const images: PostInput['images'] = [];
   const root = realpathSync(config.root);
@@ -101,8 +111,29 @@ export function checkPost(config: Config, raw: Record<string, unknown>): { post:
     if (buf.length > IG.imageBytes) problems.push(`${shown} pesa más de 8 MB`);
     images.push({ path: rel.split(sep).join('/'), bytes: buf.length, width: size?.width ?? 0, height: size?.height ?? 0 });
   }
-  return { post: { title, caption, slot, ref, images }, problems };
+  return { post: { title, caption, slot, ref, images, video: null }, problems };
 }
+
+/** The fingerprint of a post: its caption, its time and its images' bytes. */
+export function igHash(caption: string, slot: string | null, files: Buffer[]): string {
+  const h = createHash('sha256').update(JSON.stringify({ caption, slot }));
+  for (const f of files) h.update(f);
+  return h.digest('hex').slice(0, 32);
+}
+
+/**
+ * Whether Foreman's copy is still what was asked for: the copy lives by the project's database,
+ * where agents can write, so it is checked when she approves and before it goes out.
+ */
+function intact(config: Config, a: Approval): boolean {
+  const dir = copyDir(config, a.id);
+  const names: string[] = copiedFiles(a);
+  if (!names.length || !names.every((n) => existsSync(join(dir, n)))) return false;
+  return igHash(String(a.payload.caption ?? ''), a.slot, names.map((n) => readFileSync(join(dir, n)))) === a.hash;
+}
+
+/** The names of the files in Foreman's copy: the images, or the reel's video. */
+const copiedFiles = (a: Approval): string[] => a.payload.images ?? (a.payload.video ? [String(a.payload.video), ...(a.payload.cover ? [String(a.payload.cover)] : [])] : []);
 
 /** Foreman's copy of what an approval goes out with, by the project's database. */
 const copyDir = (config: Config, id: number) => join(dirname(config.db), 'plugins', 'instagram', String(id));
@@ -114,7 +145,24 @@ const copyDir = (config: Config, id: number) => join(dirname(config.db), 'plugin
  * Login, graph.instagram.com, renewed every week) or «facebook» (Unified Login, the only one new
  * apps get since 2026: graph.facebook.com, a token that doesn't expire unless its configuration says so).
  */
-export type IgSecret = { userId: string; username: string; accessToken: string; connectedAt: string; refreshedAt: string; expiresAt: string | null; lastError?: string | null; api?: 'instagram' | 'facebook' };
+export type IgSecret = {
+  userId: string;
+  username: string;
+  accessToken: string;
+  connectedAt: string;
+  refreshedAt: string;
+  expiresAt: string | null;
+  lastError?: string | null;
+  api?: 'instagram' | 'facebook';
+  /**
+   * Meta blocked the access (or the token stopped working): nothing calls it until the person says
+   * it is solved («Ya está desbloqueado») or connects again. Insisting on a blocked account looks
+   * like what Meta watches for. Approved posts wait meanwhile.
+   */
+  paused?: { at: string; reason: string; code: number | null } | null;
+  /** Disconnected but kept (see kept.ts). */
+  off?: string | null;
+};
 /** Where the images go up so Instagram can read them: a prefix that takes PUT (a bucket's pre-authenticated link). */
 export type IgStorage = { uploadUrl: string; expiresAt: string | null };
 
@@ -138,7 +186,10 @@ const readJson = <T>(file: string): T | null => {
   }
 };
 
-export const readIgSecret = (config: Config) => readJson<IgSecret>(secretFile(config));
+/** The connection as Foreman uses it: none while disconnected (see kept.ts). */
+export const readIgSecret = (config: Config) => live(keptIgSecret(config));
+/** The connection as it is kept, disconnected or not. */
+export const keptIgSecret = (config: Config) => readJson<IgSecret>(secretFile(config));
 export const writeIgSecret = (config: Config, s: IgSecret | null) => writePrivate(secretFile(config), s);
 export const readStorage = () => readJson<IgStorage>(storageFile());
 
@@ -177,11 +228,52 @@ const baseOf = (c: Pick<IgSecret, 'api'>) => (c.api === 'facebook' ? facebookBas
 
 export class InstagramError extends Error {
   readonly code?: number;
-  constructor(message: string, code?: number) {
+  readonly subcode?: number;
+  /** Meta's own words, as it said them. */
+  readonly meta: string;
+  constructor(message: string, code?: number, subcode?: number, meta = message) {
     super(message);
     this.code = code;
+    this.subcode = subcode;
+    this.meta = meta;
   }
 }
+
+type MetaError = { message?: string; code?: number; error_subcode?: number };
+
+/** Meta's blocks: the access to the API (200, «API access blocked») and a block for its rules (368). */
+const isBlock = (e: MetaError) => e.code === 368 || (e.code === 200 && (e.error_subcode === 5258005 || /access blocked/i.test(e.message ?? '')));
+
+/** An error from Meta in Spanish, with what to do about it; Meta's words in brackets. */
+export function metaMessage(e: MetaError): string {
+  const said = (e.message ?? 'sin detalles').trim().replace(/\.+$/, '');
+  if (e.code === 368)
+    return `Instagram: Meta ha bloqueado temporalmente la cuenta por sus normas («${said}»). Entra en Instagram o en Facebook, mira el aviso de la cuenta y, cuando esté resuelto, pulsa «Ya está desbloqueado» en el panel`;
+  if (isBlock(e))
+    return `Instagram: Meta ha bloqueado el acceso a la API («${said}»). Suele ser un bloqueo de la cuenta de Facebook o de Instagram que hay detrás: entra en ellas, resuelve el aviso y, cuando esté, pulsa «Ya está desbloqueado» en el panel`;
+  if (e.code === 190) return `Instagram: la conexión ya no vale: el token ha caducado o se ha revocado («${said}»). Vuelve a conectar la cuenta en Configuración → Plugins → Instagram`;
+  if ([4, 17, 32, 613].includes(e.code ?? 0)) return `Instagram: Meta limita las peticiones («${said}»): espera una hora antes de reintentar`;
+  if (e.code === 10 || e.code === 200) return `Instagram: a la conexión le falta un permiso («${said}»): revisa los permisos de la app de Meta y vuelve a generar el token`;
+  return `Instagram: ${said}`;
+}
+
+/** What stops every call until the person sorts it out: a block, or a token that no longer works. */
+const pausesAll = (e: unknown): e is InstagramError => e instanceof InstagramError && (e.code === 190 || isBlock({ code: e.code, error_subcode: e.subcode, message: e.meta }));
+
+/**
+ * Puts the connection on hold if `e` is one of those (see IgSecret.paused). Returns whether it did.
+ * Every place that calls Meta goes through here when it fails.
+ */
+export function pauseIfBlocked(config: Config, e: unknown): boolean {
+  if (!pausesAll(e)) return false;
+  const s = readIgSecret(config);
+  if (!s) return false;
+  if (!s.paused) writeIgSecret(config, { ...s, paused: { at: new Date().toISOString(), reason: e.message.replace(/^Instagram: /, ''), code: e.code ?? null } });
+  return true;
+}
+
+/** Why it doesn't call Meta now, for the agents and the panel. */
+export const pausedText = (p: NonNullable<IgSecret['paused']>) => `Instagram está en pausa desde el ${p.at.slice(0, 16).replace('T', ' a las ')} (UTC): ${p.reason}`;
 
 async function call<T>(method: 'GET' | 'POST', url: string, params: Record<string, string>): Promise<T> {
   const target = new URL(url);
@@ -189,8 +281,11 @@ async function call<T>(method: 'GET' | 'POST', url: string, params: Record<strin
   if (method === 'GET') for (const [k, v] of Object.entries(params)) target.searchParams.set(k, v);
   else init.body = new URLSearchParams(params);
   const res = await fetch(target, init);
-  const body = (await res.json().catch(() => ({}))) as { error?: { message?: string; code?: number } };
-  if (!res.ok || body.error) throw new InstagramError(`Instagram: ${body.error?.message ?? `HTTP ${res.status}`}`, body.error?.code);
+  const body = (await res.json().catch(() => ({}))) as { error?: MetaError };
+  if (!res.ok || body.error) {
+    const err: MetaError = body.error ?? { message: `HTTP ${res.status}` };
+    throw new InstagramError(metaMessage(err), err.code, err.error_subcode, err.message ?? `HTTP ${res.status}`);
+  }
   return body as T;
 }
 
@@ -233,11 +328,18 @@ async function containerState(base: string, container: string, token: string): P
  * prepared) is handed to `keep` before publishing it: a retry publishes that same one, which Meta
  * won't publish twice, instead of making a new post.
  */
-async function igPublish(c: IgSecret, caption: string, urls: string[], keep: (container: string) => void): Promise<string> {
+async function igPublish(c: IgSecret, caption: string, urls: string[], keep: (container: string) => void, reel = false): Promise<string> {
   const base = baseOf(c);
   const { userId, accessToken: token } = c;
   const create = async (params: Record<string, string>) => (await call<{ id: string }>('POST', `${base}/${userId}/media`, { ...params, access_token: token })).id;
   let container: string;
+  // A reel: Instagram fetches the video and processes it, which takes minutes.
+  if (reel) {
+    container = await create({ media_type: 'REELS', video_url: urls[0], caption, share_to_feed: 'true', ...(urls[1] ? { cover_url: urls[1] } : {}) });
+    keep(container);
+    await ready(base, container, token, 20 * 60_000);
+    return publishContainer(c, container);
+  }
   if (urls.length === 1) container = await create({ image_url: urls[0], caption });
   else {
     const children: string[] = [];
@@ -259,6 +361,15 @@ async function recentMedia(c: IgSecret): Promise<{ id: string; caption?: string;
   return (await call<{ data?: { id: string; caption?: string; permalink?: string; timestamp?: string }[] }>('GET', path, { fields: 'id,caption,permalink,timestamp', limit: '15', access_token: c.accessToken })).data ?? [];
 }
 
+/** A post of the account by its address (instagram.com/p/<code>/ or /reel/<code>/), among its latest 100. */
+async function mediaByUrl(c: IgSecret, url: string): Promise<{ id: string; permalink?: string } | null> {
+  const code = url.match(/instagram\.com\/(?:[\w.]+\/)?(?:p|reels?|tv)\/([\w-]+)/i)?.[1];
+  if (!code) throw new BusError(`«${url}» no es la dirección de un post de Instagram (instagram.com/p/… o /reel/…)`);
+  const path = c.api === 'facebook' ? `${facebookBase()}/${c.userId}/media` : `${apiBase()}/me/media`;
+  const list = (await call<{ data?: { id: string; permalink?: string }[] }>('GET', path, { fields: 'id,permalink', limit: '100', access_token: c.accessToken })).data ?? [];
+  return list.find((m) => (m.permalink ?? '').includes(`/${code}`)) ?? null;
+}
+
 const sameCaption = (x: string | undefined, y: string) => (x ?? '').replace(/\s+/g, ' ').trim() === y.replace(/\s+/g, ' ').trim();
 
 /**
@@ -272,8 +383,6 @@ async function alreadyOut(c: IgSecret, caption: string, sinceIso: string): Promi
   return hit ? { id: hit.id, permalink: hit.permalink ?? null } : null;
 }
 
-/** Meta's request limits (codes 4, 17, 32, 613): waiting is the only way out. */
-const isRateLimit = (e: unknown) => e instanceof InstagramError && [4, 17, 32, 613].includes(e.code ?? 0);
 
 const INSIGHTS = ['views', 'reach', 'likes', 'comments', 'saved', 'shares', 'total_interactions', 'follows', 'profile_visits'];
 const CORE_INSIGHTS = ['views', 'reach', 'likes', 'comments', 'saved', 'shares', 'total_interactions'];
@@ -309,11 +418,13 @@ async function upload(files: string[]): Promise<string[]> {
   const folder = randomBytes(16).toString('hex');
   const urls: string[] = [];
   for (const [i, f] of files.entries()) {
-    const url = `${s.uploadUrl}${folder}/${String(i + 1).padStart(2, '0')}.jpg`;
-    const put = await fetch(url, { method: 'PUT', headers: { 'content-type': 'image/jpeg' }, body: readFileSync(f), signal: AbortSignal.timeout(120_000) });
-    if (!put.ok) throw new BusError(`no he podido subir la imagen ${i + 1} al almacenamiento (HTTP ${put.status})`);
+    const ext = extname(f).toLowerCase() || '.jpg';
+    const what = VIDEO_TYPE[ext] ? 'el vídeo' : `la imagen ${i + 1}`;
+    const url = `${s.uploadUrl}${folder}/${String(i + 1).padStart(2, '0')}${ext}`;
+    const put = await fetch(url, { method: 'PUT', headers: { 'content-type': VIDEO_TYPE[ext] ?? 'image/jpeg' }, body: readFileSync(f), signal: AbortSignal.timeout(VIDEO_TYPE[ext] ? 15 * 60_000 : 120_000) });
+    if (!put.ok) throw new BusError(`no he podido subir ${what} al almacenamiento (HTTP ${put.status})`);
     const head = await fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(30_000) });
-    if (!head.ok) throw new BusError(`la imagen ${i + 1} se ha subido pero no se puede leer (HTTP ${head.status})`);
+    if (!head.ok) throw new BusError(`${what} se ha subido pero no se puede leer (HTTP ${head.status})`);
     urls.push(url);
   }
   return urls;
@@ -330,6 +441,7 @@ const REFRESH_AFTER_MS = 7 * 86_400_000;
 async function connection(config: Config, renew: boolean): Promise<IgSecret> {
   const s = readIgSecret(config);
   if (!s) throw new BusError('la cuenta de Instagram del proyecto no está conectada (Configuración → Plugins → Instagram)');
+  if (s.paused) throw new BusError(pausedText(s.paused));
   // Only Instagram Login tokens are renewed this way; a Unified Login one doesn't expire by default.
   if (renew && s.api !== 'facebook' && Date.now() - Date.parse(s.refreshedAt) > REFRESH_AFTER_MS) {
     try {
@@ -337,6 +449,8 @@ async function connection(config: Config, renew: boolean): Promise<IgSecret> {
       Object.assign(s, { accessToken: fresh.access_token, refreshedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + fresh.expires_in * 1000).toISOString(), lastError: null });
     } catch (e) {
       s.lastError = `No he podido renovar la conexión: ${(e as Error).message}`;
+      // Blocked or no longer good: on hold (written below with the rest).
+      if (pausesAll(e)) s.paused = { at: new Date().toISOString(), reason: e.message.replace(/^Instagram: /, ''), code: e.code ?? null };
     }
     writeIgSecret(config, s);
   }
@@ -361,7 +475,7 @@ export function approvalLine(a: Approval): string {
   const r = a.result as { permalink?: string; error?: string; mediaId?: string } | null;
   const when = (a.status === 'pending' || a.status === 'approved') && a.slot ? ` para el ${a.slot}` : '';
   const extra =
-    a.status === 'published' ? ` → ${r?.permalink ?? `media ${r?.mediaId}`}` : a.status === 'failed' && r?.error ? `: ${r.error}` : (a.status === 'rejected' || a.status === 'withdrawn') && a.note ? `: «${a.note}»` : '';
+    a.status === 'published' ? (r?.permalink ? ` → ${r.permalink}` : r?.mediaId ? ` → media ${r.mediaId}` : ' (a mano)') : a.status === 'failed' && r?.error ? `: ${r.error}` : (a.status === 'rejected' || a.status === 'withdrawn') && a.note ? `: «${a.note}»` : '';
   return `${a.id} «${a.title}»${a.item ? ` (${a.item})` : ''} — ${approvalLabel[a.status] ?? a.status}${when}${extra}`;
 }
 
@@ -371,6 +485,8 @@ export function standardText(): string {
 - title: un nombre corto para reconocerlo (como mucho ${IG.title} caracteres).
 - caption: el texto exacto que se publica, hashtags incluidos. Como mucho ${IG.caption} caracteres y ${IG.hashtags} hashtags.
 - images: las rutas de las imágenes en el proyecto, en el orden en que salen. JPEG de ${IG.width}×${IG.height} (4:5), entre 1 y ${IG.images}, hasta 8 MB cada una. Una sola es un post suelto; varias, un carrusel. Cómo se hacen no importa.
+- video (en vez de images): la ruta de un vídeo en el proyecto, para publicarlo como reel. MP4 (mejor) o MOV, vertical 9:16 (1080×1920), H.264 con audio AAC, de 3 segundos a 15 minutos y hasta ${IG.reelBytes / 1024 / 1024} MB. Sale también en el feed.
+- cover (opcional, solo con video): la portada del reel, un JPEG del proyecto de hasta 2 MB, 1080×1920.
 - slot (opcional): cuándo sale, en ISO 8601 con desfase (2026-11-20T20:00:00+01:00). Sin él, sale en cuanto la persona lo aprueba.
 - ref (opcional): cómo lo llama tu proyecto (su carpeta, su id). Sirve para reconocerlo en instagram_posts y en lo que te llegue; si pides otra vez un post con la misma ref, la nueva petición sustituye a la anterior.
 
@@ -382,14 +498,46 @@ Comprueba un post con instagram_check antes de pedirlo. Publica Foreman, nunca t
 const postSchema = {
   title: { type: 'string', description: `Un nombre corto para reconocerlo (como mucho ${IG.title} caracteres).` },
   caption: { type: 'string', description: `El texto exacto que se publica, hashtags incluidos (como mucho ${IG.caption} caracteres y ${IG.hashtags} hashtags).` },
-  images: { type: 'array', items: { type: 'string' }, description: `Las rutas de las imágenes en el proyecto (relativas a la raíz), en orden. JPEG de ${IG.width}×${IG.height}, de 1 a ${IG.images}.` },
+  images: { type: 'array', items: { type: 'string' }, description: `Las rutas de las imágenes en el proyecto (relativas a la raíz), en orden. JPEG de ${IG.width}×${IG.height}, de 1 a ${IG.images}. Para un reel, «video» en su lugar.` },
+  video: { type: 'string', description: `Para un reel, en vez de images: la ruta del vídeo en el proyecto (MP4 o MOV, vertical 9:16, hasta ${IG.reelBytes / 1024 / 1024} MB).` },
+  cover: { type: 'string', description: 'La portada del reel (opcional, solo con video): un JPEG del proyecto de hasta 2 MB, 1080×1920.' },
   slot: { type: 'string', description: 'Cuándo sale, en ISO 8601 con desfase (2026-11-20T20:00:00+01:00). Opcional: sin él, en cuanto se aprueba.' },
   ref: { type: 'string', description: 'Cómo lo llama tu proyecto (su carpeta, su id). Opcional; una petición nueva con la misma ref sustituye a la anterior.' },
 };
 
 const problemsText = (p: string[]) => `No cumple el estándar:\n${p.map((x) => `- ${x}`).join('\n')}`;
 
-export function instagramTools(bus: Bus, s: PluginSettings, agent: string, ticketId: number | null) {
+/** Copies the post's files and asks the person to approve it (what instagram_submit and video_submit do). */
+export function requestPost(bus: Bus, post: PostInput, who: { agent: string; ticketId: number | null; chatMessageId: number | null; group?: string | null }): { approval: Approval; replaced: Approval[] } {
+  const config = bus.config;
+  const approvals = new Approvals(bus.db);
+  const { agent, ticketId, chatMessageId } = who;
+  const group = who.group ?? null;
+  const sources = post.video ? [post.video.path, ...(post.cover ? [post.cover.path] : [])] : post.images.map((i) => i.path);
+  const names = post.video ? [`reel${VIDEO_EXT[post.video.kind] ?? '.mp4'}`, ...(post.cover ? ['cover.jpg'] : [])] : post.images.map((_, i) => `${String(i + 1).padStart(2, '0')}.jpg`);
+  const files = sources.map((p) => readFileSync(resolve(config.root, p)));
+  const replaced = approvals.live('instagram', post.ref);
+  const req = approvals.request({
+    plugin: 'instagram',
+    item: post.ref,
+    title: post.title,
+    slot: post.slot,
+    hash: igHash(post.caption, post.slot, files),
+    payload: { caption: post.caption, ...(post.video ? { video: names[0], ...(post.cover ? { cover: 'cover.jpg' } : {}) } : { images: names }), from: sources, ...(chatMessageId ? { chat: chatMessageId } : {}), ...(group ? { group } : {}) },
+    agent,
+    ticketId,
+  });
+  const dir = copyDir(config, req.id);
+  mkdirSync(dir, { recursive: true });
+  files.forEach((f, i) => writeFileSync(join(dir, names[i]), f));
+  for (const old of replaced) {
+    approvals.set(old.id, 'withdrawn', { note: `Sustituida por la petición ${req.id}.` });
+    rmSync(copyDir(config, old.id), { recursive: true, force: true });
+  }
+  return { approval: req, replaced };
+}
+
+export function instagramTools(bus: Bus, s: PluginSettings, agent: string, ticketId: number | null, chatMessageId: number | null = null) {
   const config = bus.config;
   const approvals = new Approvals(bus.db);
   const noCall = () => {
@@ -411,10 +559,13 @@ export function instagramTools(bus: Bus, s: PluginSettings, agent: string, ticke
     {
       name: 'instagram_check',
       description: 'Comprueba si un post cumple el estándar, con los mismos datos que instagram_submit, sin pedir nada. Dice qué falla.',
-      inputSchema: { type: 'object', properties: postSchema, required: ['title', 'caption', 'images'] },
+      inputSchema: { type: 'object', properties: postSchema, required: ['title', 'caption'] },
       call: (a: Record<string, any>) => {
         const { post, problems } = checkPost(config, a);
-        return problems.length ? problemsText(problems) : `Cumple el estándar: ${post.images.length} ${post.images.length === 1 ? 'imagen' : 'imágenes'}, caption de ${post.caption.length} caracteres.`;
+        if (problems.length) return problemsText(problems);
+        return post.video
+          ? `Cumple el estándar: reel ${post.video.kind} de ${Math.round(post.video.bytes / 1024 / 1024)} MB, caption de ${post.caption.length} caracteres.`
+          : `Cumple el estándar: ${post.images.length} ${post.images.length === 1 ? 'imagen' : 'imágenes'}, caption de ${post.caption.length} caracteres.`;
       },
     },
     {
@@ -423,32 +574,12 @@ export function instagramTools(bus: Bus, s: PluginSettings, agent: string, ticke
         'Pide a la persona que apruebe un post para publicarlo en la cuenta del proyecto. Foreman copia las imágenes: lo que ella ve y aprueba es exactamente lo que sale. ' +
         'Si lo aprueba, Foreman lo publica a la hora de su slot (o enseguida, si no tiene). Lo que decida y lo que pase al publicarlo te llega en este ticket. ' +
         'No hace falta preguntarle con ask_human: esto ya es la pregunta. Tú no publicas nunca.',
-      inputSchema: { type: 'object', properties: postSchema, required: ['title', 'caption', 'images'] },
+      inputSchema: { type: 'object', properties: postSchema, required: ['title', 'caption'] },
       call: (a: Record<string, any>) => {
         const { post, problems } = checkPost(config, a);
         if (problems.length) throw new BusError(problemsText(problems));
         if (!readIgSecret(config)) throw new BusError('la cuenta de Instagram del proyecto no está conectada: pídele a la persona que la conecte en Configuración → Plugins');
-        const files = post.images.map((i) => readFileSync(resolve(config.root, i.path)));
-        const h = createHash('sha256').update(JSON.stringify({ caption: post.caption, slot: post.slot }));
-        for (const f of files) h.update(f);
-        const replaced = approvals.live('instagram', post.ref);
-        const req = approvals.request({
-          plugin: 'instagram',
-          item: post.ref,
-          title: post.title,
-          slot: post.slot,
-          hash: h.digest('hex').slice(0, 32),
-          payload: { caption: post.caption, images: post.images.map((_, i) => `${String(i + 1).padStart(2, '0')}.jpg`), from: post.images.map((i) => i.path) },
-          agent,
-          ticketId,
-        });
-        const dir = copyDir(config, req.id);
-        mkdirSync(dir, { recursive: true });
-        files.forEach((f, i) => writeFileSync(join(dir, `${String(i + 1).padStart(2, '0')}.jpg`), f));
-        for (const old of replaced) {
-          approvals.set(old.id, 'withdrawn', { note: `Sustituida por la petición ${req.id}.` });
-          rmSync(copyDir(config, old.id), { recursive: true, force: true });
-        }
+        const { approval: req, replaced } = requestPost(bus, post, { agent, ticketId, chatMessageId });
         return `Pedida la aprobación de «${post.title}»: petición ${req.id}${replaced.length ? ` (sustituye a ${replaced.map((x) => x.id).join(', ')})` : ''}. La persona lo verá en el panel; si lo aprueba, sale ${post.slot ? `el ${post.slot}` : 'enseguida'}. Te llegará lo que pase${ticketId ? ' en este ticket' : ''}. No lo publiques tú.`;
       },
     },
@@ -486,7 +617,10 @@ export function instagramTools(bus: Bus, s: PluginSettings, agent: string, ticke
       call: noCall,
       run: async () => {
         const c = await connection(config, false);
-        const n = await igCounts(c);
+        const n = await igCounts(c).catch((e) => {
+          pauseIfBlocked(config, e);
+          throw e;
+        });
         const st = storageView();
         return [
           `@${c.username}: ${n.followers_count ?? '?'} seguidores, ${n.media_count ?? '?'} publicaciones.`,
@@ -499,26 +633,43 @@ export function instagramTools(bus: Bus, s: PluginSettings, agent: string, ticke
     },
     {
       name: 'instagram_stats',
-      description: 'Las métricas de lo que ha publicado Foreman (likes, comentarios, alcance, guardados…), de uno o de todos. Te las devuelve: guárdalas donde tu proyecto guarde sus posts. Instagram tarda hasta 48 h en tenerlas completas.',
-      inputSchema: { type: 'object', properties: { id: { ...id, description: 'El número de la petición. Sin él, todos los publicados.' }, ref: { type: 'string', description: 'O su ref.' } } },
-      call: noCall,
-      run: async (a: Record<string, any>) => {
-        const c = await connection(config, false);
-        const list = approvals.list('instagram', { status: ['published'] }).filter((x) => (has(a.id) ? x.id === Number(a.id) : has(a.ref) ? x.item === text(a.ref) : true));
-        if (!list.length) return has(a.id) || has(a.ref) ? 'Foreman no ha publicado ese post.' : 'Foreman no ha publicado ningún post todavía.';
-        const out: string[] = [];
-        let insights = true;
-        for (const x of list) {
-          const mediaId = String(x.result?.mediaId ?? '');
-          if (!mediaId) continue;
-          const m = await igMetrics(c, mediaId);
-          insights &&= m.insights;
-          out.push(`- ${x.id} «${x.title}»${x.item ? ` (${x.item})` : ''}: ${Object.entries(m.metrics).map(([k, v]) => `${k} ${v}`).join(', ') || 'sin datos todavía'}`);
-        }
-        return `Métricas a ${new Date().toISOString()}:\n${out.join('\n')}${insights ? '' : '\nLa conexión no tiene el permiso de estadísticas (instagram_business_manage_insights): solo likes y comentarios.'}`;
+      description:
+        'Las métricas de un post de la cuenta del proyecto (likes, comentarios, alcance, guardados…): de lo que ha publicado Foreman (id o ref; sin ninguno, todo) o de cualquier post de la cuenta, con su url. ' +
+        'Instagram solo deja leer las de la cuenta conectada. Te las devuelve: guárdalas donde tu proyecto guarde sus posts. Instagram tarda hasta 48 h en tenerlas completas.',
+      inputSchema: {
+        type: 'object',
+        properties: { id: { ...id, description: 'El número de la petición. Sin él, todos los publicados.' }, ref: { type: 'string', description: 'O su ref.' }, url: { type: 'string', description: 'O la dirección del post (instagram.com/p/… o /reel/…), de la cuenta del proyecto.' } },
       },
+      call: noCall,
+      run: (a: Record<string, any>) =>
+        stats(a).catch((e) => {
+          pauseIfBlocked(config, e);
+          throw e;
+        }),
     },
   ];
+
+  async function stats(a: Record<string, any>): Promise<string> {
+    const c = await connection(config, false);
+    if (has(a.url)) {
+      const m = await mediaByUrl(c, text(a.url));
+      if (!m) throw new BusError(`ese post no está entre los últimos 100 de @${c.username}: Instagram solo deja leer las métricas de la cuenta conectada`);
+      const got = await igMetrics(c, m.id);
+      return `Métricas a ${new Date().toISOString()} de ${m.permalink ?? text(a.url)}: ${Object.entries(got.metrics).map(([k, v]) => `${k} ${v}`).join(', ') || 'sin datos todavía'}${got.insights ? '' : '\nLa conexión no tiene el permiso de estadísticas (instagram_business_manage_insights): solo likes y comentarios.'}`;
+    }
+    const list = approvals.list('instagram', { status: ['published'] }).filter((x) => (has(a.id) ? x.id === Number(a.id) : has(a.ref) ? x.item === text(a.ref) : true));
+    if (!list.length) return has(a.id) || has(a.ref) ? 'Foreman no ha publicado ese post.' : 'Foreman no ha publicado ningún post todavía.';
+    const out: string[] = [];
+    let insights = true;
+    for (const x of list) {
+      const mediaId = String(x.result?.mediaId ?? '');
+      if (!mediaId) continue;
+      const m = await igMetrics(c, mediaId);
+      insights &&= m.insights;
+      out.push(`- ${x.id} «${x.title}»${x.item ? ` (${x.item})` : ''}: ${Object.entries(m.metrics).map(([k, v]) => `${k} ${v}`).join(', ') || 'sin datos todavía'}`);
+    }
+    return `Métricas a ${new Date().toISOString()}:\n${out.join('\n')}${insights ? '' : '\nLa conexión no tiene el permiso de estadísticas (instagram_business_manage_insights): solo likes y comentarios.'}`;
+  }
 }
 
 /** For an agent with the plugin, in its prompt (tickets and the Chat). */
@@ -529,7 +680,7 @@ export function instagramNote(config: Config, agent: string): string {
   return `
 ## Instagram
 
-El proyecto publica en su cuenta de Instagram con el plugin de Foreman. Tus posts los guardas donde diga el proyecto; para publicar uno se lo pasas a Foreman: lee qué datos lleva con ${t('instagram_standard')}, compruébalo con ${t('instagram_check')} y pide la aprobación con ${t('instagram_submit')}. La persona lo aprueba en el panel y Foreman lo publica a su hora; lo que pase te llega al ticket, y lo apuntas en el post. Tú no publicas nunca, ni con otras herramientas ni con scripts. ${t('instagram_posts')} dice en qué está cada uno, ${t('instagram_cancel')} cancela uno que no ha salido y ${t('instagram_stats')} trae las métricas de lo publicado.
+El proyecto publica en su cuenta de Instagram con el plugin de Foreman. Tus posts los guardas donde diga el proyecto; para publicar uno se lo pasas a Foreman: lee qué datos lleva con ${t('instagram_standard')}, compruébalo con ${t('instagram_check')} y pide la aprobación con ${t('instagram_submit')} (con imágenes, o con un vídeo para un reel, y entonces con su miniatura en «cover»). La persona lo aprueba en el panel y Foreman lo publica a su hora; lo que pase te llega al ticket, y lo apuntas en el post. Tú no publicas nunca, ni con otras herramientas ni con scripts. ${t('instagram_posts')} dice en qué está cada uno, ${t('instagram_cancel')} cancela uno que no ha salido y ${t('instagram_stats')} trae las métricas de lo publicado.
 `;
 }
 
@@ -577,7 +728,7 @@ export class InstagramPublisher {
       try {
         accounts = (await fbAccounts(t)).data ?? [];
       } catch {
-        throw new BusError(`Instagram no acepta ese token: ${(first as Error).message.replace(/^Instagram: /, '')}`);
+        throw new BusError(`Instagram no acepta ese token: ${first instanceof InstagramError ? first.meta : (first as Error).message}`);
       }
       if (!accounts.length)
         throw new BusError('el token es bueno, pero no tiene ninguna cuenta de Instagram asignada: en la configuración de «Unified login» de la app, añade el permiso business_management, genera el token otra vez y vuelve a probar');
@@ -589,19 +740,56 @@ export class InstagramPublisher {
     return this.view();
   }
 
+
+  /** Disconnected but kept: Foreman stops using it, and it can be connected again as it was. */
   disconnect() {
+    const s = keptIgSecret(this.config);
+    if (s && !s.off) writeIgSecret(this.config, { ...s, off: new Date().toISOString() });
+    this.changed();
+  }
+
+  /** Connects again what was disconnected, without pasting it again. */
+  reconnect() {
+    const s = keptIgSecret(this.config);
+    if (!s) throw new BusError('no hay nada guardado que volver a conectar');
+    writeIgSecret(this.config, { ...s, off: null });
+    this.changed();
+    return this.view();
+  }
+
+  /** Deletes it from this computer. */
+  forget() {
     writeIgSecret(this.config, null);
     this.changed();
+  }
+
+  /**
+   * «Ya está desbloqueado»: one read to see whether Meta lets it in again. If it does, the hold is
+   * lifted and what was approved goes out on the next round; if not, it stays on hold.
+   */
+  async resume() {
+    const s = readIgSecret(this.config);
+    if (!s) throw new BusError('la cuenta de Instagram no está conectada');
+    if (!s.paused) return this.view();
+    try {
+      await igCounts(s);
+    } catch (e) {
+      if (pausesAll(e)) throw new BusError(`Instagram sigue bloqueado: ${e.message.replace(/^Instagram: /, '')}`);
+      throw new BusError(`no he podido comprobarlo: ${(e as Error).message.replace(/^Instagram: /, '')}`);
+    }
+    writeIgSecret(this.config, { ...s, paused: null, lastError: null });
+    this.changed();
+    return this.view();
   }
 
   /** For the panel: the connection (never the token), the storage and the recent posts. */
   view() {
     const s = this.settings();
-    const c = readIgSecret(this.config);
+    const c = keptIgSecret(this.config);
     return {
       on: !!s,
       agents: s?.agents ?? [],
-      connection: c ? { username: c.username, connectedAt: c.connectedAt, refreshedAt: c.refreshedAt, expiresAt: c.expiresAt, error: c.lastError ?? null, kind: c.api ?? 'instagram' } : null,
+      connection: c ? { username: c.username, connectedAt: c.connectedAt, refreshedAt: c.refreshedAt, expiresAt: c.expiresAt, error: c.lastError ?? null, kind: c.api ?? 'instagram', paused: c.paused ?? null, off: c.off ?? null } : null,
       storage: storageView(),
       approvals: this.approvals.list('instagram', { limit: 30 }).filter((a) => !(a.status === 'withdrawn' && /^Sustituida/.test(a.note ?? ''))),
     };
@@ -610,7 +798,7 @@ export class InstagramPublisher {
   /** For the state the panel reads every time: what waits for her, and what failed. */
   summary() {
     return {
-      pending: this.approvals.list('instagram', { status: ['pending'] }).map((a) => ({ id: a.id, title: a.title, item: a.item, agent: a.agent, ticketId: a.ticketId, slot: a.slot, at: a.requestedAt })),
+      pending: this.approvals.list('instagram', { status: ['pending'] }).map((a) => ({ id: a.id, title: a.title, item: a.item, agent: a.agent, ticketId: a.ticketId, slot: a.slot, group: (a.payload.group as string | undefined) ?? null, at: a.requestedAt })),
       failed: this.approvals.list('instagram', { status: ['failed'] }).map((a) => ({ id: a.id, title: a.title, item: a.item, ticketId: a.ticketId, error: String(a.result?.error ?? ''), at: a.updatedAt })),
     };
   }
@@ -620,12 +808,22 @@ export class InstagramPublisher {
     const a = this.approvals.get(id);
     if (!a || a.plugin !== 'instagram') throw new BusError(`no existe la petición ${id}`);
     const images: string[] = (a.payload.images ?? []).filter((n: string) => existsSync(join(copyDir(this.config, id), n)));
-    return { approval: { ...a, payload: undefined }, caption: String(a.payload.caption ?? ''), images, from: a.payload.from ?? [], connected: !!readIgSecret(this.config), storage: !!storageView() };
+    const video = a.payload.video && existsSync(join(copyDir(this.config, id), String(a.payload.video))) ? String(a.payload.video) : null;
+    const cover = a.payload.cover && existsSync(join(copyDir(this.config, id), String(a.payload.cover))) ? String(a.payload.cover) : null;
+    return { approval: { ...a, payload: undefined }, caption: String(a.payload.caption ?? ''), images, video, cover, reel: !!a.payload.video, group: (a.payload.group as string | undefined) ?? null, from: a.payload.from ?? [], connected: !!readIgSecret(this.config), storage: !!storageView() };
+  }
+
+  /** The reel's video in its copy, for the panel (served with ranges). */
+  videoFile(id: number): { path: string; type: string } {
+    const a = this.approvals.get(id);
+    if (!a || a.plugin !== 'instagram' || !a.payload.video) throw new BusError('ese post no es un reel');
+    const name = String(a.payload.video);
+    return { path: join(copyDir(this.config, id), name), type: VIDEO_TYPE[extname(name)] ?? 'video/mp4' };
   }
 
   /** One of the images of its copy, for the panel. */
   image(id: number, name: string): Buffer {
-    if (!/^\d\d\.jpg$/.test(name)) throw new BusError('imagen no válida');
+    if (!/^(\d\d|cover)\.jpg$/.test(name)) throw new BusError('imagen no válida');
     const file = join(copyDir(this.config, id), name);
     if (!existsSync(file)) throw new BusError('no existe esa imagen');
     return readFileSync(file);
@@ -635,11 +833,29 @@ export class InstagramPublisher {
     const a = this.approvals.get(id);
     if (!a || a.status !== 'pending') throw new BusError('esta petición ya no espera: recarga');
     if (!readIgSecret(this.config)) throw new BusError('conecta antes la cuenta de Instagram (Configuración → Plugins)');
+    if (!intact(this.config, a)) throw new BusError('las imágenes o el texto han cambiado desde que se pidió: no es lo que estás viendo. Recarga, o pídele al agente que lo vuelva a pedir');
     const done = this.approvals.set(id, 'approved', { decided: true, note: null });
     this.note(done, `Instagram: la persona ha aprobado «${done.title}» (petición ${done.id}${done.item ? `, ${done.item}` : ''}). ${done.slot && Date.parse(done.slot) > Date.now() ? `Foreman lo publica el ${done.slot}.` : 'Foreman lo publica ahora.'}`, false);
     this.changed();
     void this.tick();
     return done;
+  }
+
+  /**
+   * The person allowed it to go out now (a group's permission, crosspost.ts): approved, without its
+   * time. Its fingerprint carries the time, so it is checked first and made again without it.
+   */
+  publishNow(id: number): string {
+    const a = this.approvals.get(id);
+    if (!a || a.plugin !== 'instagram' || !['pending', 'approved', 'failed'].includes(a.status)) throw new BusError(`el post ${id} ya no se puede publicar`);
+    if (!readIgSecret(this.config)) throw new BusError('conecta antes la cuenta de Instagram (Configuración → Plugins)');
+    if (!intact(this.config, a)) throw new BusError('las imágenes o el texto de Instagram han cambiado desde que se pidió: pídele al agente que lo vuelva a pedir');
+    const files = copiedFiles(a).map((n) => readFileSync(join(copyDir(this.config, id), n)));
+    const hash = igHash(String(a.payload.caption ?? ''), null, files);
+    this.approvals.set(id, 'approved', { slot: null, hash, decided: a.status === 'pending', note: null, ...(a.status === 'failed' ? { result: a.result?.containerId ? { containerId: a.result.containerId } : null } : {}) });
+    this.changed();
+    void this.tick();
+    return `Instagram lo publica ahora.`;
   }
 
   reject(id: number, reason: string) {
@@ -664,6 +880,28 @@ export class InstagramPublisher {
     void this.tick();
   }
 
+  /** The person settles one that failed without trying again: it already went out, or it shouldn't (video.ts, `settle`). */
+  settle(id: number, how: 'published' | 'cancel', url?: string) {
+    const a = this.approvals.get(id);
+    if (!a || a.plugin !== 'instagram' || a.status !== 'failed') throw new BusError('solo se cierra así un post que falló: recarga');
+    const link = publicUrl(url);
+    const done =
+      how === 'published'
+        ? this.approvals.set(id, 'published', { note: 'La persona dice que ya está publicado.', result: { permalink: link, publishedAt: new Date().toISOString(), byHand: true } })
+        : this.approvals.set(id, 'withdrawn', { note: 'Cancelado por la persona.' });
+    rmSync(copyDir(this.config, id), { recursive: true, force: true });
+    const what = `«${done.title}» (petición ${done.id}${done.item ? `, ${done.item}` : ''})`;
+    this.note(
+      done,
+      how === 'published'
+        ? `Instagram: falló al publicar ${what}, pero la persona dice que ya está publicado${link ? `: ${link}` : ''}. Foreman no lo vuelve a intentar. Apúntalo en el post como publicado.`
+        : `Instagram: la persona ha cancelado ${what}, que había fallado. No se publicará; no lo vuelvas a pedir si no te lo dice.`,
+      false,
+    );
+    this.changed();
+    return done;
+  }
+
   /** What is due goes out; the connection renews when it is old. Every 30 s from `serve`. */
   tick(nowMs = Date.now()): Promise<void> {
     // One round at a time: a call while one goes waits for it, then makes its own.
@@ -674,8 +912,12 @@ export class InstagramPublisher {
 
   private async publishDue(nowMs: number) {
     if (!this.enabled || !this.settings()) return;
+    // On hold (Meta blocked it): not a single call until the person says it is solved.
+    const paused = () => !!readIgSecret(this.config)?.paused;
+    if (paused()) return;
     if (readIgSecret(this.config)) await connection(this.config, true).catch(() => null);
     for (const a of this.approvals.list('instagram', { status: ['approved'] }).reverse()) {
+      if (paused()) return;
       if (a.slot && Date.parse(a.slot) > nowMs) continue;
       try {
         await this.publish(a);
@@ -692,7 +934,7 @@ export class InstagramPublisher {
    */
   private async publish(a: Approval) {
     const dir = copyDir(this.config, a.id);
-    const files = (a.payload.images ?? []).map((n: string) => join(dir, n));
+    const files = copiedFiles(a).map((n: string) => join(dir, n));
     const caption = String(a.payload.caption ?? '');
     const since = a.requestedAt;
     let container = (a.result?.containerId as string | undefined) ?? null;
@@ -706,6 +948,12 @@ export class InstagramPublisher {
       this.approvals.set(a.id, 'failed', { result: { error, ...(container ? { containerId: container } : {}) } });
       this.note(a, `Instagram: no se ha podido publicar «${a.title}» (petición ${a.id}): ${error}. La persona puede reintentarlo desde el panel.`, false);
     };
+    // Meta blocked the account: the post waits (approved, with what it had prepared) instead of failing.
+    const hold = (e: unknown) => {
+      if (!pauseIfBlocked(this.config, e)) return false;
+      this.approvals.set(a.id, 'approved', { result: container ? { containerId: container } : null });
+      return true;
+    };
     this.approvals.set(a.id, 'publishing', { result: container ? { containerId: container } : null });
     this.changed();
     let c: IgSecret;
@@ -715,7 +963,8 @@ export class InstagramPublisher {
       const out = await alreadyOut(c, caption, since);
       if (out) return done(c, out.id, out.permalink, ', que ya estaba en la cuenta (no se ha vuelto a publicar)');
     } catch (e) {
-      return fail(`no he podido comprobar si ya estaba publicado, así que no lo publico: ${(e as Error).message}${isRateLimit(e) ? '. Meta limita las peticiones: espera una hora antes de reintentar' : ''}`);
+      if (hold(e)) return;
+      return fail(`no he podido comprobar si ya estaba publicado, así que no lo publico: ${(e as Error).message}`);
     }
     // The container of an earlier attempt, if it is still good.
     if (container) {
@@ -726,34 +975,51 @@ export class InstagramPublisher {
       }
       if (state !== 'FINISHED') container = null;
     }
-    if (!container && (!files.length || !files.every(existsSync))) return fail('falta la copia de las imágenes: vuelve a pedirlo');
+    const what = a.payload.video ? 'del vídeo' : 'de las imágenes';
+    if (!container && (!files.length || !files.every(existsSync))) return fail(`falta la copia ${what}: vuelve a pedirlo`);
+    if (!container && !intact(this.config, a)) return fail(`la copia ${what} ha cambiado desde que la aprobaste, así que no la publico: que el agente lo vuelva a pedir`);
     let urls: string[] = [];
     try {
       const mediaId = container
         ? await publishContainer(c, container)
         : await (async () => {
             urls = await upload(files);
-            return igPublish(c, caption, urls, (id) => {
-              container = id;
-              this.approvals.set(a.id, 'publishing', { result: { containerId: id } });
-            });
+            return igPublish(
+              c,
+              caption,
+              urls,
+              (id) => {
+                container = id;
+                this.approvals.set(a.id, 'publishing', { result: { containerId: id } });
+              },
+              !!a.payload.video,
+            );
           })();
       const permalink = await call<{ permalink?: string }>('GET', `${baseOf(c)}/${mediaId}`, { fields: 'permalink', access_token: c.accessToken })
         .then((r) => r.permalink ?? null)
         .catch(() => null);
       done(c, mediaId, permalink, ` el ${new Date().toISOString()}`);
     } catch (e) {
+      if (hold(e)) return;
       // Meta may have published it anyway: look before calling it a failure.
       const out = await alreadyOut(c, caption, since).catch(() => null);
       if (out) return done(c, out.id, out.permalink, ' (Meta respondió con un error, pero sí ha salido; no se ha vuelto a publicar)');
-      fail(`${(e as Error).message}${isRateLimit(e) ? '. Meta limita las peticiones: espera una hora antes de reintentar' : ''}`);
+      fail((e as Error).message);
     } finally {
       if (urls.length) await removeUploads(urls);
     }
   }
 
   private note(a: Approval, body: string, wake: boolean) {
-    if (a.ticketId == null) return;
+    // Asked from the Chat: a note in its conversation (it doesn't wake it).
+    if (a.ticketId == null) {
+      const from = a.payload.chat ? this.bus.chatMessage(Number(a.payload.chat)) : null;
+      if (from)
+        try {
+          this.bus.addChat({ conversationId: from.conversationId, author: FOREMAN, via: 'note', body });
+        } catch {}
+      return;
+    }
     try {
       this.bus.pluginNote(a.ticketId, body, wake);
     } catch {}

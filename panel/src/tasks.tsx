@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'preact/hooks';
-import { DictateButton } from './dictation.tsx';
 import { answerNote, FormAnswersView, FormFields, missingText, useForm } from './form.tsx';
 import { Markdown } from './markdown.tsx';
 import { ago, api, Chip, PEOPLE, plain, SidePanel, type HumanTask, type State } from './shared.tsx';
@@ -228,9 +227,10 @@ function TaskDetail(props: { task: HumanTask; chatAgent: string | null; onChange
           <div class="actions">
             <button
               class="primary"
-              disabled={busy || (t.form ? form.missing.length > 0 : !!t.giveBack && !text)}
-              onClick={() => act('done')}
-              title={t.form ? missingText(form.missing) || 'La has hecho: envía el formulario' : t.giveBack && !text ? `Escribe antes: ${t.giveBack}` : 'La has hecho'}
+              disabled={busy || (!!t.form && form.missing.length > 0)}
+              // What it asked back is a reminder, not a lock: often there's nothing to say but «hecho».
+              onClick={() => (!t.form && t.giveBack && !text && !confirm(`Te pedía que le devolvieras: ${t.giveBack}\n\n¿La marcas como hecha sin escribir nada?`) ? undefined : act('done'))}
+              title={t.form ? missingText(form.missing) || 'La has hecho: envía el formulario' : t.giveBack && !text ? `La has hecho. Si puedes, escribe antes: ${t.giveBack}` : 'La has hecho'}
             >
               Hecho
             </button>
@@ -241,7 +241,6 @@ function TaskDetail(props: { task: HumanTask; chatAgent: string | null; onChange
               No puedo hacerla
             </button>
             <button
-              class="link"
               disabled={busy}
               onClick={() => act('dismiss')}
               title={
@@ -255,7 +254,6 @@ function TaskDetail(props: { task: HumanTask; chatAgent: string | null; onChange
             {/* Not on the Chat's own tasks: «Necesito más información» already goes to it. */}
             {props.chatAgent && props.chatAgent !== t.agent && (
               <button
-                class="link"
                 disabled={busy}
                 onClick={() => act('handover')}
                 title={`No sabes qué hacer con ella: ${name(props.chatAgent)} mira en qué está el ticket y te dice si sigue haciendo falta, si la puede hacer un agente o qué tienes que hacer exactamente. La tarea sigue abierta. Lo que escribas va con ella`}
@@ -263,7 +261,6 @@ function TaskDetail(props: { task: HumanTask; chatAgent: string | null; onChange
                 Trasladar a {name(props.chatAgent)}
               </button>
             )}
-            <DictateButton value={draft} onChange={setDraft} onError={setError} disabled={busy} />
           </div>
         </div>
       )}

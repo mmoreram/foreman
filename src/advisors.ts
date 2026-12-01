@@ -1,3 +1,4 @@
+import { MEDIA_RULE } from './media.ts';
 import { sshBans } from './machines.ts';
 import { brainsNote } from './brains.ts';
 import { LAN_TOOLS, lanNote } from './lan.ts';
@@ -7,7 +8,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BusError, MODELS, type Bus } from './bus.ts';
 import { HUMAN, type Config } from './config.ts';
-import { describeTool, killTree, runEnv, runError } from './dispatcher.ts';
+import { describeTool, killTree, runEnv, runError, Settle } from './dispatcher.ts';
 import { SUBAGENT_STEP, subagentArgs } from './subagents.ts';
 import { UsageMeter } from './usage.ts';
 import { compactSession, contextOf, windowOf } from './context.ts';
@@ -603,7 +604,8 @@ ${
       ? `- Máquinas: el proyecto tiene servidores por SSH, cada uno con su operador. Con machines_list ves qué son y qué puedes consultar en cada uno; con machine_look, cómo están y qué hay en su consola; con machine_log, lo último que se hizo en ellos. En las que la persona lo permite, machine_query hace consultas de un catálogo (estado general, procesos, puertos, versiones, contenedores y los servicios, logs y contenedores que ella ha elegido), aparte de la consola del operador. Foreman tacha lo que parezca un secreto. Úsalo para opinar con datos, no para administrar: para cambiar algo, propónselo al Chat, que se lo encarga al operador.
 - Importante: en cuanto miras una máquina (machine_look, machine_log o machine_query), esta conversación se queda sin web para siempre, para que nada de la máquina pueda salir fuera, y tus propuestas al Chat pasan a necesitar el permiso de la persona. Si vas a investigar en la web, hazlo antes, o pídele que abra otra conversación para eso.`
       : ''
-  }- Nunca pidas contraseñas, tokens ni claves.
+  }- ${MEDIA_RULE}
+- Nunca pidas contraseñas, tokens ni claves.
 ${advisor?.lan ? lanNote((t) => `mcp__${config.mcpName}__${t}`) : ''}`;
 }
 
@@ -811,7 +813,7 @@ export class Advisors {
     const child = spawn(config.claudeBin, args, {
       cwd: config.root,
       // Compacting by itself at the project's threshold, unless the person turned it off for this conversation.
-      env: { ...process.env, ...(conversation.autoCompact ? runEnv(config) : {}), ...identity, FOREMAN_TAINT_FILE: taintFile(config, conversation.id) },
+      env: { ...process.env, ...runEnv(config, { compact: conversation.autoCompact }), ...identity, FOREMAN_TAINT_FILE: taintFile(config, conversation.id) },
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: true,
     });
@@ -841,8 +843,8 @@ export class Advisors {
     const meter = new UsageMeter();
     this.bus.tapMeter(meter, { source: 'advisor', agent: advisor.id, where: 'Consejero', href: `#/advisor/${advisor.id}/c/${conversation.id}`, steps: true }, describeTool);
     let cut: string | null = null;
-    let settleTimer: NodeJS.Timeout | null = null;
-    let settled = false;
+    // When to end it once it has answered (see Settle).
+    const settle = new Settle(limits, () => killTree(child));
     let lastContext: number | null = null;
     let contextWindow: number | null = null;
     const onLine = (line: string) => {
@@ -863,10 +865,8 @@ export class Advisors {
         lastContext = null;
         this.onChange();
       }
-      if (event.type === 'result') {
-        out = event;
-        if (!settleTimer) settleTimer = setTimeout(() => ((settled = true), killTree(child)), limits.resultGraceSeconds * 1000);
-      }
+      settle.feed(event);
+      if (event.type === 'result') out = !event.result && out?.result ? { ...event, result: out.result } : event;
       if (typeof event.session_id === 'string') sessionId = event.session_id;
       // A tool came back: maybe propose_to_chat, approved by its permanent permission. Out now, not at the end.
       if (event.type === 'user') this.flush();
@@ -898,18 +898,19 @@ export class Advisors {
       if (finished) return;
       finished = true;
       clearTimeout(timeout);
-      if (settleTimer) clearTimeout(settleTimer);
-      if (settled) killTree(child, 'SIGKILL');
+      settle.clear();
+      if (settle.settled) killTree(child, 'SIGKILL');
       log.end();
       onLine(pending);
       this.bus.recordUsage({ source: 'advisor', agent: advisor.id, ref: String(conversation.id) }, meter);
       if (lastContext != null) {
         try {
-          this.store.setContext(conversation.id, lastContext, contextWindow ?? windowOf(advisor.model));
+          // Compacting by itself, it compacts against the project's maximum, not the model's window.
+          this.store.setContext(conversation.id, lastContext, conversation.autoCompact ? this.config.limits.contextTokens : (contextWindow ?? windowOf(advisor.model)));
         } catch {}
       }
       this.runs.delete(conversation.id);
-      const ok = !cut && (code === 0 || settled) && out && !out.is_error && typeof out.result === 'string';
+      const ok = !cut && (code === 0 || settle.settled) && out && !out.is_error && typeof out.result === 'string';
       const killed = !spawnError && code === null;
       // Deleted while it answered: nothing to save it in.
       let exists = true;
@@ -929,6 +930,12 @@ export class Advisors {
       }
       this.flush();
       this.onChange();
+      // Past the threshold after its answer: compacted now, before the next message (as in the Chat).
+      const at = this.config.limits.compactAtTokens;
+      if (exists && ok && !this.stopped && at && lastContext != null && lastContext >= at && this.store.conversation(conversation.id).autoCompact) {
+        this.compact(conversation.id).catch(() => this.pump(conversation.id));
+        return;
+      }
       if (exists) this.pump(conversation.id);
     };
     child.on('error', (e) => finish(null, e));

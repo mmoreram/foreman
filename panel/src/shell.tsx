@@ -101,7 +101,7 @@ export function Sidebar(props: {
   };
   const rootHref = (hash: string) => (p ? `/#/${hash}` : `#/${hash}`);
   const item = (i: NavItem) => (
-    <a class={`sb-item ${i.on ? 'on' : ''}`} href={i.href} key={i.href} title={i.title} onClick={props.close} aria-current={i.on ? 'page' : undefined}>
+    <a class={`sb-item ic-${i.icon} ${i.on ? 'on' : ''}`} href={i.href} key={i.href} title={i.title} onClick={props.close} aria-current={i.on ? 'page' : undefined}>
       <Icon name={i.icon} />
       {i.label}
       {i.n != null && i.n !== 0 && <span class={`n ${i.tone ?? ''}`}>{i.n}</span>}

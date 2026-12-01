@@ -77,3 +77,28 @@ test('plantillas: la herramienta de diseño declara solo fuentes que trae', () =
   assert.ok(files.length > 5);
   for (const f of new Set(files)) assert.ok(existsSync(join(tools, 'assets/fonts', f)), `falta ${f}`);
 });
+
+test('plantillas: la de TikTok, con su franja, su plugin y la herramienta de vídeo', () => {
+  const tt = listTemplates().find((t) => t.id === 'tiktok')!;
+  assert.equal(tt.name, 'Cuenta de TikTok');
+  assert.deepEqual(tt.plugins, ['tiktok']);
+  const dir = join(mkdtempSync(join(tmpdir(), 'foreman-tpl-')), 'nuevo');
+  const tik = { account: 'mi.cuenta', name: 'Mi TikTok', about: 'recetas en un minuto', audience: 'gente con prisa', language: '', from: '20:30', to: '21:15' };
+  assert.throws(() => planTemplate('tiktok', dir, { ...tik, from: '8pm' }), /una hora HH:MM/);
+  const plan = planTemplate('tiktok', dir, tik, 'Europe/Madrid');
+  const { configPath, written } = writeTemplate('tiktok', plan);
+  const config = loadConfig(configPath);
+  assert.deepEqual(config.plugins, { tiktok: { agents: ['editor'], window: { from: '20:30', to: '21:15' }, perDay: 1, aiLabel: true } });
+  assert.match(config.agents[0].prompt, /tiktok_submit[\s\S]*entre las 20:30 y las 21:15/);
+  assert.match(config.agents.find((a) => a.id === 'arte')!.prompt, /tools\/video/);
+  assert.ok(config.agents.find((a) => a.id === 'arte')!.owns?.includes('accounts/*/posts/*/video/**'));
+  assert.ok(written.includes('tools/video.ts'));
+  assert.ok(statSync(join(dir, 'tools/video')).mode & 0o100, 'el lanzador de vídeo se puede ejecutar');
+  assert.match(readFileSync(join(dir, 'accounts/mi.cuenta/brief.md'), 'utf8'), /TikTok: @mi\.cuenta[\s\S]*entre las 20:30 y las 21:15/);
+  for (const f of walk(dir)) {
+    const buf = readFileSync(f);
+    if (!buf.includes(0)) assert.ok(!/\{\{\w+\}\}/.test(buf.toString()), `queda un {{…}} en ${relative(dir, f)}`);
+    if (!buf.includes(0) && !f.includes('/assets/')) assert.ok(!/instagram/i.test(buf.toString()), `habla de Instagram en ${relative(dir, f)}`);
+  }
+  assert.match(templateChat('tiktok', plan.vars)!.body, /Configuración → Plugins → TikTok/);
+});

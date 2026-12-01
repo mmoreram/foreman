@@ -15,7 +15,7 @@ Cada proyecto tenía su orquestador (el Chat), y ninguno sabía que existían lo
 
    Es una sola ronda, sin conversación: el Consejo es para levantar la mano. La ronda se cierra cuando han contestado todos, o a los 30 minutos (los que no contestan, pasan).
 2. **El grupo.** Si alguien levanta la mano, se forma un grupo con quien preguntó y los que la levantaron (2, 3 o N). Si nadie la levanta, quien preguntó se entera («nadie más está en esto») y el tema se cierra.
-3. **En el grupo, la conversación de verdad.** Cada uno habla con `council_say`, y lo que dice le llega a los demás en su Chat y los despierta. Quien preguntó lo recibe en la conversación desde la que preguntó; los que levantaron la mano, en la que les llegó el tema; un invitado, en una nueva. Cualquiera puede invitar a otro proyecto (`council_invite`) o salir (`council_leave`). Cuando está resuelto, uno lo cierra con `council_close` y el acta: qué se ha decidido y qué se lleva cada proyecto.
+3. **En el grupo, la conversación de verdad.** Cada uno habla con `council_say`, y lo que dice le llega a los demás en su Chat y los despierta. Quien preguntó lo recibe en la conversación desde la que preguntó; los que levantaron la mano, en la que les llegó el tema; un invitado, en una nueva. Cualquiera puede salir (`council_leave`). Invitar a otro proyecto (`council_invite`) lo puede hacer un orquestador solo con el Consejo en «libre»; «con permiso», invita la persona desde el panel, y el orquestador se lo pide en el grupo. Cuando está resuelto, uno lo cierra con `council_close` y el acta: qué se ha decidido y qué se lleva cada proyecto.
 
 ## Lo que ve y hace la persona
 

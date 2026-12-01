@@ -35,7 +35,7 @@ Una vista nueva se añade como otro componente que recibe `{ state, tickets, sel
 
 ## El ticket abierto
 
-Lo que te toca, arriba del todo; luego, de lo general a lo concreto. Si te espera, primero «Te toca»: un recuadro rosa (`--you`) con las instrucciones del planificador (o la pregunta, si no las hay) y la caja de respuesta debajo, con sus opciones o su formulario; la pregunta del agente, plegada en «Lo que pregunta» (ver `specs/desbloqueo.md`). Después el estado, «En pocas palabras», el encargo (de quién, por qué, hecho cuando…), la cadena de tickets y la **historia**: mensajes y ejecuciones juntos, de lo más antiguo a lo más reciente, cada ejecución plegable en su sitio. Si no te espera, la caja para comentar o reabrir se queda fija al pie.
+Lo que te toca, arriba del todo; luego, de lo general a lo concreto. Si te espera, primero «Te toca»: un recuadro rosa (`--you`) con las instrucciones del planificador (o la pregunta, si no las hay) y la caja de respuesta debajo, con sus opciones o su formulario; la pregunta del agente, plegada en «Lo que pregunta» (ver `specs/desbloqueo.md`). Después el estado, «En pocas palabras», el encargo (de quién, por qué, hecho cuando…), la cadena de tickets y la **historia**: mensajes y ejecuciones juntos, lo más reciente arriba (pedido el 18 de noviembre de 2026: lo nuevo siempre se ve sin bajar), cada ejecución plegable en su sitio; dentro de una ejecución, sus pasos siguen en orden. Si no te espera, la caja para comentar o reabrir va encima de la historia, junto a lo último.
 
 ## Los datos en directo
 

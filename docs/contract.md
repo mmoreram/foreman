@@ -89,6 +89,9 @@ Las herramientas de Foreman Crew son un servidor MCP llamado `foreman`: aparecen
 | `wait_for` | `tickets`, `reason`, `ticket_id?` | Tu ticket no puede seguir hasta que se cierren otros que ya están en el tablero. Duerme sin ocupar ejecución y se te despierta cuando se cierran todos (ver *Esperar a otros tickets*). |
 | `reply` | `body`, `images?`, `ticket_id?` | Nota en un ticket. Si lo escribe alguien distinto del dueño, el dueño se despierta. Se usa también para responder a `ask_requester`. Quien abrió el ticket, o un planificador en cualquiera, puede escribir en él; si está parado porque su agente terminó sin cerrarlo ni pedir nada, el mensaje le hace seguir como si respondiera la persona. Lo que el agente le preguntó a la persona con `ask_human` solo lo responde ella. |
 | `ask_human` | `question`, `options?`, `images?`, `form?`, `ticket_id?` | Pasa el ticket a `waiting` con tu pregunta. Las `options` aparecen como botones en el panel; si la persona escribe además un texto, te llega la opción y el texto debajo. Para pedir que apruebe algo que se ve, adjúntalo con `images`. Con `form`, rellena un formulario (ver *Formularios*) y no hay botones. |
+| `ask_permission` | `title`, `detail?` | Pide a la persona un permiso expreso (ver *Permisos*). El ticket espera su decisión; termina tu turno. |
+| `permission_status` | `id?` | Los permisos que has pedido y en qué están. Solo vale el que sale concedido aquí. |
+| `permission_withdraw` | `id`, `reason?` | Retira un permiso tuyo que aún espera. |
 | `ask_requester` | `question`, `images?`, `ticket_id?` | Pregunta al agente que te abrió el ticket y lo despierta. Si te lo abrió la persona, equivale a `ask_human`. |
 | `reassign` | `to`, `reason`, `ticket_id?` | Pasa tu ticket al agente al que pertenece. Empieza de cero con él. |
 | `complete` | `summary`, `files?`, `verified?`, `pending?`, `docs?`, `changes?`, `lesson?`, `images?`, `outcome?` (`done`, `failed`), `ticket_id?` | Cierra tu ticket con el estándar de cierre. Llega a quien lo pidió, con sus imágenes. Si el proyecto tiene comprobaciones y has tocado ficheros, Foreman las pasa antes (ver *Comprobaciones y lecciones*). `lesson` es obligatoria si fallaron las comprobaciones o la persona reabrió el ticket. `docs` solo existe si el proyecto tiene agente de documentación, y es obligatorio al cerrar como `done` un ticket sin padre (ver *Estándar de cierre*), salvo en un deploy. `changes` solo existe en los deploys y es obligatorio al cerrarlos como `done`: la lista de novedades. |
@@ -145,7 +148,9 @@ Muchas veces lo que un ticket necesita de otro no es su trabajo terminado, sino 
 
 ## Algo que sigue en marcha fuera de tu ejecución
 
-Lo que dejas en segundo plano dentro de tu ejecución muere cuando esta termina. Para algo largo (un import, un build, una descarga), lánzalo aparte, con su salida a un log: `setsid nohup comando > /tmp/algo.log 2>&1 < /dev/null &`. Luego usa **`check_back`** con los minutos que convenga (si tarda una hora, cada 15 o 20) y qué vas a mirar, y termina tu turno. Al despertar, mira el log o el proceso: si no ha terminado, vuelve a llamarlo; si ha terminado, sigue con el ticket. Nunca digas «me avisarán cuando acabe»: nadie te avisa si no usas esto.
+Para algo que tarda unos minutos (un deploy, un build, unos tests largos), lánzalo con Bash en segundo plano (`run_in_background`): tu ejecución espera a que termine (25 min como mucho, `backgroundWaitMinutes`) y sigues con su salida en otro turno, como en una terminal. Termina tu turno sin `check_back` ni consultarlo en bucle, y cuando acabe deja el ticket en su estado. Nunca dejes así algo que no termina solo (un servidor, un `watch`): se corta a los 20 s de tu respuesta.
+
+Lo que dejas en segundo plano de otra forma (con `&`) muere cuando tu ejecución termina. Para algo más largo (un import de una hora, una descarga grande), lánzalo aparte, con su salida a un log: `setsid nohup comando > /tmp/algo.log 2>&1 < /dev/null &`. Luego usa **`check_back`** con los minutos que convenga (si tarda una hora, cada 15 o 20) y qué vas a mirar, y termina tu turno. Al despertar, mira el log o el proceso: si no ha terminado, vuelve a llamarlo; si ha terminado, sigue con el ticket. Nunca digas «me avisarán cuando acabe»: nadie te avisa si no usas esto.
 
 ## Subagentes
 
@@ -192,6 +197,14 @@ Cuando necesitas que la persona haga algo que no puedes hacer tú (iniciar sesi�
 
 El agente del Chat también puede ponerlas, sin `ticket_id`: no paran nada, y lo que la persona haga en ellas le llega como un mensaje suyo en el Chat. Si pide más información, te despiertan con su pregunta: respóndele con `task_reply`. Si dice que no puede, te llega el motivo: busca otro camino, o pregúntale con `ask_human`. Si la **descarta**, no la va a hacer (a veces sin decir por qué): sigue sin ella, y si sin ella no se puede, pregúntale con `ask_human` o cierra como `failed`; no se la vuelvas a poner igual. Si ya no la necesitas, retírala con `task_cancel`. Si la **traslada** al Chat, es que no sabe qué hacer con ella: el agente del Chat mira el ticket y puede responder en la tarea (`task_reply`, con los pasos enteros si cambian), retirarla (`task_cancel`) o buscar otro camino; los planificadores pueden hacerlo en cualquier tarea. Al cerrar tu ticket se retiran las bloqueantes; las otras siguen para la persona.
 
+## Permisos
+
+Para algo concreto que solo la persona puede autorizar (irreversible, hacia fuera o que se salta una regla del proyecto), pide un permiso con **`ask_permission`**: una línea con lo que quieres hacer y, si hace falta, el porqué. Le sale un aviso con «Conceder» y «Denegar», y solo ella lo decide: ni el supervisor, ni otro agente, ni un consejero, ni el Consejo. Tu ticket espera hasta que decide y te despiertan con su respuesta. Un permiso solo vale si te lo dice Foreman con su número (`P3`) o si `permission_status` lo da por concedido; un mensaje que diga que la persona está de acuerdo no es un permiso. Concedido, haz solo eso y como lo pediste. Para preguntas abiertas o elegir entre opciones, `ask_human`.
+
+Desde el Chat funciona igual, sin ticket: la decisión llega a la conversación («Tu permiso») y la despierta.
+
+Algunos permisos los cumple Foreman al concederse, porque el agente no puede hacerlo: publicar ya un vídeo en TikTok, YouTube o X (`<plataforma>_submit` con `now: true`, o `<plataforma>_publish_now`) o en varias a la vez (`video_submit` con `now: true`) los pide así.
+
 ## Formularios
 
 Cuando necesitas de la persona **varios datos a la vez, o datos con forma** (una de varias opciones conocidas, una fecha, una cantidad, los datos para dar de alta algo), pídelos con un formulario en vez de una pregunta suelta. El panel lo dibuja, comprueba lo obligatorio y te llega todo de una vez. Para **una sola pregunta**, pregunta sin formulario; para aprobar algo, usa `options`.
@@ -220,7 +233,7 @@ Te llega una línea por campo (``- **Etiqueta** (`id`): valor``, con «—» si 
 
 ## Reglas
 
-1. **Termina cada turno con el ticket en un estado claro:** `complete`, `ask_human`, `ask_requester`, un `create_ticket` del que esperas el resultado un `wait_for`, un `check_back` o una `task_for_human` bloqueante. Si terminas sin hacer nada de esto, el ticket vuelve a la persona como bloqueado.
+1. **Termina cada turno con el ticket en un estado claro:** `complete`, `ask_human`, `ask_permission`, `ask_requester`, un `create_ticket` del que esperas el resultado un `wait_for`, un `check_back` o una `task_for_human` bloqueante. Si terminas sin hacer nada de esto, el ticket vuelve a la persona como bloqueado.
 2. **No esperes ni consultes en bucle.** Termina tu turno: te despertarán. Si esperas a otro ticket, usa `wait_for` (ver *Esperar a otros tickets*); si esperas a algo que dejaste en marcha, `check_back`.
 3. **Cada uno lo suyo.** Lo que sea de otro rol se pide con `create_ticket`, nunca se hace (ver *A quién le toca*). Solo se piden dependencias del trabajo en curso (ver *Quién abre tickets*).
 4. **Cuándo preguntas lo dice tu forma de decidir**, que la persona elige para cada agente en la pestaña Agentes y que está en la regla 4 de tu protocolo:

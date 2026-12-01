@@ -50,6 +50,7 @@ export function whyStopped(t: Ticket, state: State): Reason | null {
   if (t.awaiting === 'timer' && t.wakeAt && !t.wake)
     return { tone: 'wait', text: `Vuelve a mirar a las ${new Date(t.wakeAt).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}${t.checkBack ? `: ${t.checkBack}` : ''}` };
   if (t.awaiting === 'machine' && t.status === 'doing' && !t.wake) return { tone: 'run', text: 'Ejecutando en su máquina el comando que aprobaste: sigue cuando acabe' };
+  if (t.awaiting === 'permission' && t.status === 'doing' && !t.wake) return { tone: 'you', text: 'Espera a que le des un permiso: lo tienes en los avisos, con «Conceder» y «Denegar»' };
   if (t.awaiting === 'task' && t.status === 'doing' && !t.wake) return { tone: 'you', text: 'Espera a que hagas una tarea suya: la tienes en Mis tareas' };
   if (t.awaiting === 'requester') return { tone: 'wait', text: `Espera a que ${name(t.from)} responda una pregunta` };
   // Working in parallel: waiting only for another ticket's specification, or its answer.
@@ -70,8 +71,13 @@ export function whyStopped(t: Ticket, state: State): Reason | null {
   const pos = queued.findIndex((q) => q.id === t.id);
   if (pos < 0) return { tone: 'wait', text: 'Nadie lo tiene en marcha ni en cola' };
   if (state.blocked) return { tone: 'block', text: `En cola, pero ahora no empieza nada: ${state.blocked}` };
-  const busy = state.running.find((r) => r.agent === t.owner);
-  if (busy) return { tone: 'wait', text: `En cola: ${name(t.owner)} está con #${busy.ticketId}` };
+  const slots = (id: string) => (state.agents.find((a) => a.id === id)?.parallel ? Infinity : 1);
+  const mine = state.running.filter((r) => r.agent === t.owner);
+  if (mine.length >= slots(t.owner))
+    return {
+      tone: 'wait',
+      text: mine.length === 1 ? `En cola: ${name(t.owner)} está con #${mine[0].ticketId}` : `En cola: ${name(t.owner)} ya está con ${mine.map((r) => `#${r.ticketId}`).join(', ')}`,
+    };
   if (state.running.length >= state.limits.maxConcurrentRuns) {
     const r = state.running[0];
     const text =
@@ -80,7 +86,7 @@ export function whyStopped(t: Ticket, state: State): Reason | null {
         : `En cola: ya hay ${state.limits.maxConcurrentRuns} tareas en marcha`;
     return { tone: 'wait', text };
   }
-  const ahead = queued.slice(0, pos).filter((q) => !state.running.some((r) => r.agent === q.owner)).length;
+  const ahead = queued.slice(0, pos).filter((q) => state.running.filter((r) => r.agent === q.owner).length < slots(q.owner)).length;
   return { tone: 'wait', text: ahead ? `En cola: ${ahead} por delante` : 'Empieza en unos segundos' };
 }
 

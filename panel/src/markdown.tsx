@@ -1,8 +1,10 @@
 import type { ComponentChildren, VNode } from 'preact';
+import { useState } from 'preact/hooks';
 
 /**
  * Small Markdown renderer for what agents write: headings, lists, tables, code, quotes,
- * bold, italic, inline code and links. It builds VNodes, never HTML strings, so text from
+ * bold, italic, inline code, links, and images and videos of the project («![…](ruta)», served by
+ * /api/media). It builds VNodes, never HTML strings, so text from
  * agents can't inject markup.
  */
 export function Markdown({ text, link }: { text: string; link?: (href: string) => string | null }) {
@@ -124,7 +126,52 @@ function safeHref(url: string): string | null {
   return /^(https?:|mailto:)/i.test(url) ? url : null;
 }
 
+// «![alt](path)», and the HTML agents sometimes write instead (<video src="…">, <img src="…" alt="…">):
+// of the tag only its src (and alt) are taken, and it goes through the same checks. HTML itself is never rendered.
+const MEDIA = /!\[([^\]]*)\]\(([^)\s]+)\)|<(?:video|img|source)\b[^>]*?\bsrc=["']([^"']+)["'][^>]*>(?:\s*<\/video>)?/gi;
+const altOf = (tag: string) => tag.match(/\b(?:alt|title)=["']([^"']*)["']/i)?.[1] ?? '';
+const VIDEO = /\.(mp4|m4v|mov|webm)$/i;
+const MEDIA_FILE = /\.(png|jpe?g|gif|webp|mp4|m4v|mov|webm)$/i;
+/** The project's base in the panel (/p/<id>), where /api/media lives; none at the root. */
+const projectBase = () => location.pathname.match(/^\/p\/[a-z0-9-]+(?=\/|$)/)?.[0] ?? null;
+
+/**
+ * An image or a video of the project, inside the text. A web address isn't loaded (it would tell
+ * a site who reads it): it stays a link. If the file can't be shown, its path says so.
+ */
+function Media(props: { alt: string; src: string }) {
+  const [failed, setFailed] = useState(false);
+  const base = projectBase();
+  if (/^https?:/i.test(props.src))
+    return (
+      <a href={props.src} target="_blank" rel="noopener noreferrer">
+        {props.alt || props.src}
+      </a>
+    );
+  if (!base || failed) return <span class="md-path" title={failed ? 'No se puede enseñar: no existe, no es una imagen o un vídeo, o está fuera del proyecto' : props.src}>{props.alt ? `${props.alt} (${props.src})` : props.src}</span>;
+  const src = `${base}/api/media?path=${encodeURIComponent(props.src)}`;
+  return VIDEO.test(props.src) ? (
+    <video class="md-video" src={src} controls playsInline preload="metadata" title={props.alt || props.src} onError={() => setFailed(true)} />
+  ) : (
+    <a class="md-img" href={src} target="_blank" rel="noopener" title={props.alt || props.src}>
+      <img src={src} alt={props.alt} loading="lazy" onError={() => setFailed(true)} />
+    </a>
+  );
+}
+
 function inline(text: string): ComponentChildren[] {
+  const out: ComponentChildren[] = [];
+  let last = 0;
+  for (const m of text.matchAll(MEDIA)) {
+    if (m.index! > last) out.push(...inlineText(text.slice(last, m.index)));
+    out.push(m[2] !== undefined ? <Media alt={m[1]} src={m[2]} /> : <Media alt={altOf(m[0])} src={m[3]} />);
+    last = m.index! + m[0].length;
+  }
+  if (last < text.length) out.push(...inlineText(text.slice(last)));
+  return out;
+}
+
+function inlineText(text: string): ComponentChildren[] {
   const out: ComponentChildren[] = [];
   let last = 0;
   for (const m of text.matchAll(INLINE)) {
@@ -136,7 +183,9 @@ function inline(text: string): ComponentChildren[] {
     else if (m[7] !== undefined) {
       // An address of the panel itself (#/chat/c/3): it only moves within the panel, in this tab.
       const local = /^#\/[\w/-]+$/.test(m[8]) ? m[8] : localLink?.(m[8]);
-      const href = local ? null : safeHref(m[8]);
+      // A link to an image or a video of the project opens it (in another tab), checked by /api/media.
+      const media = !local && !safeHref(m[8]) && MEDIA_FILE.test(m[8]) && projectBase() ? `${projectBase()}/api/media?path=${encodeURIComponent(m[8])}` : null;
+      const href = local ? null : (media ?? safeHref(m[8]));
       out.push(
         local ? (
           <a href={local}>{inline(m[7])}</a>

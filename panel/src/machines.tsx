@@ -1,7 +1,7 @@
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { ago, api, duration, PEOPLE, SidePanel, url, type Machine, type MachineCommand, type MachineConn, type MachineMode, type MachineView, type State } from './shared.tsx';
+import { ago, api, duration, PEOPLE, SidePanel, url, type Machine, type MachineCommand, type MachineConn, type MachineMode, type MachineView, type State, type WarpView } from './shared.tsx';
 
 /** Operators' machines: the console (live, and to type in), the list, and the card in Configuración. */
 
@@ -34,6 +34,17 @@ export function ScreenIcon(props: { size?: number }) {
     <svg class="screen-icon" viewBox="0 0 16 16" width={s} height={s} aria-hidden="true">
       <rect x="1.5" y="2.5" width="13" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3" />
       <path d="M4.2 5.6l1.8 1.5-1.8 1.5M7.5 8.8h3M5.5 14h5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
+/** A padlock: a machine nobody can connect to. */
+export function LockIcon(props: { size?: number }) {
+  const s = props.size ?? 12;
+  return (
+    <svg class="lock-icon" viewBox="0 0 16 16" width={s} height={s} aria-hidden="true">
+      <rect x="3" y="7" width="10" height="7.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4" />
+      <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
     </svg>
   );
 }
@@ -125,10 +136,15 @@ export function MachineConsole(props: { machine: MachineView; state: State; clos
         <strong>{m.name}</strong>
         <code class="meta">{s.user ? `${s.user}@${m.host}` : m.host}</code>
         <span class="badge">{STATE_LABEL[s.state]}</span>
+        {s.locked && (
+          <span class="badge machine-locked" title="Bloqueada desde Máquinas: nadie se puede conectar hasta que la desbloquees allí">
+            <LockIcon /> Bloqueada
+          </span>
+        )}
         <span class="badge" title={MODE_HELP[m.mode]}>{MODE_LABEL[m.mode]}</span>
         {live && m.tmux && s.tmux && <span class="badge" title="La sesión vive en tmux: sigue aunque se corte la conexión o se reinicie Foreman">tmux</span>}
         <span class="console-actions">
-          {(s.state === 'off' || s.state === 'error') && (
+          {(s.state === 'off' || s.state === 'error') && !s.locked && (
             <button class="primary" disabled={busy} onClick={() => act('connect')}>
               Conectar
             </button>
@@ -242,6 +258,11 @@ export function MachineConsole(props: { machine: MachineView; state: State; clos
         </div>
       )}
 
+      {s.locked && (
+        <p class="console-note">
+          Está bloqueada: nadie se puede conectar, ni tú ni su operador. Se desbloquea en <a href="/#/maquinas">Máquinas</a>.
+        </p>
+      )}
       {(s.state === 'error' || s.state === 'reconnecting') && s.detail && <p class={`console-note ${s.state === 'error' ? 'bad' : ''}`}>{s.detail}</p>}
 
       {live && m.tmux && s.tmux === false && (
@@ -524,7 +545,7 @@ export function MachinesDrawer(props: { state: State; selected: string; select: 
   );
 }
 
-type Draft = { id?: string; name: string; host: string; user: string; role: string; model: string; mode: MachineMode; color: string; tmux: boolean; autostart: boolean; advisorsLook: boolean; catalog: { services: string; logs: string; containers: string }; readOnly: string };
+type Draft = { id?: string; name: string; host: string; user: string; role: string; model: string; mode: MachineMode; color: string; tmux: boolean; warp: boolean; autostart: boolean; advisorsLook: boolean; catalog: { services: string; logs: string; containers: string }; readOnly: string };
 const COLORS = ['#3d6b8a', '#6b4f8a', '#8a6b3d', '#3d8a6b', '#8a3d55', '#556b2f'];
 const ROLE_HINT = `Por ejemplo:
 Es la VPS de producción de la web (Ubuntu 24.04). Corre nginx, la app en Node con pm2 (proceso «web») y PostgreSQL.
@@ -550,7 +571,7 @@ export function MachineEditor(props: { state: State; id: string | null; assign?:
     if (!props.id) {
       const a = props.assign;
       const color = a?.color ?? COLORS.find((c) => !machines.some((m) => m.color === c)) ?? COLORS[0];
-      return setEditing({ name: a?.name ?? '', host: a?.host ?? '', user: a?.user ?? '', role: '', model: 'sonnet', mode: 'ask', color, tmux: a?.tmux ?? true, autostart: true, advisorsLook: false, catalog: { services: '', logs: '', containers: '' }, readOnly: '' });
+      return setEditing({ name: a?.name ?? '', host: a?.host ?? '', user: a?.user ?? '', role: '', model: 'sonnet', mode: 'ask', color, tmux: a?.tmux ?? true, warp: !!a?.warp, autostart: true, advisorsLook: false, catalog: { services: '', logs: '', containers: '' }, readOnly: '' });
     }
     api<Machine[]>('/api/machines').then(
       (list) => {
@@ -558,6 +579,7 @@ export function MachineEditor(props: { state: State; id: string | null; assign?:
         if (!m) return setError('Esa máquina ya no existe.');
         setEditing({
           ...m,
+          warp: !!m.warp,
           user: m.user ?? '',
           readOnly: m.readOnly.join('\n'),
           catalog: { services: m.advisorCatalog.services.join('\n'), logs: m.advisorCatalog.logs.join('\n'), containers: m.advisorCatalog.containers.join('\n') },
@@ -671,6 +693,14 @@ export function MachineEditor(props: { state: State; id: string | null; assign?:
             <input type="checkbox" checked={editing.tmux} onChange={(e) => set({ tmux: e.currentTarget.checked })} />
             <span>
               Trabajar dentro de tmux <span class="meta">(la sesión sobrevive a cortes y a reinicios de Foreman; si la máquina no lo tiene, la consola ofrece instalarlo)</span>
+            </span>
+          </label>
+          )}
+          {!props.assign && (
+          <label class="check">
+            <input type="checkbox" checked={editing.warp} onChange={(e) => set({ warp: e.currentTarget.checked })} />
+            <span>
+              Necesita Cloudflare WARP <span class="meta">(solo se llega a ella por WARP: Foreman lo conecta al abrirla y lo para cuando ninguna máquina lo necesita)</span>
             </span>
           </label>
           )}
@@ -819,6 +849,9 @@ export function MachinesSettings(props: { state: State }) {
  * project); a machine no project uses can be deleted, with its secrets. Assigning, and Acceso, are
  * done from a project.
  */
+/** The projects with a connection to it open (or opening). */
+const connected = (c: MachineConn) => (c.projects ?? []).filter((p) => p.state !== 'off' && p.state !== 'error' && p.state !== 'needs-password' && p.state !== 'unknown-host');
+
 export function MachinesScreen(props: { projects: { id: string; name: string }[] }) {
   const [list, setList] = useState<MachineConn[] | null>(null);
   const [error, setError] = useState('');
@@ -829,6 +862,23 @@ export function MachinesScreen(props: { projects: { id: string; name: string }[]
     const t = setInterval(load, 5000);
     return () => clearInterval(t);
   }, []);
+  const [busy, setBusy] = useState<string | null>(null);
+  const post = async (c: MachineConn, what: 'disconnect' | 'lock' | 'unlock') => {
+    setBusy(c.id);
+    setError('');
+    try {
+      setList(await api<MachineConn[]>(`/api/machines/${c.id}/${what}`, {}));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+  const lock = (c: MachineConn) => {
+    const on = connected(c);
+    if (on.length && !confirm(`Bloquear «${c.name}» la desconecta antes de ${on.map((p) => p.name).join(', ')}. Con tmux, lo que corre en la máquina sigue; un comando de un operador a medias se corta. Mientras esté bloqueada, nadie se puede conectar.`)) return;
+    post(c, 'lock');
+  };
   const remove = async (c: MachineConn) => {
     if (!confirm(`¿Borrar «${c.name}» de Foreman? Se borran su acceso y sus secretos (contraseña, clave de Foreman) de este ordenador. No toca la máquina.`)) return;
     try {
@@ -845,6 +895,7 @@ export function MachinesScreen(props: { projects: { id: string; name: string }[]
         asigna a la vez.
       </p>
       {error && <p class="error">{error}</p>}
+      {list?.some((c) => c.warp) && <WarpStatus />}
       {list === null ? (
         <p class="meta">Cargando…</p>
       ) : !list.length ? (
@@ -859,6 +910,16 @@ export function MachinesScreen(props: { projects: { id: string; name: string }[]
                 </span>
                 <strong>{c.name}</strong>
                 <code>{c.user ? `${c.user}@${c.host}` : c.host}</code>
+                {c.warp && (
+                  <span class="badge" title="Solo se llega a ella por Cloudflare WARP: Foreman lo conecta al abrirla">
+                    WARP
+                  </span>
+                )}
+                {c.locked && (
+                  <span class="badge machine-locked" title="Nadie se puede conectar hasta que la desbloquees">
+                    <LockIcon /> Bloqueada
+                  </span>
+                )}
               </header>
               {c.projects?.length ? (
                 <ul>
@@ -872,6 +933,20 @@ export function MachinesScreen(props: { projects: { id: string; name: string }[]
                 <p class="meta">Ningún proyecto la tiene asignada.</p>
               )}
               <div class="actions">
+                {connected(c).length > 0 && (
+                  <button class="link" disabled={busy === c.id} onClick={() => post(c, 'disconnect')} title="Cierra la conexión de todos los proyectos que la tienen abierta. Con tmux, lo que corre en la máquina sigue">
+                    Desconectar de todo
+                  </button>
+                )}
+                {c.locked ? (
+                  <button class="link" disabled={busy === c.id} onClick={() => post(c, 'unlock')} title="Los proyectos vuelven a poder conectarse (los que se conectan solos, al reiniciar Foreman o al pulsar Conectar)">
+                    Desbloquear
+                  </button>
+                ) : (
+                  <button class="link" disabled={busy === c.id} onClick={() => lock(c)} title="Nadie se puede conectar, ni la persona ni los operadores, hasta que la desbloquees">
+                    Bloquear
+                  </button>
+                )}
                 <button class="link" onClick={() => setEditing(c)}>
                   Cambiar la conexión
                 </button>
@@ -895,7 +970,7 @@ export function MachinesScreen(props: { projects: { id: string; name: string }[]
 
 /** How to reach one of Foreman's machines: for every project that has it. */
 function ConnEditor(props: { conn: MachineConn; close: () => void; saved: (list: MachineConn[]) => void }) {
-  const [d, setD] = useState({ name: props.conn.name, host: props.conn.host, user: props.conn.user ?? '', tmux: props.conn.tmux, color: props.conn.color });
+  const [d, setD] = useState({ name: props.conn.name, host: props.conn.host, user: props.conn.user ?? '', tmux: props.conn.tmux, warp: !!props.conn.warp, color: props.conn.color });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const save = async (e: Event) => {
@@ -933,6 +1008,12 @@ function ConnEditor(props: { conn: MachineConn; close: () => void; saved: (list:
           <input type="checkbox" checked={d.tmux} onChange={(e) => setD({ ...d, tmux: e.currentTarget.checked })} />
           <span>Trabajar dentro de tmux</span>
         </label>
+        <label class="check">
+          <input type="checkbox" checked={d.warp} onChange={(e) => setD({ ...d, warp: e.currentTarget.checked })} />
+          <span>
+            Necesita Cloudflare WARP <span class="meta">(Foreman lo conecta al abrirla y lo para cuando ninguna lo necesita)</span>
+          </span>
+        </label>
         <div class="advisor-colors" role="radiogroup" aria-label="Color">
           <span class="meta">Color</span>
           {COLORS.map((c) => (
@@ -951,5 +1032,35 @@ function ConnEditor(props: { conn: MachineConn; close: () => void; saved: (list:
         </div>
       </form>
     </SidePanel>
+  );
+}
+
+/** Cloudflare WARP on this computer: how it is, and what Foreman needs to manage it (src/warp.ts). */
+function WarpStatus() {
+  const [w, setW] = useState<WarpView | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const load = () => api<WarpView>('/api/warp').then((v) => alive && setW(v), () => {});
+    load();
+    const t = setInterval(load, 15_000);
+    return () => ((alive = false), clearInterval(t));
+  }, []);
+  if (!w) return null;
+  if (!w.installed) return <p class="meta warp-status">Cloudflare WARP no está instalado en este ordenador: las máquinas que lo necesitan no se podrán conectar.</p>;
+  const state = !w.service ? 'parado (no ocupa memoria)' : w.connected ? (w.ours ? `conectado por Foreman${w.users.length ? ` para ${w.users.join(', ')}` : ''}` : 'conectado por ti (Foreman no lo toca)') : 'en marcha, sin conectar';
+  return (
+    <div class="warp-status">
+      <p class="meta">
+        <strong>Cloudflare WARP:</strong> {state}. Foreman lo conecta cuando se abre una máquina que lo necesita, y cuando ya no lo necesita ninguna lo desconecta y para su servicio,
+        salvo que lo hayas conectado tú.
+      </p>
+      {w.canManage === false && (
+        <p class="meta">
+          Para arrancar y parar el servicio Foreman necesita permiso, solo para esos dos comandos y sin contraseña. Añádelo una vez, en una terminal:
+          <code class="warp-setup">{w.setup}</code>
+        </p>
+      )}
+      {w.error && <p class="error">{w.error}</p>}
+    </div>
   );
 }

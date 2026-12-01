@@ -5,7 +5,7 @@ import { basename, join, relative, sep } from 'node:path';
 import { BusError } from './bus.ts';
 import { agentMcpServers, configFrom, LEGACY_CONFIG_FILE, type Config, type McpServer } from './config.ts';
 import { CATALOG } from './catalog.ts';
-import { PLUGINS, type PluginId } from './plugins.ts';
+import { PLUGINS, VIDEO_PLUGIN_IDS, youtubeChannel, type PluginId } from './plugins.ts';
 
 /** Where an MCP server is set: for the whole project (`defaults`) or for one agent (its id). */
 export type McpScope = 'defaults' | string;
@@ -311,13 +311,44 @@ export function removeAgent(configPath: string, id: string, openTickets: number)
  * Turns a plugin on in the project's config file, with its agents, or off (null).
  * Checked as Foreman would load it before anything is written.
  */
-export function setPlugin(configPath: string, id: PluginId, block: { agents?: unknown } | null) {
+export function setPlugin(configPath: string, id: PluginId, block: { agents?: unknown; window?: unknown; perDay?: unknown; model?: unknown; size?: unknown; channel?: unknown; nonCommercial?: unknown; aiLabel?: unknown; location?: unknown } | null) {
   if (!PLUGINS.some((p) => p.id === id)) throw new BusError(`no hay ningún plugin «${id}»`);
   const raw = editableConfig(configPath);
   const plugins = { ...raw.plugins };
   if (block) {
     const agents = Array.isArray(block.agents) ? block.agents.filter((a): a is string => typeof a === 'string') : undefined;
-    plugins[id] = agents ? { agents } : {};
+    const next: Record<string, unknown> = agents ? { agents } : {};
+    // A video plugin's window and daily cap (TikTok, YouTube, X): kept as they were unless given.
+    if (id === 'gemini') {
+      const was = typeof plugins[id] === 'object' && plugins[id] ? plugins[id] : {};
+      for (const k of ['model', 'size'] as const) if (block[k] !== undefined || was[k] !== undefined) next[k] = block[k] ?? was[k];
+      if (block.perDay !== undefined || was.perDay !== undefined) next.perDay = block.perDay === undefined ? was.perDay : Number(block.perDay);
+    }
+    // Freesound, Jamendo: whether the project is non-commercial, kept as it was unless given.
+    if (id === 'freesound' || id === 'jamendo') {
+      const was = typeof plugins[id] === 'object' && plugins[id] ? plugins[id] : {};
+      const nc = block.nonCommercial === undefined ? was.nonCommercial : block.nonCommercial;
+      if (nc === true) next.nonCommercial = true;
+      else if (nc !== undefined && nc !== false) next.nonCommercial = nc;
+    }
+    if (VIDEO_PLUGIN_IDS.includes(id)) {
+      const was = typeof plugins[id] === 'object' && plugins[id] ? plugins[id] : {};
+      if (block.window !== undefined || was.window !== undefined) next.window = block.window ?? was.window;
+      if (block.perDay !== undefined || was.perDay !== undefined) next.perDay = block.perDay === undefined ? was.perDay : Number(block.perDay);
+      if (id === 'youtube') {
+        const channel = block.channel === undefined ? was.channel : block.channel;
+        if (channel) next.channel = youtubeChannel(channel);
+      }
+      // TikTok: the AI label and the location, kept as they were unless given. The label is on
+      // unless the project says false, so only that is written down.
+      if (id === 'tiktok') {
+        const ai = block.aiLabel === undefined ? was.aiLabel : block.aiLabel;
+        if (ai !== undefined && ai !== true) next.aiLabel = ai;
+        const location = block.location === undefined ? was.location : typeof block.location === 'string' ? block.location.trim() : block.location;
+        if (location) next.location = location;
+      }
+    }
+    plugins[id] = next;
   } else delete plugins[id];
   if (Object.keys(plugins).length) raw.plugins = plugins;
   else delete raw.plugins;

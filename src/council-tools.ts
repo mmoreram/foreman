@@ -94,7 +94,7 @@ export function councilTools(bus: Bus, project: string, chatMessageId: number): 
     },
     {
       name: 'council_invite',
-      description: 'Trae a otro proyecto a un grupo del Consejo en el que estás, si le toca. Le llega la pregunta y lo dicho hasta ahora.',
+      description: 'Trae a otro proyecto a un grupo del Consejo en el que estás, si le toca. Le llega la pregunta y lo dicho hasta ahora. Solo con el Consejo en «libre»: «con permiso», invita la persona (pídeselo en el grupo).',
       inputSchema: schema({ group_id: int('El grupo.'), project: str('El id del proyecto (míralo en council_status).'), why: str('Por qué le toca, en una línea.') }, ['group_id', 'project', 'why']),
       call: (a) =>
         using((s) => {

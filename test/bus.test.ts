@@ -403,7 +403,7 @@ test('extremo a extremo: humano → a → b → a, con claude simulado', async (
   const calls = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(calls.map((c) => c.agent), ['a', 'b', 'a']);
   assert.equal(calls[2].resume, `sess-a-${t.id}`, 'la segunda vuelta de a retoma su sesión');
-  assert.equal(calls[0].compactAt, '50', 'compacta el contexto al 50 %');
+  assert.equal(calls[0].compactAt, '75', 'compacta el contexto a los 150k de 200k');
   const digest = bus.runs(child.id)[0].digest!;
   assert.deepEqual(digest.read, ['PLAN.md']);
   assert.deepEqual(digest.edited, ['src/b.ts'], 'rutas relativas al repo');
@@ -432,16 +432,15 @@ test('chat: cada conversación es una sesión suya; responde en texto, junta lo 
     assert.ok(chat.status(one), 'está respondiendo');
     chat.send(one, '¿Cómo va?');
     chat.send(one, 'Y otra cosa');
-    await until(() => replies(one).length === 2 && !chat.running().length);
-    assert.equal(replies(one)[0].body, 'Recibido: Hola');
-    assert.equal(replies(one)[1].body, 'Recibido: ¿Cómo va?\n\nY otra cosa', 'lo enviado mientras pensaba va junto en el siguiente turno');
+    await until(() => replies(one).length === 1 && !chat.running().length);
+    assert.equal(replies(one)[0].body, 'Recibido: Hola\n\n¿Cómo va?\n\nY otra cosa', 'lo que escribe mientras responde le llega a mitad, y responde a todo a la vez');
     assert.deepEqual(replies(one)[0].steps.slice(0, 2), ['Lee PLAN.md', 'Edita src/a.ts'], 'pasos con rutas relativas al repo');
 
     chat.send(one, 'abre un ticket a b');
     // Another conversation answers at the same time, from scratch.
     two = chat.start('Otra cosa').id;
     assert.equal(chat.running().length, 2, 'las dos a la vez');
-    await until(() => replies(one).length === 3 && replies(two).length === 1 && !chat.running().length);
+    await until(() => replies(one).length === 2 && replies(two).length === 1 && !chat.running().length);
     const opened = bus.tickets({ owner: 'b' });
     assert.equal(opened.length, 1);
     assert.equal(opened[0].from, 'a');
@@ -449,11 +448,13 @@ test('chat: cada conversación es una sesión suya; responde en texto, junta lo 
   } finally {
     chat.stop();
   }
-  const calls = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const lines = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const calls = lines.filter((c) => c.prompt !== undefined);
   const turns = calls.map((c) => [c.prompt, c.resume]);
-  assert.deepEqual(turns.slice(0, 2), [['Hola', null], ['¿Cómo va?\n\nY otra cosa', 'sess-a-chat']]);
+  assert.deepEqual(turns[0], ['Hola', null]);
+  assert.deepEqual(lines.find((c) => c.midTurn)?.midTurn.join('\n\n'), '¿Cómo va?\n\nY otra cosa', 'le llegan con el turno en marcha, no en otro');
   // The last two answer at the same time: either may start first.
-  assert.deepEqual(turns.slice(2).sort(), [['Otra cosa', null], ['abre un ticket a b', 'sess-a-chat']].sort());
+  assert.deepEqual(turns.slice(1).sort(), [['Otra cosa', null], ['abre un ticket a b', 'sess-a-chat']].sort());
   assert.match(calls[0].system, /el chat del panel/);
   assert.ok(calls[0].disallowed.includes('mcp__foreman__complete'));
   const list = bus.chatConversations('a');
@@ -1148,6 +1149,9 @@ test('chat: se entera de cómo acaban sus tickets (una nota que no lo despierta)
     const one = chat.start('abre un ticket a b').id;
     await until(() => replies(one).length === 1 && !chat.running().length);
     const [opened] = bus.tickets({ owner: 'b' });
+    // A second ticket from this conversation, still open: closing the first is only a note.
+    const still = bus.createTicket({ from: 'a', to: 'b', title: 'Sigue abierto', why: 'x', doneWhen: ['Hecho'] });
+    bus.db.prepare('UPDATE tickets SET chat_conversation_id = ? WHERE id = ?').run(one, still.id);
     // Another ticket, not opened from here, that the Chat chooses to watch, with the one it opened.
     const other = bus.createTicket({ from: 'a', to: 'b', title: 'Otro', why: 'x', doneWhen: ['Hecho'] });
     const asked = bus.chat(one).at(-1)!.id;
@@ -1180,6 +1184,14 @@ test('chat: se entera de cómo acaban sus tickets (una nota que no lo despierta)
     assert.match(await watchTool('unwatch_tickets').call!({ watch_id: 2 }), /Aviso 2 quitado/);
     bus.closeTicket({ ticketId: third.id });
     assert.equal(notes().length, 2, 'quitado: no avisa');
+    // The last ticket the conversation had open closes: it wakes the Chat, though it put no watch.
+    bus.complete({ agent: 'b', ticketId: still.id, summary: 'Hecho el último' });
+    assert.deepEqual(notes().map((m) => m.via), ['note', 'watch', 'closed']);
+    assert.deepEqual(bus.chatPending('a'), [one], 'el último abierto lo despierta');
+    chat.pumpPending();
+    await until(() => replies(one).length === 3 && !chat.running().length);
+    const last = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1);
+    assert.match(last.prompt, /Se ha cerrado el último ticket que quedaba abierto de esta conversación: #\d+ «Sigue abierto» \(b\): terminado\.[\s\S]*Hecho el último/);
   } finally {
     chat.stop();
   }

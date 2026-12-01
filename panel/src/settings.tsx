@@ -1,5 +1,6 @@
 import { ChecksCard, LessonsCard } from './autonomy.tsx';
 import { LinksSettings } from './links.tsx';
+import { WidgetsSettings } from './widgets.tsx';
 import { PluginsSettings } from './plugins.tsx';
 import { AdvisorsSettings } from './advisors.tsx';
 import { BrainsCard } from './brains.tsx';
@@ -27,7 +28,7 @@ export const SETTINGS_SECTIONS: [string, [string, string][]][] = [
   ['Proyecto', [['proyecto', 'Proyecto'], ['panel', 'Panel y funcionamiento'], ['reiniciar', 'Reiniciar Foreman']]],
   ['Equipo', [['consejeros', 'Consejeros'], ['maquinas', 'Máquinas'], ['mcp', 'Servidores MCP'], ['plugins', 'Plugins'], ['cerebros', 'Cerebros montados']]],
   ['Calidad', [['comprobaciones', 'Comprobaciones'], ['lecciones', 'Lecciones']]],
-  ['Atajos', [['comandos', 'Comandos'], ['enlaces', 'Enlaces']]],
+  ['Atajos', [['comandos', 'Comandos'], ['enlaces', 'Enlaces'], ['widgets', 'Widgets']]],
 ];
 const SECTION_IDS = SETTINGS_SECTIONS.flatMap(([, items]) => items.map(([id]) => id));
 
@@ -133,6 +134,8 @@ function SettingsSection(props: { section: string; data: Settings; setData: (s: 
       return <ButtonsSettings state={state} />;
     case 'enlaces':
       return <LinksSettings state={state} />;
+    case 'widgets':
+      return <WidgetsSettings version={props.version} />;
     case 'plugins':
       return <PluginsSettings state={state} version={props.version} />;
   }
@@ -169,7 +172,93 @@ function SettingsSection(props: { section: string; data: Settings; setData: (s: 
       <p class="meta">
         La forma de decidir de cada agente está en la pestaña Agentes. Lo demás se cambia en <code>{data.configFile}</code>: Foreman lo relee solo.
       </p>
+      <RemoveProject id={state.project.id} name={state.project.name} root={p.root} configFile={data.configFile} />
     </section>
+  );
+}
+
+/**
+ * Taking the project out of Foreman, with two safeties: a button that opens the confirmation, and
+ * its name typed by hand (pasting or dropping text doesn't count). Optionally, Foreman's data for it
+ * is deleted too (its data folder, its foreman.json and its secrets), never its code.
+ */
+function RemoveProject(props: { id: string; name: string; root: string; configFile: string }) {
+  const [open, setOpen] = useState(false);
+  const [typed, setTyped] = useState('');
+  const [purge, setPurge] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [blocked, setBlocked] = useState(false);
+  const matches = typed.trim() === props.name.trim();
+  const close = () => (setOpen(false), setTyped(''), setPurge(false), setError(''), setBlocked(false));
+  const noPaste = (e: Event) => (e.preventDefault(), setBlocked(true));
+  const remove = async () => {
+    if (!matches || busy) return;
+    if (purge && !confirm(`Vas a borrar para siempre los tickets, conversaciones y registros de «${props.name}», su ${props.configFile} y sus secretos. ¿Seguro?`)) return;
+    setBusy(true);
+    setError('');
+    try {
+      await api('/api/projects/remove', { id: props.id, confirm: typed, purge });
+      location.href = '/';
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+    }
+  };
+  if (!open)
+    return (
+      <div class="remove-project">
+        <h3>Quitar de Foreman</h3>
+        <p class="meta">Deja de salir en el panel y de lanzar agentes. Su carpeta no se toca.</p>
+        <button class="danger" onClick={() => setOpen(true)}>
+          Quitar este proyecto…
+        </button>
+      </div>
+    );
+  return (
+    <form class="remove-project open" onSubmit={(e) => (e.preventDefault(), remove())}>
+      <h3>Quitar «{props.name}» de Foreman</h3>
+      <p>
+        Dejará de salir en el panel y no lanzará más agentes, ni Chat, ni autopilot. Sale del Consejo y sus máquinas quedan libres para otros proyectos. Lo que esté en marcha tiene que
+        haber terminado antes.
+      </p>
+      <p class="meta">
+        La carpeta <code>{props.root}</code> se queda como está, y con ella todo el código. Si no borras sus datos, se puede volver a añadir desde «Nuevo proyecto» y lo recupera todo.
+      </p>
+      <label class="check remove-purge">
+        <input type="checkbox" checked={purge} onChange={(e) => setPurge(e.currentTarget.checked)} />
+        <span>
+          Borrar también sus datos de Foreman: tickets, conversaciones, registros y adjuntos, su <code>{props.configFile}</code> y sus secretos. <strong>No se puede deshacer.</strong>
+        </span>
+      </label>
+      <label class="remove-confirm">
+        <span>
+          Para confirmar, escribe <strong class="remove-name">{props.name}</strong>
+        </span>
+        <input
+          value={typed}
+          autoComplete="off"
+          spellcheck={false}
+          autoFocus
+          aria-label={`Escribe ${props.name} para confirmar`}
+          onInput={(e) => setTyped(e.currentTarget.value)}
+          onPaste={noPaste}
+          onDrop={noPaste}
+          onBeforeInput={(e) => ['insertFromPaste', 'insertFromDrop', 'insertReplacementText', 'insertFromYank'].includes((e as InputEvent).inputType) && noPaste(e)}
+          onKeyDown={(e) => e.key === 'Escape' && (e.stopPropagation(), close())}
+        />
+        {blocked && <span class="meta">Hay que escribirlo a mano: pegar no vale.</span>}
+      </label>
+      <div class="remove-actions">
+        <button class="danger" type="submit" disabled={!matches || busy}>
+          {busy ? 'Quitando…' : purge ? 'Quitar y borrar sus datos' : 'Quitar de Foreman'}
+        </button>
+        <button type="button" onClick={close} disabled={busy}>
+          Cancelar
+        </button>
+      </div>
+      {error && <p class="error">{error}</p>}
+    </form>
   );
 }
 

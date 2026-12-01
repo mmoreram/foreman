@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { BusError, MODELS, type Bus } from './bus.ts';
 import { fromEnv, HUMAN, type Config } from './config.ts';
 import { registryPath } from './projects.ts';
+import { warp } from './warp.ts';
 
 /**
  * Operators: agents of the crew with a machine to look after, over SSH (see specs/operadores-ssh.md).
@@ -54,6 +55,10 @@ export type Machine = {
   shared?: boolean;
   /** Its console used the old shared tmux session, renamed to this project's on connecting. */
   tmuxLegacy?: boolean;
+  /** Locked from the root's Máquinas: no project connects to it. */
+  locked?: boolean;
+  /** It is only reached through Cloudflare WARP: Foreman brings WARP up to connect (warp.ts). */
+  warp?: boolean;
   createdAt: string;
 };
 
@@ -397,7 +402,7 @@ function toCommand(r: Record<string, any>): MachineCommand {
 // ── The machines themselves: Foreman's, assigned to projects (specs/maquinas-globales.md) ────────
 
 /** What a machine is, whatever project uses it: how to reach it and get in. */
-export type MachineConn = { id: string; name: string; color: string; host: string; user: string | null; tmux: boolean; authMethod: AuthMethod | null; authKey: string | null; createdAt: string };
+export type MachineConn = { id: string; name: string; color: string; host: string; user: string | null; tmux: boolean; warp: boolean; authMethod: AuthMethod | null; authKey: string | null; locked: boolean; createdAt: string };
 
 const CONN_SCHEMA = `CREATE TABLE IF NOT EXISTS machines (
   id TEXT PRIMARY KEY,
@@ -408,6 +413,8 @@ const CONN_SCHEMA = `CREATE TABLE IF NOT EXISTS machines (
   tmux INTEGER NOT NULL DEFAULT 1,
   auth_method TEXT,
   auth_key TEXT,
+  locked INTEGER NOT NULL DEFAULT 0,
+  warp INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 )`;
 
@@ -420,8 +427,10 @@ const toConn = (r: Record<string, any>): MachineConn => ({
   host: String(r.host),
   user: r.user ? String(r.user) : null,
   tmux: !!r.tmux,
+  warp: !!r.warp,
   authMethod: AUTH_METHODS.includes(r.auth_method) ? r.auth_method : null,
   authKey: r.auth_key ?? null,
+  locked: !!r.locked,
   createdAt: String(r.created_at),
 });
 
@@ -436,6 +445,12 @@ export class GlobalMachines {
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
     this.db.exec(CONN_SCHEMA);
+    // Before «Bloquear» (2026-11-18) there was no lock.
+    if (!this.db.prepare('PRAGMA table_info(machines)').all().some((c) => c.name === 'locked'))
+      this.db.exec('ALTER TABLE machines ADD COLUMN locked INTEGER NOT NULL DEFAULT 0');
+    // Before WARP (2026-11-18): none needed it.
+    if (!this.db.prepare('PRAGMA table_info(machines)').all().some((c) => c.name === 'warp'))
+      this.db.exec('ALTER TABLE machines ADD COLUMN warp INTEGER NOT NULL DEFAULT 0');
   }
   private static opened = new Map<string, GlobalMachines>();
 
@@ -460,17 +475,23 @@ export class GlobalMachines {
   }
 
   /** Adds one with that id (a new machine, or one coming up from a project). */
-  add(c: Omit<MachineConn, 'createdAt'> & { createdAt?: string }): MachineConn {
+  add(c: Omit<MachineConn, 'createdAt' | 'locked' | 'warp'> & { createdAt?: string; warp?: boolean }): MachineConn {
     if (this.get(c.id)) throw new BusError(`ya hay una máquina «${c.id}»`);
     this.db
-      .prepare('INSERT INTO machines (id, name, color, host, user, tmux, auth_method, auth_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(c.id, c.name, c.color, c.host, c.user, c.tmux ? 1 : 0, c.authMethod, c.authKey, c.createdAt ?? now());
+      .prepare('INSERT INTO machines (id, name, color, host, user, tmux, warp, auth_method, auth_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(c.id, c.name, c.color, c.host, c.user, c.tmux ? 1 : 0, c.warp ? 1 : 0, c.authMethod, c.authKey, c.createdAt ?? now());
     return this.get(c.id)!;
   }
 
   /** Changes how to reach it: for every project that has it. */
-  update(id: string, c: Pick<MachineConn, 'name' | 'color' | 'host' | 'user' | 'tmux'>) {
+  update(id: string, c: Pick<MachineConn, 'name' | 'color' | 'host' | 'user' | 'tmux'> & { warp?: boolean }) {
     this.db.prepare('UPDATE machines SET name = ?, color = ?, host = ?, user = ?, tmux = ? WHERE id = ?').run(c.name, c.color, c.host, c.user, c.tmux ? 1 : 0, id);
+    if (c.warp !== undefined) this.db.prepare('UPDATE machines SET warp = ? WHERE id = ?').run(c.warp ? 1 : 0, id);
+  }
+
+  /** «Bloquear»: no project connects to it until it is unlocked (the caller disconnects them first). */
+  setLocked(id: string, locked: boolean) {
+    this.db.prepare('UPDATE machines SET locked = ? WHERE id = ?').run(locked ? 1 : 0, id);
   }
 
   setAuth(id: string, method: AuthMethod, key: string | null) {
@@ -487,7 +508,7 @@ export class GlobalMachines {
 }
 
 /** Checks how to reach a machine, as the panel gives it (`usuario@host` still works). */
-export function checkConn(input: Record<string, unknown>): Pick<MachineConn, 'name' | 'color' | 'host' | 'user' | 'tmux'> {
+export function checkConn(input: Record<string, unknown>): Pick<MachineConn, 'name' | 'color' | 'host' | 'user' | 'tmux' | 'warp'> {
   const text = (k: string) => (typeof input[k] === 'string' ? (input[k] as string).trim() : '');
   const name = text('name');
   if (!name) throw new BusError('ponle un nombre');
@@ -505,7 +526,7 @@ export function checkConn(input: Record<string, unknown>): Pick<MachineConn, 'na
   if (user && (user.length > MACHINE_LIMITS.user || !USER.test(user)))
     throw new BusError('el usuario, como en la máquina: letras, números, punto, guion o guion bajo, sin espacios');
   const color = typeof input.color === 'string' && COLOR.test(input.color) ? input.color : '#3d6b8a';
-  return { name, color, host, user: user || null, tmux: input.tmux === undefined ? true : !!input.tmux };
+  return { name, color, host, user: user || null, tmux: input.tmux === undefined ? true : !!input.tmux, warp: !!input.warp };
 }
 
 /**
@@ -546,7 +567,7 @@ export class MachineStore {
   private join(r: Record<string, any>): Machine {
     const m = toMachine(r);
     const c = GlobalMachines.open()?.get(m.id);
-    return c ? { ...m, name: c.name, color: c.color, host: c.host, user: c.user, tmux: c.tmux, authMethod: c.authMethod, authKey: c.authKey, shared: true } : m;
+    return c ? { ...m, name: c.name, color: c.color, host: c.host, user: c.user, tmux: c.tmux, authMethod: c.authMethod, authKey: c.authKey, locked: c.locked, warp: c.warp, shared: true } : m;
   }
 
   /** Foreman's machines not assigned to this project, to assign one. */
@@ -582,7 +603,7 @@ export class MachineStore {
     if (id) {
       const before = this.get(id);
       // How to reach it: Foreman's when it has moved up (every project sees the change), else its own.
-      const conn = input.host === undefined && input.name === undefined ? { name: before.name, color: before.color, host: before.host, user: before.user, tmux: before.tmux } : checkConn(input);
+      const conn = input.host === undefined && input.name === undefined ? { name: before.name, color: before.color, host: before.host, user: before.user, tmux: before.tmux, warp: !!before.warp } : checkConn({ warp: before.warp, ...input });
       const global = GlobalMachines.open()?.get(id);
       if (global) GlobalMachines.open()!.update(id, conn);
       this.db
@@ -797,6 +818,14 @@ const STATE_TEXT: Record<SessionState, string> = {
   'needs-password': 'pide una contraseña que la persona tiene que escribir en la consola', 'unknown-host': 'máquina nueva: la persona tiene que confiar en su huella', error: 'sin conexión',
 };
 
+/** What a locked machine says, to the person and to whoever wants to use it. */
+export const LOCKED = 'La máquina está bloqueada desde Máquinas: nadie se puede conectar hasta que la persona la desbloquee.';
+
+/** Locked from the root's Máquinas (read each time: it is changed from another project's server). */
+export function machineLocked(id: string): boolean {
+  return GlobalMachines.open()?.get(id)?.locked ?? false;
+}
+
 export type SessionView = {
   state: SessionState;
   detail: string | null;
@@ -817,6 +846,8 @@ export type SessionView = {
   access: string;
   /** Approved commands waiting for the keyboard to come back. */
   waiting: number;
+  /** Locked from the root's Máquinas: nobody connects to it. */
+  locked: boolean;
 };
 
 /** The askpass program ssh runs for the password (bin/foreman-askpass). */
@@ -980,6 +1011,7 @@ export class MachineSession {
       wanted: this.control === 'human' && this.wants.size ? { since: [...this.wants.values()].map((w) => w.since).sort()[0], tickets: [...this.wants.keys()] } : null,
       user: this.who(),
       waiting,
+      locked: machineLocked(this.machine.id),
     };
   }
 
@@ -1004,7 +1036,21 @@ export class MachineSession {
     this.emit(`\r\n\x1b[2m── ${text}\x1b[0m\r\n`);
   }
 
+  /** WARP, for a machine that needs it: held while the session is wanted, let go when it isn't. */
+  private warpUp = false;
+  private warpWaiting = false;
+  private get warpKey() {
+    return `${this.config.db}:${this.machine.id}`;
+  }
+  private releaseWarp() {
+    if (!this.warpUp) return;
+    this.warpUp = false;
+    warp.release(this.warpKey);
+  }
+
   private set(state: SessionState, detail: string | null = null) {
+    // Nothing more to reach the machine for (closed, or waiting for the person): WARP may go down.
+    if (!['connecting', 'on', 'reconnecting'].includes(state) || (this.warpUp && !this.machine.warp)) this.releaseWarp();
     this.state = state;
     this.detail = detail;
     this.onChange();
@@ -1040,8 +1086,34 @@ export class MachineSession {
 
   connect() {
     if (this.child) return;
+    if (machineLocked(this.machine.id)) {
+      this.wanted = false;
+      if (this.retryTimer) clearTimeout(this.retryTimer), (this.retryTimer = null);
+      return this.set('off', LOCKED);
+    }
     this.wanted = true;
     if (this.retryTimer) clearTimeout(this.retryTimer), (this.retryTimer = null);
+    // Reached only through Cloudflare WARP: WARP up first (warp.ts), then ssh.
+    if (this.machine.warp && !this.warpUp) {
+      if (this.warpWaiting) return;
+      this.warpWaiting = true;
+      this.set(this.state === 'reconnecting' ? 'reconnecting' : 'connecting', 'Conectando Cloudflare WARP…');
+      warp.need(this.warpKey, this.machine.name).then(
+        () => {
+          this.warpWaiting = false;
+          this.warpUp = true;
+          if (this.wanted) this.connect();
+          else this.releaseWarp();
+        },
+        (e) => {
+          this.warpWaiting = false;
+          if (!this.wanted) return this.set('off');
+          this.wanted = false;
+          this.set('error', `Esta máquina necesita Cloudflare WARP y no he podido conectarlo: ${(e as Error).message}`);
+        },
+      );
+      return;
+    }
     this.set(this.state === 'reconnecting' ? 'reconnecting' : 'connecting');
     this.stderr = '';
     rmSync(this.sockPath, { force: true });
@@ -1268,6 +1340,7 @@ export class MachineSession {
    * so nothing interactive), never typed where the operator works.
    */
   async query(command: string): Promise<{ output: string; exitCode: number | null }> {
+    if (machineLocked(this.machine.id)) throw new BusError(LOCKED);
     if (this.state !== 'on') throw new BusError(`la máquina no está conectada (${STATE_TEXT[this.state]}): la persona la conecta desde su consola`);
     const r = await this.exec(command, 30_000);
     const text = (r.stdout + (r.stderr.trim() ? `\n${r.stderr}` : '')).replace(/\s+$/, '');
@@ -1289,6 +1362,7 @@ export class MachineSession {
 
   /** Why the operator can't use the keyboard now, or null. */
   blocked(): string | null {
+    if (machineLocked(this.machine.id)) return `${LOCKED} No insistas: termina con ask_human si la necesitas`;
     if (this.state !== 'on') return `la consola no está conectada (${STATE_TEXT[this.state]}${this.detail ? `: ${this.detail}` : ''}). Si hace falta la persona, pídeselo con ask_human`;
     if (this.control === 'human') return 'la persona está usando la consola. Termina tu turno con check_back (unos minutos) o con ask_human si la necesitas.';
     return null;
@@ -1559,6 +1633,7 @@ export class MachineSession {
    * it got in, or with why not.
    */
   private tryAuth(method: AuthMethod, key: string | null, passphrase: string | null): Promise<string | null> {
+    if (machineLocked(this.machine.id)) return Promise.resolve(LOCKED);
     return new Promise((done) => {
       const base = this.sshBase({ method, key, passphrase });
       // A key has to get in by itself: no falling back to the password, or the test would prove nothing.
@@ -1745,6 +1820,15 @@ export class Machines {
     return { tmuxClosed };
   }
 
+  /** «Desconectar de todo» and «Bloquear» at the root: this project's connection to it, if it has one. Stays assigned. */
+  disconnect(id: string): boolean {
+    const s = this.sessions.get(id);
+    if (!s) return false;
+    const was = s.state !== 'off';
+    s.disconnect();
+    return was;
+  }
+
   session(id: string): MachineSession {
     const m = this.store.get(id);
     let s = this.sessions.get(id);
@@ -1780,6 +1864,7 @@ export class Machines {
         state: 'off', detail: null, control: 'agent', busy: null, tmux: null, waiting,
         hasPassword: !!readSecret(this.config, m.id).password, hasKey: !!readSecret(this.config, m.id).key, hostKeys: null, user: m.user, wanted: null,
         access: authLabel(m.authMethod ?? (readSecret(this.config, m.id).key ? 'foreman' : 'default'), m.authKey),
+        locked: !!m.locked,
       };
       return { ...m, session: view };
     });

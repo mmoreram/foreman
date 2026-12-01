@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Ejecuta tools/cover.ts con Node 22.18 o más nuevo (también en nvm). DESIGN_NODE fuerza uno.
+#   tools/cover <carpeta del post>               → video/cover.jpg (la miniatura del vídeo)
+#   tools/cover <post> --at <segundos>           → de un fotograma del vídeo
+#   tools/cover <post> --image <ruta>            → de una imagen, recortada a 9:16
+set -euo pipefail
+dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+recent() { "$1" -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 18) ? 0 : 1)' 2>/dev/null; }
+
+node_bin="${DESIGN_NODE:-}"
+if [ -z "$node_bin" ]; then
+  for candidate in "$(command -v node || true)" "$HOME"/.nvm/versions/node/v*/bin/node; do
+    if [ -x "$candidate" ] && recent "$candidate"; then node_bin="$candidate"; fi
+  done
+fi
+if [ -z "$node_bin" ]; then
+  echo "Hace falta Node 22.18 o más nuevo (en el PATH, en nvm o en DESIGN_NODE)" >&2
+  exit 1
+fi
+exec "$node_bin" "$dir/cover.ts" "$@"

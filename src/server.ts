@@ -1,12 +1,12 @@
-import { existsSync, readFileSync, watchFile } from 'node:fs';
+import { closeSync, createReadStream, existsSync, openSync, readFileSync, readSync, statSync, unwatchFile, watchFile } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { BRAIN_LIMITS, BrainReader, BrainStore, type Brain } from './brains.ts';
 import { reviewPage } from './webguard.ts';
-import { addDays, localDate } from './schedule.ts';
-import { Bus, BusError, DECISION_MODES, UNBLOCKERS, type Unblocker, DEPLOY_STEPS, MAX_CONCURRENCY, MAX_IMAGE_BYTES, MAX_IMAGES, type DecisionMode, type DeployTarget, type Priority, type Upload } from './bus.ts';
-import { agentMcpServers, HUMAN, LEGACY_CONFIG_FILE, loadConfig, type McpServer } from './config.ts';
-import { addProject, openEntry, PROJECT_NAME_LIMIT, registryPath, renameProject, type Project } from './projects.ts';
+import { addDays, localDate, zonedToUtc } from './schedule.ts';
+import { Bus, BusError, CHAT_FILES, DECISION_MODES, UNBLOCKERS, type Unblocker, DEPLOY_STEPS, MAX_CONCURRENCY, MAX_IMAGE_BYTES, MAX_IMAGES, type DecisionMode, type DeployTarget, type Priority, type Upload } from './bus.ts';
+import { agentMcpServers, compactAtPercent, HUMAN, LEGACY_CONFIG_FILE, loadConfig, type McpServer } from './config.ts';
+import { addProject, openEntry, PROJECT_NAME_LIMIT, purgeProjectData, readRegistry, registryPath, removeProject, renameProject, type Project } from './projects.ts';
 import { installTemplate, listTemplates, planTemplate, templateChat, writeTemplate } from './templates.ts';
 import { globalUsage, loadPrices, pricesPath, savePrices, summarize, type UsageRow } from './usage.ts';
 import { Chat } from './chat.ts';
@@ -19,10 +19,21 @@ import { catalogView } from './catalog.ts';
 import { RecipeStore } from './recipes.ts';
 import { listSpecs, readSpec } from './specs.ts';
 import { addFromCatalog, agentForm, claudeMcpServers, mcpServerAt, removeAgent, saveAgent, setMcpServer, setPlugin, settingsView, testMcpServer } from './settings.ts';
-import { InstagramPublisher, writeStorage } from './instagram.ts';
-import { PLUGINS } from './plugins.ts';
+import { InstagramPublisher, pausedText, readIgSecret, writeStorage } from './instagram.ts';
+import { VIDEO_DRIVERS } from './drivers.ts';
+import { platformWidgets, Widgets } from './widgets.ts';
+import { groupView, listNames, PLATFORM_NAME, type Platform } from './crosspost.ts';
+import { Approvals } from './plugins.ts';
+import { VIDEO_PLUGINS, VideoPublisher, type VideoPluginId } from './video.ts';
+import { Permissions } from './permissions.ts';
+import { FreesoundPlugin } from './freesound.ts';
+import { JamendoPlugin } from './jamendo.ts';
+import { GeminiPlugin } from './gemini.ts';
+import { resolveMedia, sendFile, sniffMedia } from './media.ts';
+import { PLUGIN_CATEGORIES, PLUGINS } from './plugins.ts';
 import { folderPath, Setup } from './setup.ts';
-import { checkConn, GlobalMachines, Machines } from './machines.ts';
+import { checkConn, GlobalMachines, LOCKED, Machines, secretsDir } from './machines.ts';
+import { warp } from './warp.ts';
 import { Ghosts } from './ghosts.ts';
 import { GHOST_LIMITATIONS } from './ghost-profiles.ts';
 import { lanExtra, lanNetworks, setLanExtra } from './lan.ts';
@@ -68,6 +79,13 @@ function readJson(req: IncomingMessage, max = MAX_BODY): Promise<any> {
  */
 const fromPanel = (req: IncomingMessage) => req.headers['x-foreman'] === '1' || req.headers['x-agent-bus'] === '1';
 
+/**
+ * A decision only the person makes (a permission, specs/permisos.md): from the panel in a browser,
+ * which sends Sec-Fetch-Site by itself. An agent's curl doesn't, unless it fakes it on purpose:
+ * this keeps out a mistake or a prompt that talked it into it, not a determined program on this computer.
+ */
+export const fromBrowser = (req: IncomingMessage) => fromPanel(req) && req.headers['sec-fetch-site'] === 'same-origin' && ['cors', 'same-origin'].includes(String(req.headers['sec-fetch-mode'] ?? ''));
+
 /** A server from the panel's form: a command with its arguments and env, or a URL. */
 function formServer(v: any): McpServer {
   const str = (x: unknown) => (typeof x === 'string' ? x.trim() : '');
@@ -85,6 +103,10 @@ function formServer(v: any): McpServer {
 }
 
 const text = (v: unknown) => (typeof v === 'string' ? v : '');
+
+/** Files sent with a Chat message, as the person picked them (any kind). */
+const uploads = (v: unknown): Upload[] =>
+  (Array.isArray(v) ? v : []).map((i) => ({ name: text(i?.name), type: text(i?.type), data: Buffer.from(text(i?.data), 'base64') }));
 
 const images = (v: unknown): Upload[] =>
   (Array.isArray(v) ? v : []).map((i) => ({ name: text(i?.name), type: text(i?.type), data: Buffer.from(text(i?.data), 'base64') }));
@@ -114,6 +136,13 @@ function openProject(
   others: () => ProjectSummary[],
 ) {
   const { config } = project;
+  // Its own timers, so a project taken out of Foreman (remove) stops all of them.
+  const timers: NodeJS.Timeout[] = [];
+  const setInterval = (f: () => void, ms: number) => {
+    const t = globalThis.setInterval(f, ms);
+    timers.push(t);
+    return t;
+  };
   const bus = new Bus(config);
   // The tokens of every call made before Foreman recorded them, from the logs (once). Before
   // anything starts, so the sessions that resume are measured from where they were.
@@ -205,6 +234,70 @@ function openProject(
   const instagram = new InstagramPublisher(bus, () => config.plugins?.instagram ?? null, changed);
   instagram.enabled = opts.dispatch;
   setInterval(() => void instagram.tick().catch((e) => console.error(`foreman: ${project.id}: instagram: ${(e as Error).message}`)), 30_000).unref();
+  // TikTok, YouTube and X publish with Chrome and the person's session, at a random time in their window (video.ts).
+  const videos = new Map<VideoPluginId, VideoPublisher>(VIDEO_DRIVERS.map((d) => [d.id, new VideoPublisher(bus, d, () => config.plugins?.[d.id] ?? null, changed)]));
+  const video = (id: string) => {
+    const v = videos.get(id as VideoPluginId);
+    if (!v) throw new BusError(`no hay ningún plugin de vídeo «${id}»`);
+    return v;
+  };
+  const kick = (v: VideoPublisher) => void v.tick().catch((e) => console.error(`foreman: ${project.id}: ${v.driver.id}: ${(e as Error).message}`));
+  // Gemini: images for the agents, with the person's key and a daily cap (gemini.ts).
+  const gemini = new GeminiPlugin(bus, () => config.plugins?.gemini ?? null, changed);
+  // Freesound: sounds for the agents, with the person's key, only under free licenses (freesound.ts).
+  const freesound = new FreesoundPlugin(bus, () => config.plugins?.freesound ?? null, changed);
+  // Jamendo: music for the agents, with the person's client id, only CC BY / CC BY-SA (jamendo.ts).
+  const jamendo = new JamendoPlugin(bus, () => config.plugins?.jamendo ?? null, changed);
+  // Widgets of the top bar (specs/widgets.md): the platforms' accounts, with their followers read in the background.
+  const widgets = new Widgets(bus, platformWidgets(config), changed);
+  if (opts.dispatch) {
+    const readWidgets = () => void widgets.tick().catch((e) => console.error(`foreman: ${project.id}: widgets: ${(e as Error).message}`));
+    setTimeout(readWidgets, 15_000).unref();
+    setInterval(readWidgets, 60_000).unref();
+  }
+  // Permissions (specs/permisos.md): what only the person allows, with the buttons of its notice.
+  const permissions = new Permissions(bus);
+  for (const v of videos.values()) {
+    v.enabled = opts.dispatch;
+    permissions.on(`${v.driver.id}_publish_now`, (p) => v.publishNow(p));
+    setInterval(() => kick(v), 30_000).unref();
+    // The stats the agents asked for (plugin_reads): taken within seconds, between publications.
+    setInterval(() => void v.read().catch((e) => console.error(`foreman: ${project.id}: ${v.driver.id}: ${(e as Error).message}`)), 3_000).unref();
+  }
+  // One video for several platforms (crosspost.ts): what is asked together is decided together.
+  const groupItems = (group: string) => new Approvals(bus.db).group(group);
+  const decideGroup = (group: string, approve: boolean, reason = '') => {
+    const errors: string[] = [];
+    for (const a of groupItems(group).filter((x) => x.status === 'pending')) {
+      try {
+        if (a.plugin === 'instagram') approve ? instagram.approve(a.id) : instagram.reject(a.id, reason);
+        else approve ? video(a.plugin).approve(a.id) : video(a.plugin).reject(a.id, reason);
+      } catch (e) {
+        errors.push(`${PLATFORM_NAME[a.plugin as Platform] ?? a.plugin}: ${(e as Error).message}`);
+      }
+    }
+    changed();
+    if (errors.length) throw new BusError(errors.join('; '));
+  };
+  permissions.on('videos_publish_now', (p) => {
+    const list = groupItems(String(p.payload.group)).filter((a) => ['pending', 'approved', 'failed'].includes(a.status));
+    if (!list.length) throw new BusError('ya no queda nada de ese vídeo por publicar');
+    const done: string[] = [];
+    const failed: string[] = [];
+    for (const a of list) {
+      const name = PLATFORM_NAME[a.plugin as Platform] ?? a.plugin;
+      try {
+        if (a.plugin === 'instagram') instagram.publishNow(a.id);
+        else video(a.plugin).publishNow({ ...p, payload: { approval: a.id, plugin: a.plugin } });
+        done.push(name);
+      } catch (e) {
+        failed.push(`${name}: ${(e as Error).message}`);
+      }
+    }
+    if (!done.length) throw new BusError(failed.join('; '));
+    for (const v of videos.values()) kick(v);
+    return `Foreman lo publica ahora en ${listNames(done)}.${failed.length ? ` No ha podido en ${failed.join('; ')}.` : ''}`;
+  });
   // Operators' machines: their sessions, and the commands their MCP servers queue.
   const machines = new Machines(bus, config, changed);
   // Machines are Foreman's now (specs/maquinas-globales.md): one that lived only here moves up, once.
@@ -229,7 +322,7 @@ function openProject(
     running: advisors.status(id),
     // Its context (as in the Chat): being compacted now, and where it compacts by itself.
     compacting: advisors.isCompacting(id),
-    compactAt: config.limits.compactAtPercent,
+    compactAt: compactAtPercent(config.limits),
   });
   const chatTitleOf = (id: number) => {
     try {
@@ -354,6 +447,22 @@ function openProject(
   type Notice = { id: string; who: string; color: string | null; text: string; tickets: number[]; since: string; actions: NoticeAction[] };
   const agentName = (id: string) => config.agents.find((a) => a.id === id)?.name ?? id;
   const notices = (): Notice[] => [
+    // A permission an agent or the Chat asks for: only she grants it, here.
+    ...permissions.pending().map((p): Notice => {
+      const first = p.payload.group ? groupItems(String(p.payload.group))[0] : null;
+      const clip = p.payload.approval ? { plugin: String(p.payload.plugin ?? 'tiktok'), id: Number(p.payload.approval) } : first ? { plugin: first.plugin, id: first.id } : null;
+      const detail = p.detail.length > 400 ? `${p.detail.slice(0, 400)}…` : p.detail;
+      return {
+        id: `perm-${p.id}`, who: p.agent ? agentName(p.agent) : 'Foreman', color: config.agents.find((x) => x.id === p.agent)?.color ?? null, since: p.requestedAt, tickets: p.ticketId ? [p.ticketId] : [],
+        text: `te pide permiso (P${p.id}): ${p.title}${detail ? `. ${detail}` : ''}`,
+        actions: [
+          { label: 'Conceder', primary: true, post: `/api/permissions/${p.id}/grant`, body: {} },
+          { label: 'Denegar', post: `/api/permissions/${p.id}/deny`, body: {} },
+          ...(clip ? [{ label: 'Ver el vídeo', href: `#/${clip.plugin}/${clip.id}` }] : []),
+          ...(p.chatMessageId && !p.ticketId ? [{ label: 'Ver el chat', href: `#/chat/c/${bus.chatMessage(p.chatMessageId)?.conversationId ?? ''}` }] : []),
+        ],
+      };
+    }),
     // An operator waits for the console the person has.
     ...machines.views().flatMap((m): Notice[] => {
       const w = m.session.wanted;
@@ -368,24 +477,89 @@ function openProject(
         ],
       }];
     }),
+    // A video asked for several platforms at once (crosspost.ts): one notice for all of them.
+    ...(() => {
+      const pending = [
+        ...(config.plugins?.instagram ? instagram.summary().pending.map((a) => ({ ...a, plugin: 'instagram' })) : []),
+        ...[...videos.values()].filter((v) => config.plugins?.[v.driver.id]).flatMap((v) => v.summary().pending.map((a) => ({ ...a, plugin: v.driver.id as string }))),
+      ].filter((a) => a.group);
+      const groups = new Map<string, typeof pending>();
+      for (const a of pending) groups.set(a.group!, [...(groups.get(a.group!) ?? []), a]);
+      return [...groups.entries()].map(([g, list]): Notice => {
+        const a = list.sort((x, y) => x.id - y.id)[0];
+        return {
+          id: `group-${g}`, who: a.agent ? agentName(a.agent) : 'Foreman', color: config.agents.find((x) => x.id === a.agent)?.color ?? null, since: a.at, tickets: a.ticketId ? [a.ticketId] : [],
+          text: `quiere publicar «${a.title}» en ${listNames(list.map((x) => PLATFORM_NAME[x.plugin as Platform] ?? x.plugin))}`,
+          actions: [
+            { label: 'Revisar', primary: true, href: `#/${a.plugin}/${a.id}` },
+            { label: 'Aprobar en todas', post: `/api/videos/${g}/approve`, body: {}, confirm: `¿Aprobar «${a.title}» en ${listNames(list.map((x) => PLATFORM_NAME[x.plugin as Platform] ?? x.plugin))} sin revisarlo antes?` },
+          ],
+        };
+      });
+    })(),
     // Instagram: a post waiting for her approval, and one that failed to go out.
     ...(config.plugins?.instagram
       ? [
-          ...instagram.summary().pending.map((a): Notice => ({
+          ...instagram.summary().pending.filter((a) => !a.group).map((a): Notice => ({
             id: `ig-${a.id}`, who: a.agent ? agentName(a.agent) : 'Instagram', color: config.agents.find((x) => x.id === a.agent)?.color ?? null, since: a.at, tickets: a.ticketId ? [a.ticketId] : [],
             text: `quiere publicar en Instagram «${a.title}»${a.slot ? ` el ${a.slot.slice(0, 16).replace('T', ' a las ')}` : ''}`,
             actions: [{ label: 'Revisar', primary: true, href: `#/instagram/${a.id}` }],
           })),
+          // On hold because Meta blocked it: one notice, instead of a failure per post.
+          ...((p) =>
+            p
+              ? [{
+                  id: 'ig-paused', who: 'Instagram', color: null, since: p.at, tickets: [],
+                  text: `${pausedText(p).replace(/^Instagram /, '')}. Foreman no le hace ninguna llamada a Meta, y los posts aprobados esperan.`,
+                  actions: [
+                    { label: 'Ya está desbloqueado', primary: true, post: '/api/instagram/resume', body: {} },
+                    { label: 'Configuración', href: '#/settings/plugins' },
+                  ],
+                } satisfies Notice]
+              : [])(readIgSecret(config)?.paused ?? null),
           ...instagram.summary().failed.map((a): Notice => ({
             id: `ig-${a.id}`, who: 'Instagram', color: null, since: a.at, tickets: a.ticketId ? [a.ticketId] : [],
             text: `no se ha podido publicar «${a.title}»: ${a.error}`,
             actions: [
               { label: 'Reintentar', primary: true, post: `/api/instagram/${a.id}/retry`, body: {} },
               { label: 'Ver', href: `#/instagram/${a.id}` },
+              { label: 'Ya se publicó', post: `/api/instagram/${a.id}/published`, body: {}, confirm: `¿Dar «${a.title}» por publicado? Foreman no lo vuelve a intentar y se lo dice al agente.` },
+              { label: 'Cancelar', post: `/api/instagram/${a.id}/cancel`, body: {}, confirm: `¿Cancelar «${a.title}»? No se publicará.` },
             ],
           })),
         ]
       : []),
+    // TikTok, YouTube and X: a verification to solve now (Chrome waits in its window), a video waiting for her, and one that failed.
+    ...[...videos.values()]
+      .filter((v) => config.plugins?.[v.driver.id])
+      .flatMap((v): Notice[] => {
+        const t = v.summary();
+        const { id: plugin, name } = v.driver;
+        return [
+          ...(t.captcha
+            ? [{
+                id: `${plugin}-captcha-${t.captcha.id}`, who: name, color: null, since: t.captcha.since, tickets: [],
+                text: 'pide una verificación para publicar: resuélvela en la ventana de Chrome que está abierta. Espera hasta media hora.',
+                actions: t.captcha.id ? [{ label: 'Ver el vídeo', href: `#/${plugin}/${t.captcha.id}` }] : [],
+              } satisfies Notice]
+            : []),
+          ...t.pending.filter((a) => !a.group).map((a): Notice => ({
+            id: `${plugin}-${a.id}`, who: a.agent ? agentName(a.agent) : name, color: config.agents.find((x) => x.id === a.agent)?.color ?? null, since: a.at, tickets: a.ticketId ? [a.ticketId] : [],
+            text: `quiere publicar en ${name} «${a.title}»${a.day ? ` el ${a.day}` : ''}`,
+            actions: [{ label: 'Revisar', primary: true, href: `#/${plugin}/${a.id}` }],
+          })),
+          ...t.failed.map((a): Notice => ({
+            id: `${plugin}-${a.id}`, who: name, color: null, since: a.at, tickets: a.ticketId ? [a.ticketId] : [],
+            text: `no se ha podido publicar «${a.title}»: ${a.error}`,
+            actions: [
+              { label: 'Reintentar', primary: true, post: `/api/${plugin}/${a.id}/retry`, body: {} },
+              { label: 'Ver', href: `#/${plugin}/${a.id}` },
+              { label: 'Ya se publicó', post: `/api/${plugin}/${a.id}/published`, body: {}, confirm: `¿Dar «${a.title}» por publicado en ${name}? Foreman no lo vuelve a intentar y se lo dice al agente.` },
+              { label: 'Cancelar', post: `/api/${plugin}/${a.id}/cancel`, body: {}, confirm: `¿Cancelar «${a.title}» en ${name}? No se publicará.` },
+            ],
+          })),
+        ];
+      }),
     // A task that holds a ticket. If doing it is all it takes (nothing to fill in or give back), it's settled here.
     ...bus
       .tasks({ closedLimit: 0 })
@@ -412,7 +586,7 @@ function openProject(
     restart: opts.restart?.() ?? null,
     projects: others(),
     council: { waiting: opts.councilWaiting?.() ?? 0 },
-    agents: config.agents.map((a) => ({ id: a.id, name: a.name, description: a.description, owns: a.owns ?? [], color: a.color, decisions: bus.decisionMode(a.id), model: bus.agentModel(a.id), mcp: a.machine ? [] : Object.keys(agentMcpServers(config, a)), machine: a.machine ?? null, lan: !!a.lan })),
+    agents: config.agents.map((a) => ({ id: a.id, name: a.name, description: a.description, owns: a.owns ?? [], color: a.color, decisions: bus.decisionMode(a.id), model: bus.agentModel(a.id), parallel: bus.agentParallel(a.id), canParallel: bus.canRunParallel(a.id), mcp: a.machine ? [] : Object.keys(agentMcpServers(config, a)), machine: a.machine ?? null, lan: !!a.lan })),
     human: { id: HUMAN, name: 'Tú', color: config.humanColor },
     planners: config.planners,
     unblocker: bus.unblocker(),
@@ -440,14 +614,20 @@ function openProject(
       timezone: config.timezone,
       active: bus.schedules().filter((x) => x.status === 'active').length,
       // Posts a plugin will publish (waiting for her or approved): also in Programados.
-      publications: config.plugins?.instagram ? instagram.approvals.list('instagram', { status: ['pending', 'approved', 'publishing'] }).length : 0,
+      publications:
+        (config.plugins?.instagram ? instagram.approvals.list('instagram', { status: ['pending', 'approved', 'publishing'] }).length : 0) +
+        [...videos.values()].reduce((n, v) => n + (config.plugins?.[v.driver.id] ? v.approvals.list(v.driver.id, { status: ['pending', 'approved', 'publishing'] }).length : 0), 0),
     },
     loop: config.loopAgent ? { agent: config.loopAgent, status: bus.loop()?.status ?? null } : null,
     specs: { folders: config.specs.map((d) => relative(config.root, d).split(sep).join('/') || '.') },
     buttons: bus.buttons(),
     artifacts: bus.artifacts(),
     links: bus.links(),
-    plugins: { instagram: config.plugins?.instagram ? { on: true, ...instagram.summary() } : null },
+    widgets: widgets.views(),
+    plugins: {
+      instagram: config.plugins?.instagram ? { on: true, ...instagram.summary() } : null,
+      ...Object.fromEntries([...videos.values()].map((v) => [v.driver.id, config.plugins?.[v.driver.id] ? { on: true, ...v.summary() } : null])),
+    },
     advisors: advisors.store.list().map((a) => ({
       id: a.id,
       name: a.name,
@@ -565,32 +745,36 @@ function openProject(
    * Instagram posts with a time (the one asked for, or when it went out), for Programados: local
    * date and time in the project's zone, like the schedules' occurrences.
    */
+  /** A local date and time in the project's zone, as an instant (ISO). */
+  const zonedToUtcIso = (date: string, time: string, zone: string) => new Date(zonedToUtc(date, time, zone)).toISOString();
   const publications = () => {
-    if (!config.plugins?.instagram) return [];
     const zone = config.timezone;
     const part = (d: Date, o: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-CA', { timeZone: zone, ...o }).format(d);
-    return instagram.approvals
-      .list('instagram', { status: ['pending', 'approved', 'publishing', 'published', 'failed'], limit: 500 })
-      .map((a) => {
+    const list = (plugin: 'instagram' | VideoPluginId) => {
+      if (!config.plugins?.[plugin]) return [];
+      const store = plugin === 'instagram' ? instagram.approvals : video(plugin).approvals;
+      return store.list(plugin, { status: ['pending', 'approved', 'publishing', 'published', 'failed'], limit: 500 }).map((a) => {
         const out = a.status === 'published' ? String(a.result?.publishedAt ?? '') : '';
-        const at = out || a.slot || (a.status === 'approved' || a.status === 'publishing' ? a.decidedAt ?? a.updatedAt : '');
+        // A video waiting for her has a day, not yet a time: shown at the start of its window.
+        const day = plugin !== 'instagram' && !a.slot && a.payload.day ? zonedToUtcIso(String(a.payload.day), config.plugins![plugin]!.window!.from, zone) : '';
+        const at = out || a.slot || day || (a.status === 'approved' || a.status === 'publishing' ? a.decidedAt ?? a.updatedAt : '');
         if (!at) return null;
         const d = new Date(at);
         return {
           id: a.id,
-          plugin: 'instagram' as const,
+          plugin,
           title: a.title,
           status: a.status,
           agent: a.agent,
           at,
           date: part(d, { year: 'numeric', month: '2-digit', day: '2-digit' }),
           time: part(d, { hour: '2-digit', minute: '2-digit', hour12: false }),
-          permalink: (a.result?.permalink as string | undefined) ?? null,
-          images: (a.payload.images ?? []).length as number,
+          permalink: ((plugin === 'instagram' ? a.result?.permalink : a.result?.url) as string | undefined) ?? null,
+          images: plugin === 'instagram' ? ((a.payload.images ?? []).length as number) : 0,
         };
-      })
-      .filter((p): p is NonNullable<typeof p> => !!p)
-      .sort((x, y) => x.at.localeCompare(y.at));
+      });
+    };
+    return [...list('instagram'), ...VIDEO_PLUGINS.flatMap((id) => list(id))].filter((p): p is NonNullable<typeof p> => !!p).sort((x, y) => x.at.localeCompare(y.at));
   };
 
   const taskList = () => bus.tasks().map((task) => ({ ...task, messages: bus.taskMessages(task.id) }));
@@ -598,6 +782,7 @@ function openProject(
   const handle = async (req: IncomingMessage, res: ServerResponse, url: URL, path: string, send: Send) => {
     if (req.method === 'GET') {
       if (path === '/api/state') return send(200, state());
+      if (path === '/api/widgets') return send(200, widgets.catalog());
       if (path === '/api/machines') return send(200, machines.store.list().map((m) => ({ ...m, session: machines.views().find((v) => v.id === m.id)!.session })));
       // Foreman's machines this project doesn't have yet, to assign one.
       if (path === '/api/machines/available') return send(200, machines.store.unassigned());
@@ -664,6 +849,20 @@ function openProject(
       if (path === '/api/chat') return send(200, chat.conversations());
       const cg = path.match(/^\/api\/chat\/c\/(\d+)$/);
       if (cg) return send(200, chat.view(Number(cg[1])));
+      // An attachment of a Chat message: images shown as they are; anything else, only downloaded
+      // (never rendered here, so an HTML or SVG file can't run in the panel's origin).
+      const cfile = path.match(/^\/api\/chat\/files\/(\d+)\/(\d+)$/);
+      if (cfile) {
+        const f = bus.chatFile(Number(cfile[1]), Number(cfile[2]));
+        // Images and videos (by their bytes) are shown; anything else only downloads, so an HTML or
+        // SVG file can't run in the panel's origin.
+        const head = Buffer.alloc(16);
+        const fd = openSync(f.path, 'r');
+        readSync(fd, head, 0, 16, 0);
+        closeSync(fd);
+        const shown = sniffMedia(head);
+        return sendFile(req, res, f.path, shown ?? 'application/octet-stream', { download: shown ? null : f.name, maxAge: 3600 });
+      }
       if (path === '/api/advisors') return send(200, advisors.store.list());
       const ac = path.match(/^\/api\/advisors\/([a-z0-9-]+)\/conversations$/);
       if (ac) return send(200, conversationList(ac[1]));
@@ -753,10 +952,40 @@ function openProject(
         return res.end(img.data);
       }
       // Plugins: what Configuración shows, and an approval with its post (and its images) for the person to look at.
-      if (path === '/api/plugins') return send(200, { list: PLUGINS, instagram: instagram.view(), editable: !project.configPath.endsWith(LEGACY_CONFIG_FILE) });
+      if (path === '/api/plugins')
+        return send(200, { list: PLUGINS, categories: PLUGIN_CATEGORIES, instagram: instagram.view(), ...Object.fromEntries([...videos.values()].map((v) => [v.driver.id, v.view()])), gemini: gemini.view(), freesound: freesound.view(), jamendo: jamendo.view(), editable: !project.configPath.endsWith(LEGACY_CONFIG_FILE) });
+      const gemImg = path.match(/^\/api\/gemini\/images\/(\d+)$/);
+      if (gemImg) {
+        const f = gemini.imageFile(Number(gemImg[1]));
+        res.writeHead(200, { 'content-type': f.type, 'cache-control': 'private, max-age=600', 'x-content-type-options': 'nosniff' });
+        return void res.end(readFileSync(f.path));
+      }
+      const vgv = path.match(/^\/api\/videos\/([a-z0-9]+)$/);
+      if (vgv) return send(200, groupView(bus, vgv[1]));
+      const tt = path.match(/^\/api\/(tiktok|youtube|x)\/(\d+)$/);
+      if (tt) return send(200, video(tt[1]).detail(Number(tt[2])));
+      // The copy of the video (with ranges, so the panel's player can seek) and where it stopped.
+      const ttf = path.match(/^\/api\/(tiktok|youtube|x)\/(\d+)\/(video|shot\.png|cover)$/);
+      if (ttf) {
+        const f = video(ttf[1]).file(Number(ttf[2]), ttf[3] === 'video' ? 'video' : ttf[3] === 'cover' ? 'cover' : 'shot');
+        if (!existsSync(f.path)) return send(404, { error: 'ya no está' });
+        return sendFile(req, res, f.path, f.type);
+      }
+      // An image or a video of the project, shown inside what an agent wrote (Markdown «![…](ruta)»).
+      if (path === '/api/media') {
+        const m = resolveMedia(config, url.searchParams.get('path') ?? '');
+        return sendFile(req, res, m.file, m.type);
+      }
       const ig = path.match(/^\/api\/instagram\/(\d+)$/);
       if (ig) return send(200, instagram.detail(Number(ig[1])));
-      const igi = path.match(/^\/api\/instagram\/(\d+)\/images\/(\d\d\.jpg)$/);
+      // A reel's video, with ranges so the panel's player can seek.
+      const igv = path.match(/^\/api\/instagram\/(\d+)\/video$/);
+      if (igv) {
+        const f = instagram.videoFile(Number(igv[1]));
+        if (!existsSync(f.path)) return send(404, { error: 'ya no está' });
+        return sendFile(req, res, f.path, f.type);
+      }
+      const igi = path.match(/^\/api\/instagram\/(\d+)\/images\/(\d\d\.jpg|cover\.jpg)$/);
       if (igi) {
         const jpeg = instagram.image(Number(igi[1]), igi[2]);
         res.writeHead(200, { 'content-type': 'image/jpeg', 'x-content-type-options': 'nosniff', 'cache-control': 'private, max-age=86400' });
@@ -789,7 +1018,8 @@ function openProject(
         const days = Math.min(Math.max(Number(url.searchParams.get('days')) || 90, 7), 730);
         const sum = summarize(bus.usageStore.rows(), loadPrices(pricesPath(dirname(registryPath()))), days);
         const title = (id: number) => bus.ticketOrNull(id)?.title ?? '';
-        return send(200, { ...sum, topTickets: sum.topTickets.map((t) => ({ ...t, title: title(t.ticketId) })) });
+        const images = gemini.log.summary(days);
+        return send(200, { ...sum, topTickets: sum.topTickets.map((t) => ({ ...t, title: title(t.ticketId) })), images: images.images ? images : null });
       }
       if (path === '/api/activity') {
         const agent = url.searchParams.get('agent') || undefined;
@@ -813,7 +1043,9 @@ function openProject(
     if (req.method === 'POST') {
       if (!fromPanel(req)) return send(403, { error: 'falta la cabecera X-Foreman' });
       // A new ticket carries images, and a link its image (512 KB, a third bigger in base64).
-      const body = await readJson(req, path === '/api/tickets' ? MAX_TICKET_BODY : /^\/api\/links\/[a-z0-9-]+\/image$/.test(path) ? MAX_BODY + 700 * 1024 : MAX_BODY);
+      // A Chat message may carry its attachments (CHAT_FILES.total, in base64, and a margin).
+      const chatSend = path === '/api/chat' || /^\/api\/chat\/c\/\d+\/send$/.test(path);
+      const body = await readJson(req, chatSend ? Math.ceil((CHAT_FILES.total * 4) / 3) + MAX_BODY : path === '/api/tickets' ? MAX_TICKET_BODY : /^\/api\/links\/[a-z0-9-]+\/image$/.test(path) ? MAX_BODY + 700 * 1024 : MAX_BODY);
       // Machines (operators): saved like the advisors; their session, from the console.
       if (path === '/api/machines') {
         // A new machine (Foreman's, assigned here), one of Foreman's assigned (body.machine) or a change.
@@ -832,6 +1064,7 @@ function openProject(
           return send(200, { removed: id, ...out });
         }
         const session = machines.session(id);
+        if (what === 'connect' && session.machine.locked) throw new BusError(LOCKED);
         if (what === 'connect') session.connect();
         if (what === 'disconnect') session.disconnect();
         if (what === 'input') session.input(String(body.data ?? ''));
@@ -952,7 +1185,7 @@ function openProject(
         return send(200, conversationView(id));
       }
       // The Chat, in conversations: a new one starts with its first message.
-      if (path === '/api/chat') return send(201, chat.start(text(body.body)));
+      if (path === '/api/chat') return send(201, chat.start(text(body.body), undefined, undefined, uploads(body.files)));
       const cf = path.match(/^\/api\/chat\/form\/(\d+)$/);
       if (cf) {
         const m = bus.answerChatForm({ messageId: Number(cf[1]), form: body.form, note: text(body.body) });
@@ -978,7 +1211,7 @@ function openProject(
       const cc = path.match(/^\/api\/chat\/c\/(\d+)\/(send|rename|pin|remove|cancel|read)$/);
       if (cc) {
         const id = Number(cc[1]);
-        if (cc[2] === 'send') chat.send(id, text(body.body));
+        if (cc[2] === 'send') chat.send(id, text(body.body), uploads(body.files));
         if (cc[2] === 'rename') bus.renameChat(id, text(body.title));
         if (cc[2] === 'pin') bus.pinChat(id, !!body.pinned);
         if (cc[2] === 'cancel') {
@@ -1101,6 +1334,13 @@ function openProject(
         changed();
         return send(200, { agent: text(body.agent), model: bus.agentModel(text(body.agent)) });
       }
+      if (path === '/api/parallel') {
+        if (typeof body.on !== 'boolean') throw new BusError('en paralelo: on, sí o no');
+        bus.setAgentParallel(text(body.agent), body.on);
+        changed();
+        tick();
+        return send(200, { agent: text(body.agent), on: bus.agentParallel(text(body.agent)) });
+      }
       if (path === '/api/supervisor') {
         if (typeof body.on === 'boolean') bus.setSupervisor(body.on);
         changed();
@@ -1170,20 +1410,110 @@ function openProject(
         changed();
         return send(200, instagram.view());
       }
+      if (path === '/api/plugins/gemini') {
+        setPlugin(project.configPath, 'gemini', body.on ? { agents: body.agents, model: body.model, size: body.size, perDay: body.perDay } : null);
+        config.plugins = loadConfig(project.configPath).plugins;
+        changed();
+        return send(200, gemini.view());
+      }
+      if (path === '/api/gemini/connect') return send(200, await gemini.connect(text(body.apiKey)));
+      if (path === '/api/gemini/disconnect') return gemini.disconnect(), send(200, gemini.view());
+      if (path === '/api/gemini/reconnect') return send(200, gemini.reconnect());
+      if (path === '/api/gemini/forget') return gemini.forget(), send(200, gemini.view());
+      // The plugins that only need a key: Freesound and Jamendo.
+      const kp = path.match(/^\/api\/(?:plugins\/)?(freesound|jamendo)(?:\/(connect|disconnect|reconnect|forget))?$/);
+      if (kp && (path.startsWith('/api/plugins/') ? !kp[2] : !!kp[2])) {
+        const p = kp[1] === 'freesound' ? freesound : jamendo;
+        if (kp[2] === 'connect') return send(200, await p.connect(text(body.apiKey)));
+        if (kp[2] === 'disconnect') return p.disconnect(), send(200, p.view());
+        if (kp[2] === 'reconnect') return send(200, p.reconnect());
+        if (kp[2] === 'forget') return p.forget(), send(200, p.view());
+        setPlugin(project.configPath, kp[1] as 'freesound' | 'jamendo', body.on ? { agents: body.agents, nonCommercial: body.nonCommercial } : null);
+        config.plugins = loadConfig(project.configPath).plugins;
+        changed();
+        return send(200, p.view());
+      }
+      const vp = path.match(/^\/api\/plugins\/(tiktok|youtube|x)$/);
+      if (vp) {
+        const v = video(vp[1]);
+        setPlugin(project.configPath, v.driver.id, body.on ? { agents: body.agents, window: body.window, perDay: body.perDay, ...(v.driver.id === 'youtube' ? { channel: body.channel } : {}), ...(v.driver.id === 'tiktok' ? { aiLabel: body.aiLabel, location: body.location } : {}) } : null);
+        config.plugins = loadConfig(project.configPath).plugins;
+        changed();
+        return send(200, v.view());
+      }
+      const vs = path.match(/^\/api\/(tiktok|youtube|x)\/(login|disconnect|reconnect|forget)$/);
+      if (vs) {
+        const v = video(vs[1]);
+        if (vs[2] === 'login') return v.login(body.account), send(202, v.view());
+        if (vs[2] === 'reconnect') return send(200, v.reconnect());
+        if (vs[2] === 'forget') return v.forget(), send(200, v.view());
+        return v.disconnect(), send(200, v.view());
+      }
+      const vg = path.match(/^\/api\/videos\/([a-z0-9]+)\/(approve|reject)$/);
+      if (vg) {
+        decideGroup(vg[1], vg[2] === 'approve', text(body.reason));
+        return send(200, groupView(bus, vg[1]));
+      }
+      const pm = path.match(/^\/api\/permissions\/(\d+)\/(grant|deny)$/);
+      if (pm) {
+        if (!fromBrowser(req)) return send(403, { error: 'un permiso solo lo concede o lo deniega la persona, desde el panel en su navegador' });
+        const p = permissions.decide(Number(pm[1]), pm[2] === 'grant', text(body.reason));
+        const plugin = p.action.replace(/_publish_now$/, '');
+        if (p.status === 'granted' && videos.has(plugin as VideoPluginId)) kick(video(plugin));
+        changed();
+        return send(200, p);
+      }
+      const tta = path.match(/^\/api\/(tiktok|youtube|x)\/(\d+)\/(approve|reject|retry|published|cancel)$/);
+      if (tta) {
+        const v = video(tta[1]);
+        const id = Number(tta[2]);
+        // One she was asked to let go out now: approving it is granting that permission.
+        const open = tta[3] === 'approve' ? v.openPermission(v.get(id)) : null;
+        if (open != null) {
+          if (!fromBrowser(req)) return send(403, { error: 'un permiso solo lo concede la persona, desde el panel en su navegador' });
+          permissions.decide(open, true);
+          kick(v);
+          changed();
+        } else if (tta[3] === 'approve') v.approve(id);
+        else if (tta[3] === 'reject') v.reject(id, text(body.reason));
+        else if (tta[3] === 'published' || tta[3] === 'cancel') v.settle(id, tta[3], text(body.url));
+        else v.retry(id);
+        return send(200, v.detail(id));
+      }
       if (path === '/api/instagram/connect') return send(200, await instagram.connect(text(body.token)));
       if (path === '/api/instagram/disconnect') return instagram.disconnect(), send(200, instagram.view());
+      if (path === '/api/instagram/reconnect') return send(200, instagram.reconnect());
+      if (path === '/api/instagram/forget') return instagram.forget(), send(200, instagram.view());
+      // «Ya está desbloqueado»: one read; if Meta lets it in, the hold is lifted and what waits goes out.
+      if (path === '/api/instagram/resume') {
+        const view = await instagram.resume();
+        void instagram.tick().catch(() => {});
+        return send(200, view);
+      }
       if (path === '/api/instagram/storage') {
         writeStorage(body.remove ? null : { uploadUrl: body.uploadUrl, expiresAt: body.expiresAt });
         changed();
         return send(200, instagram.view());
       }
-      const iga = path.match(/^\/api\/instagram\/(\d+)\/(approve|reject|retry)$/);
+      const iga = path.match(/^\/api\/instagram\/(\d+)\/(approve|reject|retry|published|cancel)$/);
       if (iga) {
         const id = Number(iga[1]);
         if (iga[2] === 'approve') instagram.approve(id);
         else if (iga[2] === 'reject') instagram.reject(id, text(body.reason));
+        else if (iga[2] === 'published' || iga[2] === 'cancel') instagram.settle(id, iga[2], text(body.url));
         else instagram.retry(id);
         return send(200, instagram.detail(id));
+      }
+      // Widgets of the top bar (specs/widgets.md): install, remove, reorder, read now.
+      const wg = path.match(/^\/api\/widgets\/([a-z0-9-]+:[a-z0-9-]+)\/(install|remove|up|down|refresh)$/);
+      if (wg) {
+        const [, id, what] = wg;
+        if (what === 'install') widgets.install(id);
+        if (what === 'remove') widgets.remove(id);
+        if (what === 'up' || what === 'down') widgets.move(id, what === 'up' ? -1 : 1);
+        if (what === 'refresh') await widgets.refresh(id);
+        changed();
+        return send(200, widgets.catalog());
       }
       if (path === '/api/links') {
         bus.setLink(body, HUMAN);
@@ -1369,6 +1699,16 @@ function openProject(
   return {
     id: project.id,
     root: config.root,
+    configPath: project.configPath,
+    config,
+    /** Taken out of Foreman: everything stopped, its timers too, and its database closed. */
+    close() {
+      this.stop();
+      for (const t of timers) clearInterval(t);
+      unwatchFile(config.todoFile);
+      unwatchFile(project.configPath);
+      bus.close();
+    },
     /** For checking what goes into a brain (webguard's reviewer runs with a project's claude). */
     review: (url: string, text: string) => reviewPage(bus, config, url, text),
     get name() {
@@ -1380,10 +1720,18 @@ function openProject(
     overview: () => overview(),
     /** Its token usage, for the Uso de la IA of every project (/api/usage at the root). */
     usageRows: () => bus.usageStore.rows(),
+    /** The images it made with Gemini (real money), for the same view. */
+    imageUsage: (days: number) => gemini.log.summary(days),
     /** Its machines (assigned from Foreman's) and their state, for the root's Máquinas. */
     machineViews: () => machines.views().map((m) => ({ id: m.id, mode: m.mode, operator: m.id, state: m.session.state })),
     /** Foreman's machines changed (their connection): its sessions pick it up. */
     refreshMachines: () => (machines.refresh(), changed()),
+    /** «Desconectar de todo» or «Bloquear» at the root: its connection to that machine, if open. */
+    disconnectMachine: (id: string) => {
+      const was = machines.disconnect(id);
+      changed();
+      return was;
+    },
     quota: () => bus.quota(),
     /** The freshest plan usage, from any project: the same subscription for all. */
     adoptQuota: (q: NonNullable<ReturnType<Bus['quota']>>) => {
@@ -1399,6 +1747,10 @@ function openProject(
       machines: machines.store.list().length,
     }),
     start() {
+      // Open tickets that ran before their context was kept: once, from their last run's log.
+      try {
+        bus.backfillTicketContext();
+      } catch {}
       if (!opts.dispatch) return;
       machines.autoconnect();
       dispatcher.start();
@@ -1432,6 +1784,7 @@ function openProject(
       chat.stop();
       advisors.stop();
       actions.stop();
+      for (const v of videos.values()) v.stop();
       ghosts.stop();
       machines.stop();
     },
@@ -1740,7 +2093,12 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
           const s = summarize(p.rows, prices, days);
           return { id: p.id, name: p.name, totals: s.totals, tokens: s.tokens.calls ? s.tokens : null, days: Object.fromEntries(s.days.map((d) => [d.date, d.usd])), dayTokens: Object.fromEntries(s.days.map((d) => [d.date, d.tokens])) };
         });
-        return send(200, { ...sum, projects, prices });
+        // Images made with Gemini: real money, apart from Claude's figures.
+        const perImages = open.map((p) => ({ id: p.id, name: p.name, ...p.imageUsage(days) })).filter((p) => p.images > 0);
+        const images = perImages.length
+          ? { images: perImages.reduce((n, p) => n + p.images, 0), usd: perImages.reduce((n, p) => n + p.usd, 0), projects: perImages.map((p) => ({ id: p.id, name: p.name, images: p.images, usd: p.usd })) }
+          : null;
+        return send(200, { ...sum, projects, prices, images });
       }
       if (!scoped && path === '/api/prices') {
         const file = pricesPath(dirname(registryPath()));
@@ -1766,6 +2124,8 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
       // Brains (Cerebros): global, mounted on projects.
       if (!scoped && path.startsWith('/api/brains')) return await handleBrains(req, path, send);
       // Machines (specs/maquinas-globales.md): Foreman's, with the projects that have each.
+      // Cloudflare WARP on this computer, for the machines that need it (warp.ts).
+      if (!scoped && path === '/api/warp' && req.method === 'GET') return send(200, await warp.refresh());
       if (!scoped && path.startsWith('/api/machines')) {
         const g = GlobalMachines.open();
         const view = () =>
@@ -1777,9 +2137,21 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
         if (req.method === 'POST') {
           if (!fromPanel(req)) return send(403, { error: 'falta la cabecera X-Foreman' });
           const body = await readJson(req);
-          const gm = path.match(/^\/api\/machines\/([a-z0-9-]+)(\/remove)?$/);
+          const gm = path.match(/^\/api\/machines\/([a-z0-9-]+)(\/remove|\/disconnect|\/lock|\/unlock)?$/);
           if (!gm || !g?.get(gm[1])) return send(404, { error: 'no existe esa máquina' });
           const users = view().find((c) => c.id === gm[1])!.projects;
+          // Every project's connection to it at once; «Bloquear» does that first, then nobody connects until «Desbloquear».
+          if (gm[2] === '/disconnect' || gm[2] === '/lock') {
+            if (gm[2] === '/lock') g.setLocked(gm[1], true);
+            open.forEach((p) => p.disconnectMachine(gm[1]));
+            open.forEach((p) => p.refreshMachines());
+            return send(200, view());
+          }
+          if (gm[2] === '/unlock') {
+            g.setLocked(gm[1], false);
+            open.forEach((p) => p.refreshMachines());
+            return send(200, view());
+          }
           if (gm[2]) {
             if (users.length) return send(409, { error: `la usa${users.length === 1 ? '' : 'n'} ${users.map((u) => u.name).join(', ')}: quítala antes de ${users.length === 1 ? 'ese proyecto' : 'esos proyectos'}` });
             g.remove(gm[1]);
@@ -1787,11 +2159,33 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
           }
           const c = g.get(gm[1])!;
           // Checked as when it was created; what isn't sent stays as it is.
-          const next = checkConn({ name: body.name ?? c.name, color: body.color ?? c.color, host: body.host ?? c.host, user: body.user ?? c.user ?? '', tmux: body.tmux ?? c.tmux });
+          const next = checkConn({ name: body.name ?? c.name, color: body.color ?? c.color, host: body.host ?? c.host, user: body.user ?? c.user ?? '', tmux: body.tmux ?? c.tmux, warp: body.warp ?? c.warp });
           g.update(gm[1], next);
           open.forEach((p) => p.refreshMachines());
           return send(200, view());
         }
+      }
+      // Taking a project out of Foreman (Configuración → Proyecto): only the person, from her browser,
+      // having typed its name; with `purge`, Foreman's data for it is deleted too (never its code).
+      if (req.method === 'POST' && path === '/api/projects/remove') {
+        if (!fromBrowser(req)) return send(403, { error: 'un proyecto solo lo quita la persona, desde el panel en su navegador' });
+        const body = await readJson(req);
+        const at = open.findIndex((p) => p.id === text(body.id));
+        if (at < 0) return send(404, { error: 'no existe ese proyecto' });
+        const p = open[at];
+        if (text(body.confirm).trim() !== p.name.trim()) throw new BusError(`para quitarlo, escribe su nombre tal cual: «${p.name}»`);
+        if (!readRegistry().some((e) => e.id === p.id)) throw new BusError('este proyecto es el de --config con el que arrancó Foreman: arráncalo sin --config para poder quitarlo');
+        const busy = p.busy();
+        if (busy) return send(409, { error: `tiene ${busy === 1 ? 'algo' : `${busy} cosas`} en marcha: espera a que termine${busy === 1 ? '' : 'n'} o cancéla${busy === 1 ? 'lo' : 'las'} antes de quitarlo` });
+        p.close();
+        open.splice(at, 1);
+        removeProject(p.id);
+        council.sync();
+        const deleted = body.purge === true ? purgeProjectData(p.config, p.configPath, secretsDir(p.config)) : [];
+        console.log(`foreman: quitado ${p.name} (${p.id})${deleted.length ? `; borrado: ${deleted.join(', ')}` : ''}`);
+        setupVersion++;
+        open.forEach((o) => o.touch());
+        return send(200, { removed: p.id, deleted });
       }
       // Restart Foreman: once what runs finishes («drain»), right now («now»), or not after all («cancel»).
       if (req.method === 'POST' && path === '/api/restart') {
@@ -1828,6 +2222,8 @@ export function serve(projects: Project[], opts: { panelDir: string; dispatch: b
     for (const p of open) console.log(`foreman: ${p.name} en http://localhost:${port}/p/${p.id}/`);
     if (!open.length) console.log(`foreman: sin proyectos todavía; crea el primero en http://localhost:${port}/new/`);
     if (opts.dispatch) open.forEach((p) => p.start());
+    // Cloudflare WARP (warp.ts): if no machine has asked for it within two minutes, it goes down.
+    if (opts.dispatch && process.env.NODE_TEST_CONTEXT === undefined) warp.settle(2 * 60_000);
     else console.log('foreman: dispatcher desactivado; los tickets no despertarán a nadie');
   });
 

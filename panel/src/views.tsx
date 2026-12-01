@@ -47,6 +47,8 @@ export function TicketCard(props: {
   why?: ReturnType<typeof whyStopped>;
   question?: { messageId: number; images: number };
   step?: LiveStep;
+  /** The project's context limits: the bar along the card's bottom edge. */
+  limits?: State['limits'];
 }) {
   const { t, running } = props;
   const col = columnOf(t, !!running);
@@ -133,7 +135,43 @@ export function TicketCard(props: {
         )}
         {(t.loopTurn || t.fromLoop) && <span class="badge by-loop">loop</span>}
       </div>
+      {t.status !== 'done' && <ContextEdge tokens={t.context ?? null} limits={props.limits} />}
     </button>
+  );
+}
+
+/**
+ * How full a ticket's conversation is, as a thin bar along the card's bottom edge (out of
+ * limits.contextTokens): amber from where its next run starts afresh, red from where it compacts.
+ */
+function ContextEdge(props: { tokens: number | null; limits?: State['limits'] }) {
+  const max = props.limits?.contextTokens;
+  if (!max) return null;
+  // Never run (or starting afresh): the empty track, so every open card has its bar.
+  if (props.tokens == null)
+    return (
+      <span class="card-ctx" role="meter" aria-label="Contexto del ticket" aria-valuemin={0} aria-valuemax={100} aria-valuenow={0} title="Contexto: todavía ninguno; su próxima ejecución empieza de cero">
+        <i />
+      </span>
+    );
+  const pct = Math.min(100, Math.round((props.tokens / max) * 100));
+  const fresh = props.limits?.freshAtTokens;
+  const compact = props.limits?.compactAtTokens;
+  const tone = compact && props.tokens >= compact ? 'over' : fresh && props.tokens >= fresh ? 'near' : '';
+  const k = (n: number) => `${Math.round(n / 1000)}k`;
+  return (
+    <span
+      class={`card-ctx ${tone}`}
+      role="meter"
+      aria-label="Contexto del ticket"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={pct}
+      title={`Contexto: ${k(props.tokens)} de ${k(max)} tokens (${pct} %)${tone === 'over' ? ' · se compacta' : tone === 'near' ? ' · la próxima vez empieza de cero' : ''}`}
+    >
+      <i />
+      <span style={{ width: `${pct}%` }} />
+    </span>
   );
 }
 
@@ -195,6 +233,7 @@ export function CardsView(props: Ctx) {
                   why={whyStopped(t, state)}
                   question={state.questions[t.id]}
                   step={stepOf(state, t.id)}
+                  limits={state.limits}
                 />
               ))
             )}

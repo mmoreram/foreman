@@ -28,6 +28,7 @@
   --wait: #ffb84d;
   --bad: #ff6b6b;
   --ok: #5fd39a;
+  --chat: #2ff0d0;
   /* What the person has to do: the planner's instructions on a stuck ticket. */
   --you: #f28bb8;
   --shadow: 0 10px 30px -12px rgb(0 0 0 / 0.6);
@@ -60,7 +61,7 @@
     color-scheme: light;
     --bg: #f4f5f9; --bg2: #eceef5; --panel: #ffffff; --panel2: #f6f7fb; --glass: rgb(255 255 255 / 0.86);
     --line: #e1e4ee; --line2: #d2d6e3; --ink: #11141f; --soft: #565d75; --faint: #858ca3;
-    --acc: #3f5ae0; --acc-ink: #ffffff; --run: #3f5ae0; --wait: #a86400; --bad: #cc3434; --ok: #157f53; --you: #b3366f;
+    --acc: #3f5ae0; --acc-ink: #ffffff; --run: #3f5ae0; --wait: #a86400; --bad: #cc3434; --ok: #157f53; --you: #b3366f; --chat: #009e88;
     --shadow: 0 10px 30px -14px rgb(20 30 60 / 0.25);
   }
 }
@@ -68,7 +69,7 @@
   color-scheme: light;
   --bg: #f4f5f9; --bg2: #eceef5; --panel: #ffffff; --panel2: #f6f7fb; --glass: rgb(255 255 255 / 0.86);
   --line: #e1e4ee; --line2: #d2d6e3; --ink: #11141f; --soft: #565d75; --faint: #858ca3;
-  --acc: #3f5ae0; --acc-ink: #ffffff; --run: #3f5ae0; --wait: #a86400; --bad: #cc3434; --ok: #157f53; --you: #b3366f;
+  --acc: #3f5ae0; --acc-ink: #ffffff; --run: #3f5ae0; --wait: #a86400; --bad: #cc3434; --ok: #157f53; --you: #b3366f; --chat: #009e88;
   --shadow: 0 10px 30px -14px rgb(20 30 60 / 0.25);
 }
 
@@ -153,6 +154,8 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .sb-item.on::before { content: ""; position: absolute; left: -12px; top: 8px; bottom: 8px; width: 3px; border-radius: 0 3px 3px 0; background: var(--acc); box-shadow: 0 0 10px var(--acc); }
 .sb-item svg { flex: none; color: var(--faint); }
 .sb-item.on svg { color: var(--acc); }
+/* The Chat stands out in the bar: a vivid colour of its own, on or off. */
+.sb-item.ic-chat svg, .sb-item.ic-chat.on svg { color: var(--chat); filter: drop-shadow(0 0 4px color-mix(in srgb, var(--chat) 55%, transparent)); }
 .sb-item .n { margin-left: auto; font: 10.5px var(--data); color: var(--faint); }
 .sb-item .n.wait { color: var(--wait); }
 .sb-item .n.on { color: var(--acc); }
@@ -182,8 +185,7 @@ button.sb-item:hover { color: var(--ink); background: color-mix(in srgb, var(--p
 .sb-quota-box.asking .bar i { animation: fb-pulse 1.2s infinite; }
 .sb-quota-note { padding: 0 9px; font: 10.5px var(--data); color: var(--soft); }
 .sb-tools { display: flex; gap: 4px; padding: 0 4px; }
-.sb-tools > * { flex: 1; }
-.sb-tools button, .sb-tools a { all: unset; box-sizing: border-box; display: flex; align-items: center; justify-content: center; gap: 6px; height: 30px; border-radius: 7px; color: var(--soft); font-size: 12px; cursor: pointer; text-align: center; }
+.sb-tools button, .sb-tools a { all: unset; box-sizing: border-box; flex: 1 1 0; min-width: 0; display: flex; align-items: center; justify-content: center; gap: 6px; height: 30px; border-radius: 7px; color: var(--soft); font-size: 12px; cursor: pointer; text-align: center; }
 .sb-tools button:hover, .sb-tools a:hover, .sb-tools a.on { background: var(--panel2); color: var(--ink); }
 .sb-backdrop { display: none; }
 
@@ -281,8 +283,8 @@ header.topbar > * { flex: none; }
 .kcol-empty { border: 1px dashed var(--line); border-radius: var(--r-m); padding: 14px 12px; font-size: 12px; color: var(--faint); }
 .kcol-head .archive-all { font-size: 11px; padding: 3px 8px; }
 
-.card { position: relative; isolation: isolate; display: grid; gap: 8px; width: 100%; margin: 0; padding: 12px 13px; text-align: left; border: 1px solid var(--line); border-left: 1px solid var(--line); border-radius: 12px; background: var(--panel); box-shadow: var(--shadow); color: var(--ink); font: inherit; transition: border-color .15s, transform .15s; }
-.card:hover:not(:disabled) { border-color: var(--line2); transform: translateY(-1px); }
+.card { position: relative; isolation: isolate; display: grid; gap: 8px; width: 100%; margin: 0; padding: 12px 13px; text-align: left; border: 1px solid var(--line); border-left: 1px solid var(--line); border-radius: 12px; background: var(--panel); box-shadow: var(--shadow); color: var(--ink); font: inherit; transition: border-color .15s; }
+.card:hover:not(:disabled) { border-color: var(--line2); }
 .card.selected { outline: 2px solid var(--acc); outline-offset: 1px; }
 .card-top { display: flex; align-items: center; gap: 8px; min-width: 0; font: 11px var(--data); color: var(--faint); }
 .card-top .from { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -305,6 +307,12 @@ header.topbar > * { flex: none; }
 .card .tags:empty { display: none; }
 .card .why { margin: 0; font-size: 12px; }
 .card-thumb img { border-radius: 8px; }
+/* How full the ticket's conversation is: a bar along the bottom edge, inside the card and clipped by its rounded corners. */
+.card-ctx { position: absolute; inset: 0; border-radius: 11px; overflow: hidden; pointer-events: none; }
+.card-ctx i { position: absolute; left: 0; right: 0; bottom: 0; height: 5px; background: color-mix(in srgb, var(--line) 70%, transparent); }
+.card-ctx span { position: absolute; left: 0; bottom: 0; height: 5px; background: color-mix(in srgb, var(--soft) 55%, transparent); transition: width .4s ease; }
+.card-ctx.near span { background: var(--wait); }
+.card-ctx.over span { background: var(--bad); }
 
 .donel { border: 1px dashed var(--line2); border-radius: 12px; padding: 4px 0; }
 .donel button { all: unset; box-sizing: border-box; cursor: pointer; display: flex; gap: 8px; width: 100%; padding: 6px 12px; font-size: 12.5px; color: var(--soft); align-items: baseline; }
@@ -447,7 +455,7 @@ header.topbar > * { flex: none; }
 /* The top bar never pushes the page sideways: labels go before the bar overflows. */
 header.topbar { min-width: 0; }
 @media (max-width: 1500px) { .topbar .actions-label, .topbar .commands-label { display: none; } }
-@media (max-width: 1300px) { .topbar .seg button { padding: 6px 9px; font-size: 0; gap: 0; } .topbar .seg button svg { width: 16px; height: 16px; } }
+@media (max-width: 1400px) { .topbar .seg button { padding: 6px 9px; font-size: 0; gap: 0; } .topbar .seg button svg { width: 16px; height: 16px; } }
 
 /* ── Uso de la IA (specs/uso.md) ────────────────────────────────────────────────────────────── */
 /* Series colours: the validated categorical order (dataviz reference), stepped for each theme. */
@@ -520,6 +528,25 @@ header.topbar { min-width: 0; }
 
 /* The top bar's links (panel/src/links.tsx): the border carries the colour the person chose. */
 .bar-links { display: inline-flex; gap: 6px; align-items: center; }
+/* Widgets of the top bar (specs/widgets.md): a flat mark in its colour and a short value. */
+.bar-widgets { display: inline-flex; gap: 4px; align-items: center; }
+.bar-widget { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 9px; border-radius: 8px; color: var(--ink); font-size: 13px; font-variant-numeric: tabular-nums; text-decoration: none; white-space: nowrap; }
+.bar-widget .widget-mark { color: var(--wc, var(--soft)); flex: none; }
+a.bar-widget:hover { background: color-mix(in srgb, var(--wc, var(--soft)) 10%, transparent); }
+a.bar-widget:focus-visible { outline: 2px solid var(--wc, var(--soft)); outline-offset: 1px; }
+.bar-widget.st-off { opacity: .45; }
+.bar-widget.st-off .widget-mark { color: var(--soft); }
+.bar-widget .widget-flag { position: absolute; top: 5px; right: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--warn); }
+.widget-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.widget-list li { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; align-items: start; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-m); }
+.widget-list li.removed { opacity: .6; }
+.widget-row-mark { padding-top: 2px; }
+.widget-row-main { display: grid; gap: 2px; min-width: 0; }
+.widget-row-main .meta { overflow-wrap: anywhere; }
+.widget-row-state.st-stale, .widget-row-state.st-error { color: var(--warn); }
+.widget-row-actions { grid-column: 2; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+/* The bar is full at laptop widths: only the marks, the number stays in the tooltip and for screen readers. */
+@media (max-width: 1700px) { .bar-widget { padding: 0 7px; } .bar-widget .widget-value { display: none; } .bar-widgets { gap: 0; } }
 .bar-link { display: inline-flex; align-items: center; height: 30px; padding: 0 11px; border-radius: 8px; border: 1.5px solid var(--c, var(--line)); color: var(--ink); font-size: 13px; text-decoration: none; white-space: nowrap; background: color-mix(in srgb, var(--c, transparent) 8%, transparent); }
 .bar-link:hover { background: color-mix(in srgb, var(--c, var(--panel2)) 18%, transparent); }
 /* A logo fills the button's height, up to its edge: no margin around it (the border clips it). */
@@ -600,6 +627,8 @@ header.topbar { min-width: 0; }
 .machine-card ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 13px; }
 .machine-card p { margin: 0; }
 .machine-card .actions { display: flex; flex-wrap: wrap; gap: 12px; justify-content: flex-start; }
+.machine-locked { display: inline-flex; align-items: center; gap: 4px; color: var(--warn, var(--soft)); }
+.machine-locked .lock-icon { flex: none; }
 .machine-shared { display: grid; gap: 4px; margin: 0 0 6px; padding: 10px 12px; border: 1px dashed var(--line2); border-radius: var(--r-s); }
 
 /* Inside the context popover: the percentage, big, and a wide bar in its colour. */
@@ -612,3 +641,5 @@ header.topbar { min-width: 0; }
 .ctx-big-bar > span { display: block; height: 100%; border-radius: 5px; background: var(--bar); transition: width 0.3s ease; }
 .ctx-big-bar > i { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: var(--ink); opacity: 0.55; border-radius: 1px; }
 .ctx-big-mark { font-size: 11.5px; }
+.warp-status { margin: 0 0 12px; display: grid; gap: 6px; }
+.warp-setup { display: block; margin-top: 6px; padding: 8px 10px; border-radius: 6px; background: var(--sunken, rgba(127,127,127,.12)); white-space: pre-wrap; word-break: break-all; user-select: all; }

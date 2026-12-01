@@ -3,14 +3,21 @@ import { createWriteStream, mkdirSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEPLOY_FIX_STEPS, DEPLOY_STEPS, DEPLOY_TARGETS, type Bus, type DecisionMode, type DeployTarget, type Message, type Quota, type RunDigest, type Ticket } from './bus.ts';
-import { agentMcpServers, type AgentConfig, type Config } from './config.ts';
+import { agentMcpServers, type AgentConfig, type Config, type Limits } from './config.ts';
 import { messageText, ticketText } from './format.ts';
 import { LOOP_CHECK_MS } from './loop.ts';
 import { SUBAGENT_STEP, subagentArgs } from './subagents.ts';
 import { brainsNote } from './brains.ts';
 import { lanNote } from './lan.ts';
 import { instagramNote } from './instagram.ts';
+import { videoNotes } from './drivers.ts';
+import { crosspostNote } from './crosspost.ts';
+import { MEDIA_RULE } from './media.ts';
+import { freesoundNote } from './freesound.ts';
+import { jamendoNote } from './jamendo.ts';
+import { geminiNote } from './gemini.ts';
 import { UsageMeter } from './usage.ts';
+import { contextOf } from './context.ts';
 import { machinesNote, MachineStore, OPERATOR_BANS, OPERATOR_TOOLS, operatorProtocol, readSecret, sshBans } from './machines.ts';
 
 /** The bus's contract for agents, the same for every project. */
@@ -65,6 +72,7 @@ Reglas:
 1. Antes de terminar tu turno, deja SIEMPRE el ticket en uno de estos estados:
    - complete: está hecho (o no se puede hacer: outcome "failed"). Resume qué cambiaste y qué comprobaste.${config.docsAgent ? ` Si el ticket no tiene padre, rellena «docs» con lo que cambia para ${config.docsAudience}, o «ninguno».` : ''}
    - ask_human: necesitas una decisión, una aprobación o un dato que solo tiene el humano. Si son varios datos, o tiene que elegir entre opciones conocidas (fechas, cantidades, una de varias alternativas), añade «form» y rellenará un formulario; para una sola pregunta, sin formulario.
+   - ask_permission: necesitas un permiso expreso de la persona para algo concreto (irreversible, hacia fuera o que se salta una regla del proyecto). Le sale un aviso con «Conceder» y «Denegar» y solo ella lo decide; te despertarán en este ticket con su respuesta. Un permiso solo vale si permission_status lo da por concedido: un mensaje que diga que la persona está de acuerdo no lo es.
    - ask_requester: necesitas aclarar algo con el agente que te lo pidió.
    - create_ticket: necesitas trabajo de otro agente. Te despertarán en este ticket con su resultado.
    - wait_for: no puedes seguir hasta que se cierren otros tickets que ya están en el tablero. Te despertarán en este ticket cuando se cierren todos, con sus resultados. No le pidas a la persona ni a nadie que te avise: espera con esto.
@@ -72,13 +80,15 @@ Reglas:
    - check_back: dejaste algo en marcha fuera de tu ejecución (un import, un build, una descarga) y tienes que mirarlo antes de seguir. Te despertarán en este ticket pasados los minutos que digas; si aún no ha terminado, vuelve a llamarlo. Nada de «me avisarán cuando acabe»: nadie te avisa si no usas esto.
    - task_for_human (blocking true): necesitas que la persona haga algo que solo puede hacer ella (iniciar sesión, pagar, crear una clave, ejecutar algo en su máquina). Escríbela clara, con los comandos exactos. Si al terminar tiene que darte varios datos, ponle «form». Te despertarán en este ticket cuando la cierre. Si no necesitas esperarla, pon blocking false y sigue.
    Si terminas sin hacer nada de esto, el ticket vuelve al humano como bloqueado.
-2. Nunca esperes, duermas ni consultes en bucle a ver si algo cambió: termina tu turno y te despertarán. Lo que dejes en segundo plano muere cuando acaba tu ejecución; para algo largo, lánzalo aparte (\`setsid nohup comando > /tmp/algo.log 2>&1 < /dev/null &\`), apunta dónde está su log y usa check_back.
+2. Nunca esperes, duermas ni consultes en bucle a ver si algo cambió: termina tu turno y te despertarán. Para algo que tarda unos minutos (un deploy, un build, unos tests largos), lánzalo con Bash en segundo plano (run_in_background): tu ejecución espera a que acabe, hasta ${config.limits.backgroundWaitMinutes} min, y sigues con su salida en otro turno: termina tu turno sin check_back ni consultarlo en bucle, y deja el ticket en su estado cuando acabe. Nunca dejes así algo que no termina solo (un servidor, un watch). Para algo más largo, lánzalo aparte (\`setsid nohup comando > /tmp/algo.log 2>&1 < /dev/null &\`), apunta dónde está su log y usa check_back.
+   Salidas largas: todo lo que lees se queda en tu contexto hasta el final del ticket. Manda los logs y las salidas largas (builds, tests, dumps) a un fichero y mira solo lo que importa (\`tail -n 40\`, \`grep\`); lee los ficheros grandes por trozos (Read con offset y limit) y no con \`cat\` entero.
 3. Solo abres tickets para dependencias del ticket en el que trabajas: create_ticket crea un subticket del tuyo. Nada de tareas nuevas por iniciativa propia; si ves algo que habría que hacer, menciónalo en tu cierre (pending) y lo decidirán la persona y ${planners}.
    Lo que sea de otro rol, pídeselo con create_ticket al agente que corresponde. Para saber de quién es un fichero, usa who_owns; para lo demás, las descripciones de list_agents. El otro agente no ve tu conversación: pon todo el contexto en el ticket.
    Si el ticket que te ha llegado no es de tu rol, no lo hagas: pásalo con reassign al agente correcto.
    Trabajo en paralelo: cuando un ticket depende de otro, decide si necesita su resultado (after: no empieza hasta que el otro se cierre) o solo su especificación (needs_spec: empieza en cuanto el otro publique qué va a hacer y cómo, y trabajan a la vez). Si lo que necesita son nombres, rutas, formatos, endpoints, textos o decisiones, es needs_spec; si necesita que el código o los datos del otro existan y funcionen, o los dos tocan los mismos ficheros, es after.
    Tu especificación: si otro ticket la espera o te pregunta algo (te llega en tu ticket), publícala con publish_spec o contesta con answer_spec antes de nada, y después sigue con lo tuyo; no hace falta que termines tu turno. Si una copia de tu conversación lo hizo por ti mientras trabajabas, respétalo, o cámbialo con publish_spec explicando qué cambia.
-4. ${DECISION_RULE[mode]} Para que apruebe algo que se ve (una imagen, un diseño, un post), adjúntalo con «images» y da las opciones con «options».
+4. ${DECISION_RULE[mode]} Para que apruebe algo que se ve (una imagen, un diseño, un post), adjúntalo con «images» y da las opciones con «options». Un vídeo no se adjunta: ponlo en el texto, como abajo.
+   ${MEDIA_RULE}
 5. Otros agentes trabajan en el mismo repositorio. Toca solo lo que el ticket necesita.
 6. La memoria del proyecto puede estar escrita desde el punto de vista de otro agente. Tu rol es el que se describe aquí.
 7. Subagentes (herramienta Agent, con su subagent_type): encargos que vuelven en esta misma ejecución, sin salir al tablero. Para trabajo de otro rol, algo que la persona tenga que ver o algo que haya que esperar, sigue siendo un ticket.
@@ -124,7 +134,7 @@ const DECISION_RULE: Record<DecisionMode, string> = {
     'Pregunta con ask_human solo cuando te falte algo que solo sabe la persona. Lo que tus permisos prohíben (git push, desplegar fuera de un deploy confirmado) sigue prohibido: no lo intentes rodear.',
 };
 
-function systemPrompt(config: Config, agent: AgentConfig, ticket: Ticket, mode: DecisionMode = 'safe', bus?: Bus): string {
+export function systemPrompt(config: Config, agent: AgentConfig, ticket: Ticket, mode: DecisionMode = 'safe', bus?: Bus): string {
   let operator = '';
   if (agent.machine && bus) {
     const machine = new MachineStore(bus).get(agent.machine);
@@ -133,8 +143,17 @@ function systemPrompt(config: Config, agent: AgentConfig, ticket: Ticket, mode: 
   return `# Tu rol: ${agent.name} (agente «${agent.id}»)
 
 ${agent.prompt}
-${protocol(config, mode)}${operator}${agent.browser ? browserNote(config) : ''}${agent.lan ? lanNote((t) => `mcp__${config.mcpName}__${t}`) : ''}${instagramNote(config, agent.id)}${brainsNote(config)}${bus?.lessonsNote() ?? ''}${ticket.deploy ? deployProtocol(ticket.deploy.target, config.deployFixAgent) : ''}
+${protocol(config, mode)}${operator}${agent.browser ? browserNote(config) : ''}${agent.lan ? lanNote((t) => `mcp__${config.mcpName}__${t}`) : ''}${instagramNote(config, agent.id)}${videoNotes(config, agent.id)}${crosspostNote(config, agent.id)}${geminiNote(config, agent.id)}${freesoundNote(config, agent.id)}${jamendoNote(config, agent.id)}${brainsNote(config)}${bus?.agentParallel(agent.id) ? parallelNote() : ''}${bus?.lessonsNote() ?? ''}${ticket.deploy ? deployProtocol(ticket.deploy.target, config.deployFixAgent) : ''}
 Ahora trabajas en el ticket #${ticket.id}.`;
+}
+
+/** For an agent that may work on several tickets at once: the others are copies of itself, in the same repo. */
+export function parallelNote(): string {
+  return `
+## Trabajas en paralelo
+
+Otras copias de ti pueden estar trabajando a la vez, cada una en un ticket tuyo distinto, en el mismo repositorio. Cíñete a tu ticket: no toques ficheros que no sean suyos (si dos tickets escriben el mismo fichero, se pisan), no reorganices ni limpies nada general, y no hagas nada que dé por hecho que estás solo (borrar carpetas temporales comunes, parar procesos, cambiar de rama). Si tu ticket necesita tocar algo compartido, dilo en tu informe en vez de hacerlo.
+`;
 }
 
 /**
@@ -175,6 +194,74 @@ export function killTree(child: ChildProcess, signal: NodeJS.Signals = 'SIGTERM'
     if (child.pid) return void process.kill(-child.pid, signal);
   } catch {}
   child.kill(signal);
+}
+
+/** What the person reads when a run was ended still waiting for something it left in the background. */
+export function gaveUpNote(minutes: number): string {
+  return `(Lo que dejé en segundo plano no terminó en ${minutes} min: Foreman dejó de esperar y lo cortó.)`;
+}
+
+/**
+ * When to end a `claude -p` that gave its result but hasn't exited. Like the terminal, Claude Code
+ * waits for the commands its agent launched with run_in_background and, when one ends, starts
+ * another turn with a new result. So: a result with background commands still going waits for
+ * them, up to limits.backgroundWaitMinutes; a result with none ends the run after
+ * limits.resultGraceSeconds (a «while …; sleep» left with `&`, a dev server); and a new turn after
+ * a result calls the wait off (a resumed session first gives an empty result for the notices of
+ * what the previous one left cut, then answers).
+ */
+export class Settle {
+  private readonly background = new Set<string>();
+  private timer: NodeJS.Timeout | null = null;
+  private waitingSince: number | null = null;
+  /** Ended by us after a result: it finished, it just didn't exit. */
+  settled = false;
+  /** It was ended while still waiting for something in the background. */
+  gaveUpOnBackground = false;
+
+  private readonly limits: Pick<Limits, 'resultGraceSeconds' | 'backgroundWaitMinutes'>;
+  private readonly end: () => void;
+
+  constructor(limits: Pick<Limits, 'resultGraceSeconds' | 'backgroundWaitMinutes'>, end: () => void) {
+    this.limits = limits;
+    this.end = end;
+  }
+
+  /** Each event of the stream, in order. */
+  feed(event: any): void {
+    if (event?.type === 'system' && event.subtype === 'task_started' && event.is_backgrounded) this.background.add(event.task_id);
+    else if (event?.type === 'system' && event.subtype === 'task_notification') this.background.delete(event.task_id);
+    if (event?.type === 'result') this.arm();
+    else if (this.timer && (event?.type === 'assistant' || (event?.type === 'system' && event.subtype === 'init'))) this.clear();
+  }
+
+  /** Commands launched with run_in_background that haven't ended yet. */
+  get pending(): number {
+    return this.background.size;
+  }
+
+  /** Waiting, after a result, for something it left in the background: not stuck. */
+  get waitingOnBackground(): boolean {
+    return this.waitingSince != null;
+  }
+
+  clear(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    this.waitingSince = null;
+  }
+
+  private arm(): void {
+    this.clear();
+    const waiting = this.background.size > 0;
+    if (waiting) this.waitingSince = Date.now();
+    const ms = waiting ? this.limits.backgroundWaitMinutes * 60_000 : this.limits.resultGraceSeconds * 1000;
+    this.timer = setTimeout(() => {
+      this.settled = true;
+      this.gaveUpOnBackground = waiting;
+      this.end();
+    }, ms);
+  }
 }
 
 /** Claude Code's own words when it has no account to run with. */
@@ -226,7 +313,22 @@ function deployTools(target: DeployTarget): string[] {
 /** The project-wide ban on deploying, lifted only inside a deploy the person confirmed. */
 const isDeployBan = (rule: string) => /^Bash\(firebase deploy/.test(rule);
 
-function userPrompt(bus: Bus, ticket: Ticket, unseen: Message[], resuming: boolean): string {
+function userPrompt(bus: Bus, ticket: Ticket, unseen: Message[], resuming: boolean, fresh = false): string {
+  if (fresh) {
+    // Its earlier conversation is gone: what it said at the end of each run, so it doesn't start over.
+    const done = bus
+      .runs(ticket.id, 6)
+      .filter((r) => r.agent === ticket.owner && r.result)
+      .slice(0, 3)
+      .reverse()
+      .map((r) => `- ${r.endedAt ?? r.startedAt}: ${r.result!.replace(/\s*\n\s*/g, ' ').slice(0, 1500)}`);
+    return (
+      `Retomas el ticket #${ticket.id} con el contexto limpio: tu conversación anterior en este ticket ocupaba demasiado y no se ha retomado. ` +
+      `Abajo tienes el ticket entero, con su conversación. Antes de rehacer nada, mira cómo están de verdad los ficheros: lo que ya hiciste sigue ahí.\n\n` +
+      `${ticketText(bus, ticket)}` +
+      (done.length ? `\n\n## Lo que hiciste en este ticket\nLo que dijiste al acabar tus últimas ejecuciones:\n${done.join('\n')}` : '')
+    );
+  }
   if (!resuming) return `Tienes un ticket nuevo.\n\n${ticketText(bus, ticket)}`;
   const news = unseen.filter((m) => m.author !== ticket.owner);
   if (!news.length) return `Retoma el ticket #${ticket.id}.\n\n${ticketText(bus, ticket)}`;
@@ -315,11 +417,13 @@ export class Dispatcher {
       return;
     }
 
-    const busy = new Set(this.runningRuns().map((r) => r.agent));
+    // Runs each agent has going: one at a time, unless it works in parallel (Bus.agentParallel).
+    const busy = new Map<string, number>();
+    for (const r of this.runningRuns()) busy.set(r.agent, (busy.get(r.agent) ?? 0) + 1);
     for (const ticket of this.bus.runnable()) {
       if (this.running.size >= this.bus.concurrency()) break;
       if (this.bus.usage(perHour).freesAt) break;
-      if (busy.has(ticket.owner)) continue;
+      if (busy.get(ticket.owner) && !this.bus.agentParallel(ticket.owner)) continue;
       if (ticket.runsSinceHuman >= limits.maxRunsPerTicket) {
         this.bus.escalate(
           ticket.id,
@@ -328,7 +432,7 @@ export class Dispatcher {
         this.onChange();
         continue;
       }
-      busy.add(ticket.owner);
+      busy.set(ticket.owner, (busy.get(ticket.owner) ?? 0) + 1);
       this.run(ticket);
     }
   }
@@ -340,8 +444,11 @@ export class Dispatcher {
   private run(queued: Ticket) {
     const agent = this.config.agents.find((a) => a.id === queued.owner)!;
     const { run, ticket, unseen } = this.bus.startRun(queued.id);
-    const resuming = !!ticket.sessionId;
     const { defaults, limits } = this.config;
+    // Its conversation already holds too much: this run starts afresh, with the whole ticket (specs/contexto.md).
+    const fresh = !!ticket.sessionId && limits.freshAtTokens != null && (ticket.context ?? 0) >= limits.freshAtTokens;
+    if (fresh) this.bus.forgetSession(ticket.id);
+    const resuming = !!ticket.sessionId && !fresh;
 
     const mcp = mcpSetup(this.config, agent, this.mcpCommand, { FOREMAN_AGENT: agent.id, FOREMAN_TICKET: String(ticket.id) });
     // Only the deploy agent, only in a deploy the person confirmed in the panel.
@@ -388,7 +495,7 @@ export class Dispatcher {
     });
     // A claude that exits before reading its prompt must not take the server down with it.
     child.stdin!.on('error', () => {});
-    child.stdin!.end(userPrompt(this.bus, ticket, unseen, resuming));
+    child.stdin!.end(userPrompt(this.bus, ticket, unseen, resuming, fresh));
     this.running.set(run.id, {
       info: { runId: run.id, ticketId: ticket.id, agent: agent.id, startedAt: run.startedAt },
       child,
@@ -404,11 +511,13 @@ export class Dispatcher {
     // Known from the first event, so a run cut before its result can still be resumed.
     let sessionId: string | null = null;
     let lastOutput = Date.now();
-    let settleTimer: NodeJS.Timeout | null = null;
-    /** Ended by us after its final result (see limits.resultGraceSeconds): it finished, it just didn't exit. */
-    let settled = false;
+    // When to end it once it has given its result (see Settle).
+    const settle = new Settle(limits, () => killTree(child));
     let stderr = '';
     let pending = '';
+    // How full its conversation is: what the last main-thread message took, or what a compaction left.
+    let lastContext: number | null = null;
+    let savedContext: number | null = null;
     const onLine = (line: string) => {
       if (!line.trim()) return;
       let event: any;
@@ -418,11 +527,17 @@ export class Dispatcher {
         return;
       }
       meter.feed(event);
-      if (event.type === 'result') {
-        out = event;
-        // Its work is done: if it doesn't exit on its own, it's waiting on something it left running.
-        if (!settleTimer) settleTimer = setTimeout(() => ((settled = true), killTree(child)), limits.resultGraceSeconds * 1000);
+      settle.feed(event);
+      const ctx = contextOf(event);
+      if (ctx.tokens != null) lastContext = ctx.tokens;
+      if (ctx.compacted) lastContext = ctx.compacted.after;
+      // Live for the card's bar, without writing on every message.
+      if (lastContext != null && (savedContext == null || Math.abs(lastContext - savedContext) >= 2000)) {
+        savedContext = lastContext;
+        this.bus.setTicketContext(ticket.id, lastContext);
       }
+      // The last result says how it went; an empty one (after waiting for something in the background) keeps the words of the one before.
+      if (event.type === 'result') out = !event.result && out?.result ? { ...event, result: out.result } : event;
       if (typeof event.session_id === 'string' && event.session_id !== sessionId) {
         sessionId = event.session_id;
         // Kept as soon as it is known: if Foreman restarts mid-run, the ticket resumes it.
@@ -455,7 +570,9 @@ export class Dispatcher {
       timeoutMinutes * 60_000,
     );
     const watchdog = setInterval(() => {
-      if (Date.now() - lastOutput > stallMinutes * 60_000) kill(`La ejecución llevaba ${stallMinutes} min sin dar señales.`);
+      // Waiting for a deploy or a build it launched in the background isn't being stuck (settle has its own limit).
+      if (settle.waitingOnBackground) lastOutput = Date.now();
+      else if (Date.now() - lastOutput > stallMinutes * 60_000) kill(`La ejecución llevaba ${stallMinutes} min sin dar señales.`);
     }, Math.min(15_000, stallMinutes * 30_000));
 
     let finished = false;
@@ -464,14 +581,14 @@ export class Dispatcher {
       finished = true;
       clearTimeout(timeout);
       clearInterval(watchdog);
-      if (settleTimer) clearTimeout(settleTimer);
+      settle.clear();
       // Whatever it left in the background goes with it.
-      if (settled) killTree(child, 'SIGKILL');
+      if (settle.settled) killTree(child, 'SIGKILL');
       log.end();
       this.running.delete(run.id);
       onLine(pending);
       this.bus.recordUsage({ source: 'ticket', agent: agent.id, ticketId: ticket.id, ref: String(run.id) }, meter);
-      const ok = !cut && (code === 0 || settled) && out && !out.is_error;
+      const ok = !cut && (code === 0 || settle.settled) && out && !out.is_error;
       const error = cut ?? spawnError?.message ?? (ok ? null : runError(out?.result || stderr.trim().slice(-2000) || `código de salida ${code}`));
       // A resumed session that fails may be gone; the next run starts fresh with the whole ticket.
       // A cut one is fine: the transcript is saved as it goes, so the retry carries on from there.
@@ -481,10 +598,12 @@ export class Dispatcher {
         status: cancelled ? 'cancelled' : cut ? 'timeout' : ok ? 'ok' : 'error',
         costUsd: out?.total_cost_usd ?? null,
         sessionId: keepSession ? (sessionId ?? ticket.sessionId) : null,
-        result: typeof out?.result === 'string' ? out.result.slice(0, 4000) : null,
+        result: typeof out?.result === 'string' ? (out.result + (settle.gaveUpOnBackground ? `\n\n${gaveUpNote(limits.backgroundWaitMinutes)}` : '')).slice(0, 4000) : null,
         error,
         digest,
       });
+      // Kept with its session: a forgotten session starts with an empty context, and a reassigned ticket isn't this conversation any more.
+      if (keepSession && lastContext != null && this.bus.ticket(ticket.id).owner === agent.id) this.bus.setTicketContext(ticket.id, lastContext);
       this.onChange();
       this.tick();
     };
@@ -500,10 +619,20 @@ function when(iso: string): string {
   return d.toDateString() === new Date().toDateString() ? `las ${time}` : `el ${d.toLocaleDateString('es-ES', { weekday: 'long' })} a las ${time}`;
 }
 
-/** Environment for every `claude` the bus starts. */
-export function runEnv(config: Config): Record<string, string> {
-  const pct = config.limits.compactAtPercent;
-  return pct ? { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: String(pct) } : {};
+/**
+ * Environment for every `claude` the bus starts: it compacts against contextTokens, at
+ * compactAtTokens (unless `compact` is false: a conversation that only compacts by hand), and
+ * cuts long Bash outputs.
+ */
+export function runEnv(config: Config, opts: { compact?: boolean } = {}): Record<string, string> {
+  const { contextTokens, compactAtTokens, bashOutputChars } = config.limits;
+  const env: Record<string, string> = {};
+  if (opts.compact !== false && compactAtTokens) {
+    env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(contextTokens);
+    env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(Math.min(100, Math.max(1, Math.round((compactAtTokens / contextTokens) * 100))));
+  }
+  if (bashOutputChars) env.BASH_MAX_OUTPUT_LENGTH = String(bashOutputChars);
+  return env;
 }
 
 /**

@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fromEnv, loadConfig, type Config } from './config.ts';
 
 /** A project the panel can switch to: its own foreman.json, bus, agents and repo. */
@@ -67,6 +67,32 @@ export function removeProject(id: string, path = registryPath()): boolean {
   if (rest.length === entries.length) return false;
   writeRegistry(rest, path);
   return true;
+}
+
+/**
+ * Deletes what Foreman keeps for a project, never its code: its data folder (`.foreman/` or the
+ * old `.agent-bus/`, inside the project: tickets, conversations, logs, attachments) or, when the
+ * database lives anywhere else, only the database files; its foreman.json; and its secrets
+ * folder (`secrets`, given by the caller). Returns what it deleted.
+ */
+export function purgeProjectData(config: Config, configPath: string, secrets: string): string[] {
+  const gone: string[] = [];
+  const drop = (path: string) => {
+    if (!existsSync(path)) return;
+    rmSync(path, { recursive: true, force: true });
+    gone.push(path);
+  };
+  const root = resolve(config.root);
+  const data = dirname(resolve(config.db));
+  const inside = (path: string) => {
+    const rel = relative(root, path);
+    return !!rel && !rel.startsWith('..') && !isAbsolute(rel);
+  };
+  if (['.foreman', '.agent-bus'].includes(basename(data)) && inside(data)) drop(data);
+  else for (const suffix of ['', '-wal', '-shm']) drop(`${resolve(config.db)}${suffix}`);
+  drop(resolve(configPath));
+  drop(secrets);
+  return gone;
 }
 
 /**

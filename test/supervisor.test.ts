@@ -126,3 +126,31 @@ test('supervisor: lo que dice Haiku se lee con cuidado', () => {
   assert.equal(parseVerdict('{"continue": true, "reply": ""}', null), null);
   assert.equal(parseVerdict('no sé', null), null);
 });
+
+test('supervisor: despierta una conversación del Chat cuyos tickets se cerraron todos sin despertarla', () => {
+  const { bus, make, set, old } = setup();
+  bus.config.planners = ['a'];
+  const conv = bus.startChat({ agent: 'a', body: 'Haz dos cosas' });
+  bus.markChatSeen(conv.id, bus.chat(conv.id)[0].id);
+  bus.addChat({ conversationId: conv.id, author: 'a', body: 'Abiertos dos tickets' });
+  bus.db.prepare("UPDATE chat SET created_at = ? WHERE author = 'a'").run(old);
+  const one = make('Uno', 'b');
+  const two = make('Dos', 'b');
+  for (const t of [one, two]) set(t.id, { chat_conversation_id: conv.id });
+  // Both closed and only notes came (as before Foreman woke it on the last one), a while ago.
+  const later = new Date(Date.now() - 30 * 60_000).toISOString();
+  for (const t of [one, two]) set(t.id, { status: 'done', outcome: 'done', updated_at: later });
+  bus.db.prepare("INSERT INTO chat (agent, conversation_id, author, via, body, created_at) VALUES ('a', ?, 'foreman', 'note', 'Dos: terminado', ?)").run(conv.id, later);
+  assert.deepEqual(bus.chatPending('a'), []);
+  const done = bus.supervisorTidy(new Set());
+  assert.deepEqual(done.map((a) => a.kind), ['chat']);
+  assert.equal(bus.chat(conv.id).at(-1)!.via, 'closed');
+  assert.deepEqual(bus.chatPending('a'), [conv.id], 'lo despierta');
+  assert.equal(bus.supervisorTidy(new Set()).length, 0, 'una sola vez');
+  // A conversation with a ticket still open, or one already answered after the close, isn't touched.
+  const busy = bus.startChat({ agent: 'a', body: 'Otra' });
+  const open = make('Abierto', 'b');
+  set(open.id, { chat_conversation_id: busy.id, updated_at: old });
+  bus.db.prepare("INSERT INTO chat (agent, conversation_id, author, via, body, created_at) VALUES ('a', ?, 'foreman', 'note', 'x', ?)").run(busy.id, later);
+  assert.equal(bus.supervisorTidy(new Set()).filter((a) => a.kind === 'chat').length, 0);
+});

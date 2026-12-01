@@ -72,7 +72,6 @@ test('tareas: una bloqueante para el ticket, no lo devuelve a la persona, y «He
   assert.equal(bus.task(task.id).asking, false);
   assert.deepEqual(bus.taskMessages(task.id).map((m) => [m.author, m.kind]), [['human', 'question'], ['dev', 'answer']]);
 
-  assert.throws(() => bus.resolveTask({ taskId: task.id, outcome: 'done' }), /pide que devuelvas algo: pega la última línea/);
   bus.resolveTask({ taskId: task.id, outcome: 'done', body: 'Success! Logged in as yo@empresa.com' });
   w = bus.ticket(t.id);
   assert.deepEqual([w.awaiting, w.wake], [null, true]);
@@ -375,4 +374,14 @@ test('revisión: un ticket cerrado se le pasa al Chat, y queda constancia en él
   bus.noteReview(t.id, c.id, 'Mira si el buscador sigue fallando con acentos');
   assert.match(bus.messages(t.id).at(-1)!.body, new RegExp(`\\(#/chat/c/${c.id}\\)[\\s\\S]*acentos`));
   assert.equal(bus.ticket(t.id).status, 'done', 'no se reabre: decide el Chat');
+});
+
+test('tareas: «Hecho» sin escribir nada vale aunque pidiera algo de vuelta, y el agente lo sabe', () => {
+  const bus = setup();
+  const { t, run } = working(bus);
+  const task = bus.createTask({ agent: 'dev', ticketId: t.id, ...LOGIN, giveBack: 'pega la última línea de la salida' });
+  bus.finishRun(run.id, { status: 'ok', result: 'Espero a la persona' });
+  bus.resolveTask({ taskId: task.id, outcome: 'done' });
+  assert.equal(bus.task(task.id).status, 'done');
+  assert.match(bus.messages(t.id).at(-1)!.body, /hecha\.\n\nHecha, sin nada más que devolver \(pedías: pega la última línea de la salida\)/);
 });

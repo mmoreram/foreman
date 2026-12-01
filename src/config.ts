@@ -36,6 +36,12 @@ export type AgentConfig = {
   machine?: string;
   /** Gives it Foreman's browser (the browse tool, browser.ts): a headless Chrome to try the web like a person. */
   browser?: boolean;
+  /**
+   * It may work on several tickets of its own at the same time, each in its own run (off by
+   * default). For agents whose tickets don't step on each other, like researching items of a list.
+   * The panel's choice wins (Bus.agentParallel); the project's «tareas a la vez» caps the total.
+   */
+  parallel?: boolean;
   /** Gives it the local network, read only (lan.ts): ping, finding devices, ports, names. */
   lan?: boolean;
   /** Set when it was added from Foreman's catalog (catalog.ts): the role it came from. */
@@ -76,6 +82,13 @@ export type Limits = {
    */
   resultGraceSeconds: number;
   /**
+   * Minutes a run that gave its result may wait for the commands it launched with
+   * run_in_background (a deploy, a build): when one ends, Claude Code starts another turn with it,
+   * as in the terminal. Past it, the run is ended with what is still running. The run's own
+   * timeout still applies.
+   */
+  backgroundWaitMinutes: number;
+  /**
    * Times one ticket can ask to be woken later (check_back) to look at something running outside
    * its run, such as a long import. Those wakes don't count for maxRunsPerTicket; past this, the
    * ticket goes to the person.
@@ -87,10 +100,24 @@ export type Limits = {
    */
   maxTimeoutRetries: number;
   /**
-   * Context use (%) at which a run compacts its conversation, via CLAUDE_AUTOCOMPACT_PCT_OVERRIDE.
-   * Long tickets resume the same session, so this keeps them from filling the window. Null: Claude Code's default.
+   * The most context a conversation (a ticket, the Chat, an advisor) is meant to hold, in tokens:
+   * the window Claude Code compacts against (CLAUDE_CODE_AUTO_COMPACT_WINDOW), whatever the model's
+   * own window is, and the 100 % of the panel's context bars.
    */
-  compactAtPercent: number | null;
+  contextTokens: number;
+  /**
+   * Tokens at which a conversation compacts by itself: Claude Code does it mid-run (as a % of
+   * contextTokens, via CLAUDE_AUTOCOMPACT_PCT_OVERRIDE), and Foreman after a Chat or advisor answer
+   * that ends above it. Null: Claude Code's default. (An old compactAtPercent is read as a % of contextTokens.)
+   */
+  compactAtTokens: number | null;
+  /**
+   * Tokens at which a ticket stops resuming its session: the next run starts with a clean context,
+   * the whole ticket and what its earlier runs said. Null: it always resumes.
+   */
+  freshAtTokens: number | null;
+  /** Characters of a Bash output an agent sees (BASH_MAX_OUTPUT_LENGTH); past them it goes to a file. Null: Claude Code's default. */
+  bashOutputChars: number | null;
   /**
    * Plan usage (%) of the 5-hour or the weekly window at which no new runs start, until that
    * window resets. Runs already going finish. Null: never.
@@ -208,9 +235,13 @@ const DEFAULT_LIMITS: Limits = {
   runTimeoutMinutes: 30,
   stallMinutes: 10,
   resultGraceSeconds: 20,
+  backgroundWaitMinutes: 25,
   maxCheckBacks: 30,
   maxTimeoutRetries: 2,
-  compactAtPercent: 50,
+  contextTokens: 200_000,
+  compactAtTokens: 150_000,
+  freshAtTokens: 120_000,
+  bashOutputChars: 15_000,
   pauseAtQuotaPercent: 90,
   deployTimeoutMinutes: 60,
   maxSchedules: 20,
@@ -218,6 +249,11 @@ const DEFAULT_LIMITS: Limits = {
   scheduleCatchUpHours: 12,
   maxImagesPerMessage: 10,
 };
+
+/** Where a conversation compacts by itself, as a % of contextTokens (the panel's context bars), or null. */
+export function compactAtPercent(limits: Limits): number | null {
+  return limits.compactAtTokens ? Math.min(100, Math.round((limits.compactAtTokens / limits.contextTokens) * 100)) : null;
+}
 
 /** The most images an agent can attach to one message: an Instagram carousel. */
 export const MAX_AGENT_IMAGES = 20;
@@ -282,7 +318,11 @@ export function configFrom(raw: any, file: string): Config {
   }
   const specs = raw.specs === undefined ? (existsSync(resolve(root, 'docs')) ? ['docs'] : []) : [raw.specs].flat();
   if (!specs.every((d: unknown) => typeof d === 'string' && d.trim())) throw new Error('specs: pon una carpeta o una lista de carpetas');
-  const limits: Limits = { ...DEFAULT_LIMITS, ...raw.limits };
+  const { compactAtPercent, ...rawLimits } = raw.limits ?? {};
+  const limits: Limits = { ...DEFAULT_LIMITS, ...rawLimits };
+  // Before compactAtTokens: a % of the window, now of contextTokens.
+  if (compactAtPercent !== undefined && rawLimits.compactAtTokens === undefined)
+    limits.compactAtTokens = compactAtPercent == null ? null : Math.round((limits.contextTokens * compactAtPercent) / 100);
   limits.maxImagesPerMessage = Math.min(MAX_AGENT_IMAGES, Math.max(1, Math.floor(limits.maxImagesPerMessage)));
   return {
     name: raw.name ?? basename(root),

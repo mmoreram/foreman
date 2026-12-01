@@ -71,7 +71,8 @@ import { Gallery } from './gallery.tsx';
 import { BarButtons } from './buttons.tsx';
 import { SideArtifacts } from './artifacts.tsx';
 import { BarLinks } from './links.tsx';
-import { InstagramReview } from './plugins.tsx';
+import { BarWidgets } from './widgets.tsx';
+import { InstagramReview, VideoReview } from './plugins.tsx';
 import { MachinesDrawer, ScreenIcon } from './machines.tsx';
 import { ActionsButton, openActions } from './actions.tsx';
 import { AlertList, ConversationsView, DigestLine, ExplainBox, TicketTree, WhyLine, whyStopped } from './insights.tsx';
@@ -91,7 +92,7 @@ function useTicker(ms = 5000) {
 const DOC_VIEWS: View[] = ['specs', 'tasks', 'reports', 'ghosts'];
 
 /** `doc` is the spec open in the Specs tab, by its path from the project root. */
-type Route = { view: View; ticket: number | null; doc: string | null; advisor?: string | null; conversation?: number | null; machine?: string | null; section?: string | null; instagram?: number | null };
+type Route = { view: View; ticket: number | null; doc: string | null; advisor?: string | null; conversation?: number | null; machine?: string | null; section?: string | null; instagram?: number | null; video?: { plugin: string; id: number } | null };
 
 /** The view under the settings window: the last one open before it (the board if it opened first). */
 let behindSettings = '#/board';
@@ -105,6 +106,9 @@ function parseRoute(hash: string): Route {
   // An Instagram post to look at (plugins.tsx): over the view that was open, as settings are.
   const ig = hash.match(/^#\/instagram\/(\d+)/);
   if (ig) return { ...parseRoute(behindInstagram), instagram: Number(ig[1]) };
+  // A video for TikTok, YouTube or X, the same way.
+  const tt = hash.match(/^#\/(tiktok|youtube|x)\/(\d+)/);
+  if (tt) return { ...parseRoute(behindInstagram), video: { plugin: tt[1], id: Number(tt[2]) } };
   // An advisor: #/advisor/<id> opens its latest conversation, /c/<n> one of them, /nueva a new one (0);
   // /d/<path> one of its documents beside it.
   // The machines' drawer opens over any view: /m/<id> at the end.
@@ -123,8 +127,9 @@ function parseRoute(hash: string): Route {
 
 function useRoute(): [Route, (next: Partial<Route>) => void] {
   const read = (): Route => {
-    if (!location.hash.startsWith('#/settings') && !location.hash.startsWith('#/instagram/')) behindSettings = location.hash || '#/board';
-    if (!location.hash.startsWith('#/instagram/')) behindInstagram = location.hash || '#/board';
+    const post = /^#\/(instagram|tiktok|youtube|x)\/\d/.test(location.hash);
+    if (!location.hash.startsWith('#/settings') && !post) behindSettings = location.hash || '#/board';
+    if (!post) behindInstagram = location.hash || '#/board';
     return parseRoute(location.hash);
   };
   const [route, setRoute] = useState(read);
@@ -234,7 +239,7 @@ function Notices(props: { state: State }) {
           </span>
           <span class="notice-actions">
             {n.actions.map((a) => (
-              <button key={a.label} class={a.primary ? 'primary' : a.href ? 'link' : ''} disabled={busy === `${n.id}:${a.label}`} onClick={() => run(n, a)}>
+              <button key={a.label} class={a.primary ? 'primary' : ''} disabled={busy === `${n.id}:${a.label}`} onClick={() => run(n, a)}>
                 {a.label}
               </button>
             ))}
@@ -364,7 +369,7 @@ function navCount(v: View, state: State, waiting: number): Pick<NavItem, 'n' | '
   // Everything scheduled: active schedules and the posts a plugin will publish.
   if (v === 'autopilot' && state.autopilot.active + (state.autopilot.publications ?? 0) > 0) {
     const pubs = state.autopilot.publications ?? 0;
-    return { n: state.autopilot.active + pubs, title: `${state.autopilot.active} ${state.autopilot.active === 1 ? 'programación activa' : 'programaciones activas'}${pubs ? ` y ${pubs} ${pubs === 1 ? 'publicación' : 'publicaciones'} de Instagram` : ''}` };
+    return { n: state.autopilot.active + pubs, title: `${state.autopilot.active} ${state.autopilot.active === 1 ? 'programación activa' : 'programaciones activas'}${pubs ? ` y ${pubs} ${pubs === 1 ? 'publicación' : 'publicaciones'}` : ''}` };
   }
   if (v === 'loop' && state.loop?.status === 'active') return { n: '●', tone: 'on', title: 'En marcha' };
   if (v === 'loop' && state.loop?.status === 'paused') return { n: 'pausa', tone: 'wait' };
@@ -457,16 +462,16 @@ function UnblockerSetting(props: { state: State }) {
       <dd>
         <div class="segmented" role="radiogroup" aria-label="Qué hace el planificador con los tickets parados">
           <button role="radio" aria-checked={who === 'human'} class={who === 'human' ? 'on' : ''} onClick={() => pick('human')}>
-            Te los explica {planner.name}
+            Te los explica
           </button>
           <button role="radio" aria-checked={who === 'planner'} class={who === 'planner' ? 'on' : ''} onClick={() => pick('planner')}>
-            {planner.name} decide lo que pueda
+            Decide lo que pueda
           </button>
         </div>
         <p class="meta">
           {who === 'planner'
-            ? `Las preguntas de los agentes y los tickets que fallan o se paran le llegan antes a ${planner.name}: responde lo que puede decidir con el código, las specs y lo que ya dijiste. Lo que solo puedes decidir o hacer tú, o lo irreversible o hacia fuera (desplegar, publicar, borrar, escribir a alguien, gastar), te llega con sus instrucciones arriba del todo. Tras tres respuestas suyas seguidas en un ticket, la siguiente es tuya.`
-            : `Las preguntas de los agentes y los tickets que fallan o se paran te esperan a ti, pero antes ${planner.name} te escribe unas instrucciones: qué necesita de ti, para qué y cómo. Las ves arriba del todo, en rosa.`}{' '}
+            ? `${planner.name} decide lo que pueda. Las preguntas de los agentes y los tickets que fallan o se paran le llegan antes a ${planner.name}: responde lo que puede decidir con el código, las specs y lo que ya dijiste. Lo que solo puedes decidir o hacer tú, o lo irreversible o hacia fuera (desplegar, publicar, borrar, escribir a alguien, gastar), te llega con sus instrucciones arriba del todo. Tras tres respuestas suyas seguidas en un ticket, la siguiente es tuya.`
+            : `${planner.name} te los explica. Las preguntas de los agentes y los tickets que fallan o se paran te esperan a ti, pero antes ${planner.name} te escribe unas instrucciones: qué necesita de ti, para qué y cómo. Las ves arriba del todo, en rosa.`}{' '}
           Sus propios tickets, los despliegues y los permisos de las máquinas te llegan directos.
         </p>
         {error && <p class="error">{error}</p>}
@@ -484,7 +489,7 @@ function SupervisorSetting(props: { state: State }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   if (!sup) return null;
-  const KIND: Record<string, string> = { release: 'Soltado', wake: 'Despertado', continue: 'Seguir', left: 'Es tuyo' };
+  const KIND: Record<string, string> = { release: 'Soltado', wake: 'Despertado', continue: 'Seguir', left: 'Es tuyo', chat: 'Chat' };
   const run = () => {
     setBusy(true);
     api('/api/supervisor/run', {}).then(
@@ -592,7 +597,7 @@ function App() {
   for (const a of state.advisors ?? []) PEOPLE.set(a.id, { name: a.name, color: a.color, lan: a.lan });
   const waiting = state.tickets.filter((t) => t.status === 'waiting').length;
   const shown = (v: View) =>
-    (v !== 'deploy' || !!state.deploy.agent) && (v !== 'autopilot' || state.autopilot.enabled || !!state.plugins?.instagram) && (v !== 'loop' || !!state.loop?.agent) && (v !== 'specs' || !!state.specs?.folders.length);
+    (v !== 'deploy' || !!state.deploy.agent) && (v !== 'autopilot' || state.autopilot.enabled || !!state.plugins?.instagram || !!state.plugins?.tiktok || !!state.plugins?.youtube || !!state.plugins?.x) && (v !== 'loop' || !!state.loop?.agent) && (v !== 'specs' || !!state.specs?.folders.length);
   const navItem = ([v, label, icon]: [View, string, IconName]): NavItem => ({ href: `#/${v}`, label, icon, on: under.view === v, ...navCount(v, state, waiting) });
   const primary = PRIMARY_TABS.filter(([v]) => shown(v)).map(navItem);
   const secondary = MORE_TABS.filter(([v]) => shown(v)).map(navItem);
@@ -699,6 +704,9 @@ function App() {
           </span>
         )}
         <span class="hide-narrow">
+          <BarWidgets state={state} />
+        </span>
+        <span class="hide-narrow">
           <BarLinks state={state} />
         </span>
         <span class="hide-narrow">
@@ -793,6 +801,7 @@ function App() {
       {!route.ticket && route.machine != null && (
         <MachinesDrawer state={state} selected={route.machine || lastMachine.current || state.machines?.[0]?.id || ''} select={(machine) => go({ machine })} close={() => go({ machine: null })} />
       )}
+      {route.video && <VideoReview plugin={route.video.plugin} id={route.video.id} version={version} close={() => (location.hash = behindInstagram)} openTicket={(id) => (location.hash = '#/board/t/' + id)} />}
       {route.instagram != null && <InstagramReview id={route.instagram} version={version} close={() => (location.hash = behindInstagram)} openTicket={(id) => (location.hash = '#/board/t/' + id)} />}
       {route.ticket && (
         <TicketDetail
@@ -1238,6 +1247,35 @@ function ModelPicker(props: { agent: Agent }) {
   );
 }
 
+/** Whether the agent may work on several of its tickets at once. Applies at once: the dispatcher looks again. */
+function ParallelPicker(props: { agent: Agent; state: State }) {
+  const on = !!props.agent.parallel;
+  const total = props.state.limits.maxConcurrentRuns;
+  const [error, setError] = useState('');
+  const pick = (next: boolean) => next !== on && api('/api/parallel', { agent: props.agent.id, on: next }).then(() => setError(''), (e) => setError((e as Error).message));
+  if (props.agent.canParallel === false)
+    return <p class="meta">Va de uno en uno: {props.agent.machine ? 'es el operador de una máquina y tiene un solo terminal' : 'es el agente de deploy'}.</p>;
+  return (
+    <div class="decisions">
+      <div class="segmented" role="radiogroup" aria-label={`${props.agent.name} en paralelo`}>
+        <button role="radio" aria-checked={!on} class={!on ? 'on' : ''} onClick={() => pick(false)}>
+          De uno en uno
+        </button>
+        <button role="radio" aria-checked={on} class={on ? 'on' : ''} onClick={() => pick(true)}>
+          En paralelo
+        </button>
+      </div>
+      <p class="meta">
+        {on
+          ? `Trabaja en varios tickets suyos a la vez, cada uno en su ejecución y en el mismo repositorio, hasta las tareas a la vez del proyecto. Para tareas que no se pisan, como investigar cada punto de una lista.`
+          : 'Trabaja en un ticket suyo cada vez; los demás esperan su turno.'}
+        {on && total === 1 && ' Ojo: el proyecto tiene 1 tarea a la vez en total; súbelo en la barra de arriba para que se note.'}
+      </p>
+      {error && <p class="error">{error}</p>}
+    </div>
+  );
+}
+
 type AgentForm = { id: string; name: string; description: string; prompt: string; color: string | null; owns: string[]; canMessage: string[]; cwd: string | null; browser?: boolean; lan?: boolean; catalog?: string | null };
 const AGENT_COLORS = ['#2f5f8a', '#8a5a2b', '#5b6b2f', '#7b3f8c', '#a23b3b', '#3d7a73', '#b0731a', '#4a4f9e', '#8c2f5e', '#2f7a45'];
 
@@ -1305,6 +1343,8 @@ function AgentSettings(props: { state: State; id: string | null; close: () => vo
           <ModelPicker agent={agent} />
           <h3>Cómo decide</h3>
           <DecisionPicker agent={agent} />
+          <h3>En paralelo</h3>
+          <ParallelPicker agent={agent} state={props.state} />
           <p class="meta">El modelo y cómo decide se aplican al momento, desde su próxima ejecución.</p>
         </section>
       )}
@@ -1404,7 +1444,7 @@ function AgentsView(props: { state: State; selected: number | null; open: (id: n
       {catalog && <CatalogPanel close={() => setCatalog(false)} added={(id) => (setCatalog(false), setSettings(id))} />}
       {state.agents.map((a) => {
         const stats = state.agentStats.find((s) => s.id === a.id);
-        const run = state.running.find((r) => r.agent === a.id);
+        const runs = state.running.filter((r) => r.agent === a.id);
         const mine = state.tickets
           .filter((t) => t.owner === a.id && t.status !== 'done')
           .sort((x, y) => STATUS_ORDER[x.status] - STATUS_ORDER[y.status] || y.updatedAt.localeCompare(x.updatedAt));
@@ -1417,13 +1457,16 @@ function AgentsView(props: { state: State; selected: number | null; open: (id: n
                   ⚙
                 </button>
               </h2>
-              {run ? (
-                <button class="badge running" onClick={() => props.open(run.ticketId)}>
-                  ● trabajando en <span class="ref">#{run.ticketId}</span> · {duration(run.startedAt, null)}
-                </button>
+              {runs.length ? (
+                runs.map((run) => (
+                  <button class="badge running" onClick={() => props.open(run.ticketId)} key={run.runId}>
+                    ● trabajando en <span class="ref">#{run.ticketId}</span> · {duration(run.startedAt, null)}
+                  </button>
+                ))
               ) : (
                 <span class="badge">en espera</span>
               )}
+              {a.parallel && <span class="badge" title="Puede trabajar en varios tickets suyos a la vez">en paralelo</span>}
               <p class="meta">{a.description}</p>
               {!!a.mcp?.length && (
                 <p class="meta agent-mcp" title="Servidores MCP que tiene además del de Foreman (mcpServers en foreman.json)">
@@ -1466,6 +1509,7 @@ function AgentsView(props: { state: State; selected: number | null; open: (id: n
                 showStatus
                 why={whyStopped(t, state)}
                 question={state.questions[t.id]}
+                limits={state.limits}
               />
             ))}
             {!mine.length && <p class="meta empty-col">Sin tickets abiertos.</p>}
@@ -1551,9 +1595,10 @@ function TicketDetail(props: {
     el.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  // The answer box: under what it needs from the person when it waits for her, at the end otherwise.
+  // The answer box: under what it needs from the person when it waits for her; otherwise on top of
+  // the history, next to what is newest.
   const compose = (
-    <div class={`compose ${question ? '' : 'sticky'}`} id="compose">
+    <div class="compose" id="compose">
       {askedForm && (
         <div class="form-box">
           <FormFields form={askedForm} values={formState.values} set={formState.set} disabled={busy} />
@@ -1647,11 +1692,11 @@ function TicketDetail(props: {
   // question, or else the question itself.
   const instructions = question ? messages.filter((m) => m.kind === 'instructions' && m.id > question.id).pop() ?? null : null;
   const need = instructions ?? question;
-  // One history, oldest first: messages and runs as they happened.
+  // One history, newest first: messages and runs as they happened, what is new always on top.
   const history = [
     ...messages.map((m) => ({ at: m.createdAt, key: `m${m.id}`, m, r: null as Run | null })),
     ...runs.map((r) => ({ at: r.startedAt, key: `r${r.id}`, m: null as Message | null, r })),
-  ].sort((a, b) => a.at.localeCompare(b.at) || a.key.localeCompare(b.key));
+  ].sort((a, b) => b.at.localeCompare(a.at) || b.key.localeCompare(a.key));
   const lastRun = runs.reduce<Run | null>((a, r) => (!a || r.startedAt > a.startedAt ? r : a), null);
 
   return (
@@ -1885,7 +1930,8 @@ function TicketDetail(props: {
       )}
 
       <h3>Historia</h3>
-      <p class="meta history-hint">De lo más antiguo a lo más reciente: mensajes y ejecuciones según pasaron.</p>
+      <p class="meta history-hint">Lo más reciente arriba: mensajes y ejecuciones según pasaron.</p>
+      {!need && compose}
       <ol class="thread">
         {history.map(({ key, m, r }) =>
           r ? (
@@ -1920,7 +1966,6 @@ function TicketDetail(props: {
         )}
         {!history.length && <li class="meta">Sin mensajes todavía.</li>}
       </ol>
-      {!need && compose}
     </aside>
   );
 }

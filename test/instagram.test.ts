@@ -7,7 +7,7 @@ import { after, before, test } from 'node:test';
 import { Bus } from '../src/bus.ts';
 import { configFrom, loadConfig } from '../src/config.ts';
 import { tools } from '../src/mcp.ts';
-import { igTesting, InstagramPublisher, jpegSize, readIgSecret, writeStorage } from '../src/instagram.ts';
+import { igTesting, InstagramPublisher, jpegSize, metaMessage, readIgSecret, writeStorage } from '../src/instagram.ts';
 import { setPlugin } from '../src/settings.ts';
 import { ticket } from './helpers.ts';
 
@@ -23,7 +23,7 @@ let server: Server;
 let base = '';
 const calls: Call[] = [];
 const stored = new Map<string, Buffer>();
-const fail = { publish: false, publishButOut: false, list: false, listOnceOut: 0 };
+const fail = { publish: false, publishButOut: false, list: false, listOnceOut: 0, blocked: false };
 /** What the fake account has published, and which containers went out. */
 const published: { id: string; caption: string; permalink: string; timestamp: string }[] = [];
 const outContainers = new Set<string>();
@@ -45,6 +45,8 @@ before(async () => {
       }
       const params = Object.fromEntries(req.method === 'POST' ? new URLSearchParams(body.toString()) : url.searchParams);
       calls.push({ method: req.method!, path: url.pathname, params });
+      // Meta blocking the account behind the app: every call, reads too.
+      if (fail.blocked) return json({ error: { message: 'API access blocked.', type: 'OAuthException', code: 200, error_subcode: 5258005 } }, 400);
       // «Facebook» (Unified Login): only its tokens, on its own host; then the same Instagram account endpoints.
       if (url.pathname.startsWith('/v27.0/')) {
         if (params.access_token !== 'unificado') return json({ error: { message: 'Invalid OAuth access token', code: 190 } }, 400);
@@ -115,7 +117,7 @@ test('instagram: la configuración del plugin, con sus valores por defecto y sus
   assert.deepEqual(configFrom(raw({ instagram: true }), file).plugins, { instagram: { agents: ['lead'] } });
   assert.deepEqual(configFrom(raw({ instagram: { agents: ['dev'] } }), file).plugins, { instagram: { agents: ['dev'] } });
   assert.deepEqual(configFrom(raw(undefined), file).plugins, {});
-  assert.throws(() => configFrom(raw({ tiktok: {} }), file), /no hay ningún plugin «tiktok»/);
+  assert.throws(() => configFrom(raw({ mastodon: {} }), file), /no hay ningún plugin «mastodon»/);
   assert.throws(() => configFrom(raw({ instagram: { agents: ['nadie'] } }), file), /no existe el agente «nadie»/);
 });
 
@@ -160,6 +162,11 @@ test('instagram: pedir, aprobar lo que se vio y publicar a su hora; lo que pasa 
   assert.throws(() => ig.image(pending.id, '../../bus.db'), /no válida/);
 
   ig.enabled = false;
+  // Foreman's copy changed after the request (agents can write by the database): not approved.
+  const copied = join(bus.config.db, '..', 'plugins', 'instagram', String(pending.id), '01.jpg');
+  writeFileSync(copied, Buffer.concat([original, Buffer.from('cambiado')]));
+  assert.throws(() => ig.approve(pending.id), /han cambiado desde que se pidió/);
+  writeFileSync(copied, original);
   ig.approve(pending.id);
   assert.match(bus.messages(t.id).at(-1)!.body, /ha aprobado «Tres paraules» \(petición 1, mis-posts\/2026-11-20-tres\)\. Foreman lo publica el 2026-11-20T20:00:00\+01:00/);
 
@@ -182,6 +189,10 @@ test('instagram: pedir, aprobar lo que se vio y publicar a su hora; lo que pasa 
 
   const stats = await tool(bus, 'director', 'instagram_stats', t.id)!.run!({ ref: 'mis-posts/2026-11-20-tres' });
   assert.match(stats, /1 «Tres paraules» \(mis-posts\/2026-11-20-tres\): like_count 50, comments_count 4, reach 900, saved 7/);
+  // Any post of the account by its address (a reel's too); another account's can't be read.
+  assert.match(await tool(bus, 'director', 'instagram_stats', t.id)!.run!({ url: 'https://www.instagram.com/reel/abc/?igsh=x' }), /de https:\/\/www\.instagram\.com\/p\/abc\/: like_count 50, comments_count 4, reach 900, saved 7/);
+  await assert.rejects(tool(bus, 'director', 'instagram_stats', t.id)!.run!({ url: 'https://www.instagram.com/p/otro/' }), /no está entre los últimos 100 de @rondalla\.app/);
+  await assert.rejects(tool(bus, 'director', 'instagram_stats', t.id)!.run!({ url: 'https://example.com/p/abc' }), /no es la dirección de un post de Instagram/);
   assert.match(await tool(bus, 'director', 'instagram_status')!.run!({}), /@rondalla\.app: 321 seguidores, 12 publicaciones/);
 });
 
@@ -333,4 +344,104 @@ test('instagram: nunca publica dos veces, aunque Meta responda con un error a lo
   assert.equal(count(), m);
   assert.equal(ig.approvals.get(id)!.status, 'failed');
   assert.match(String(ig.approvals.get(id)!.result!.error), /no he podido comprobar si ya estaba publicado, así que no lo publico.*espera una hora/);
+});
+
+test('instagram: un vídeo sale como reel, desde la copia, por el mismo almacenamiento', async () => {
+  const { dir, bus, ig } = setup();
+  const t = ticket(bus, { from: 'human', to: 'director' });
+  await ig.connect('bueno');
+  writeStorage({ uploadUrl: `${base}/up/`, expiresAt: '' });
+  mkdirSync(join(dir, 'videos'), { recursive: true });
+  const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 0x20]), Buffer.from('ftypisom'), Buffer.alloc(300, 7)]);
+  writeFileSync(join(dir, 'videos', 'reel.mp4'), mp4);
+  writeFileSync(join(dir, 'videos', 'peli.webm'), Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0]));
+  const submit = tool(bus, 'director', 'instagram_submit', t.id)!;
+  const check = tool(bus, 'director', 'instagram_check', t.id)!;
+  assert.match(check.call({ title: 'Reel', caption: 'Un reel #video', video: 'videos/reel.mp4' }), /Cumple el estándar: reel mp4/);
+  assert.match(check.call({ title: 'Reel', caption: 'x', video: 'videos/peli.webm' }), /no es un vídeo MP4 ni MOV/);
+  assert.match(check.call({ title: 'Reel', caption: 'x', video: 'videos/reel.mp4', images: images(dir, 'p') }), /o imágenes o «video»/);
+  writeFileSync(join(dir, 'videos', 'portada.jpg'), jpeg(1080, 1920));
+  writeFileSync(join(dir, 'videos', 'portada.png'), Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(40)]));
+  assert.match(check.call({ title: 'Reel', caption: 'x', video: 'videos/reel.mp4', cover: 'videos/portada.png' }), /la miniatura videos\/portada\.png tiene que ser un JPEG/);
+  assert.match(check.call({ title: 'Post', caption: 'x', images: images(dir, 'q'), cover: 'videos/portada.jpg' }), /«cover» solo vale para un reel/);
+  assert.match(submit.call({ title: 'Reel', caption: 'Un reel #video', video: 'videos/reel.mp4', cover: 'videos/portada.jpg' }), /petición 1/);
+  const seen = ig.detail(1);
+  assert.equal(seen.reel, true);
+  assert.equal(seen.video, 'reel.mp4');
+  assert.equal(seen.cover, 'cover.jpg');
+  assert.deepEqual(ig.image(1, 'cover.jpg'), jpeg(1080, 1920));
+  assert.deepEqual(readFileSync(ig.videoFile(1).path), mp4);
+  ig.approve(1);
+  await ig.tick();
+  const done = ig.approvals.get(1)!;
+  assert.equal(done.status, 'published', JSON.stringify(done.result));
+  const create = calls.filter((c) => c.params.media_type === 'REELS').at(-1)!;
+  assert.equal(create.params.caption, 'Un reel #video');
+  assert.equal(create.params.share_to_feed, 'true');
+  assert.match(create.params.video_url, /\/up\/[0-9a-f]+\/01\.mp4$/);
+  assert.match(create.params.cover_url, /\/up\/[0-9a-f]+\/02\.jpg$/, 'con su portada');
+  assert.equal(stored.size, 0, 'el vídeo se borra del almacenamiento después');
+});
+
+test('instagram: un post que falló se da por publicado o se cancela desde el panel', async () => {
+  const { dir, bus, ig } = setup();
+  writeStorage({ uploadUrl: `${base}/up/`, expiresAt: '' });
+  await ig.connect('bueno');
+  const t = ticket(bus, { from: 'human', to: 'director' });
+  const submit = tool(bus, 'director', 'instagram_submit', t.id)!;
+  submit.call(post(images(dir, 'p/uno', [jpeg()]), { ref: 'uno' }));
+  submit.call(post(images(dir, 'p/dos', [jpeg()]), { ref: 'dos' }));
+  const [one, two] = ig.summary().pending.map((a) => a.id).sort();
+  for (const id of [one, two]) ig.approvals.set(id, 'failed', { result: { error: 'Media not ready' } });
+  const a = ig.settle(one, 'published', 'https://www.instagram.com/p/abc/');
+  assert.deepEqual([a.status, a.result?.permalink], ['published', 'https://www.instagram.com/p/abc/']);
+  assert.match(bus.messages(t.id).at(-1)!.body, /ya está publicado: https:\/\/www\.instagram\.com\/p\/abc\//);
+  assert.equal(ig.settle(two, 'cancel').status, 'withdrawn');
+  assert.equal(ig.summary().failed.length, 0);
+  assert.throws(() => ig.settle(two, 'cancel'), /solo se cierra así/);
+});
+
+test('instagram: los errores de Meta, en castellano y con qué hacer', () => {
+  const blocked = metaMessage({ message: 'API access blocked.', code: 200, error_subcode: 5258005 });
+  assert.match(blocked, /Meta ha bloqueado el acceso[\s\S]*«Ya está desbloqueado»/);
+  assert.doesNotMatch(blocked, /\.\./);
+  assert.match(metaMessage({ message: 'Your account is restricted', code: 368 }), /Meta ha bloqueado temporalmente/);
+  assert.match(metaMessage({ message: 'Invalid OAuth access token', code: 190 }), /ya no vale[\s\S]*vuelve a conectar/i);
+  assert.match(metaMessage({ message: 'Application request limit reached', code: 4 }), /Meta limita las peticiones[\s\S]*espera una hora/);
+  assert.match(metaMessage({ message: 'Permissions error', code: 10 }), /falta un permiso/);
+  assert.equal(metaMessage({ message: 'Media not ready.', code: 9007 }), 'Instagram: Media not ready');
+});
+
+test('instagram: si Meta bloquea el acceso, se pone en pausa: no insiste, los posts esperan y vuelve con «Ya está desbloqueado»', async () => {
+  const { dir, bus, ig } = setup();
+  writeStorage({ uploadUrl: `${base}/up/`, expiresAt: '' });
+  await ig.connect('bueno');
+  const t = ticket(bus, { from: 'human', to: 'director' });
+  const imgs = images(dir, 'mis-posts/bloqueo');
+  tool(bus, 'director', 'instagram_submit', t.id)!.call(post(imgs, { title: 'Bloqueo', caption: 'Un post que espera al desbloqueo', slot: '2026-12-01T20:00:00+01:00' }));
+  const id = ig.summary().pending[0].id;
+  ig.approve(id);
+  fail.blocked = true;
+  try {
+    await ig.tick(Date.parse('2026-12-01T19:01:00Z'));
+    assert.equal(ig.approvals.get(id)!.status, 'approved', 'espera; no cuenta como fallo');
+    const paused = readIgSecret(bus.config)!.paused!;
+    assert.match(paused.reason, /Meta ha bloqueado el acceso/);
+    assert.match(String(ig.view().connection!.paused?.reason), /Meta ha bloqueado el acceso/);
+    assert.equal(bus.messages(t.id).some((m) => /no se ha podido publicar/.test(m.body)), false, 'ni le dice al agente que falló');
+    const before = calls.length;
+    await ig.tick(Date.parse('2026-12-01T19:30:00Z'));
+    await assert.rejects(tool(bus, 'director', 'instagram_status')!.run!({}), /en pausa[\s\S]*Meta ha bloqueado el acceso/);
+    await assert.rejects(tool(bus, 'director', 'instagram_stats', t.id)!.run!({}), /en pausa/);
+    assert.equal(calls.length, before, 'en pausa no llama a Meta');
+    await assert.rejects(ig.resume(), /sigue bloqueado/);
+    assert.equal(calls.length, before + 1, '«Ya está desbloqueado» hace una sola lectura');
+    assert.ok(readIgSecret(bus.config)!.paused, 'y sigue en pausa');
+  } finally {
+    fail.blocked = false;
+  }
+  await ig.resume();
+  assert.equal(readIgSecret(bus.config)!.paused ?? null, null);
+  await ig.tick(Date.parse('2026-12-01T19:31:00Z'));
+  assert.equal(ig.approvals.get(id)!.status, 'published', 'desbloqueado, sale');
 });

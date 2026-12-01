@@ -5,8 +5,9 @@ import { ago, api, BASE, Chip, PEOPLE, STATUS_LABEL, url, type CalendarOccurrenc
 
 /** A post's state, in Programados. */
 const PUB_STATUS: Record<Publication['status'], string> = { pending: 'Espera tu aprobación', approved: 'Aprobada', publishing: 'Publicándose', published: 'Publicada', failed: 'Falló' };
-const openPost = (id: number) => (location.hash = `#/instagram/${id}`);
+const openPost = (p: Pick<Publication, 'id' | 'plugin'>) => (location.hash = `#/${p.plugin}/${p.id}`);
 const pubThumb = (p: Publication) => url(`/api/instagram/${p.id}/images/01.jpg`);
+const PLUGIN_NAME: Record<Publication['plugin'], string> = { instagram: 'Instagram', tiktok: 'TikTok', youtube: 'YouTube', x: 'X' };
 
 const STATUS: Record<Schedule['status'], string> = { active: 'Activa', paused: 'En pausa', finished: 'Terminada', deleted: 'Borrada' };
 const OUTCOME: Record<ScheduleRun['outcome'], string> = {
@@ -95,7 +96,9 @@ export function AutopilotView(props: { state: State; version: number; open: (id:
         Lo que pasa solo, a su hora ({data.timezone}). Las <strong>programaciones</strong> son tickets que Foreman abre: se crean y se cambian hablando con{' '}
         {planners || 'un planificador'} en el Chat, y aquí puedes pausarlas, lanzarlas ya o borrarlas. Con el proyecto en pausa no se abre nada, y lo que se
         pierda con Foreman parado se abre una vez al volver si han pasado menos de {props.state.limits.scheduleCatchUpHours ?? 12} h.
-        {pubs.length > 0 || props.state.plugins?.instagram ? ' Las publicaciones de Instagram las publica Foreman a su hora, una vez que las apruebas: pulsa una para verla.' : ''}
+        {pubs.length > 0 || props.state.plugins?.instagram || props.state.plugins?.tiktok || props.state.plugins?.youtube || props.state.plugins?.x
+          ? ' Las publicaciones (Instagram, TikTok) las publica Foreman a su hora, una vez que las apruebas; las de TikTok, a una hora al azar dentro de su franja. Pulsa una para verla.'
+          : ''}
       </p>
       <div class="segmented" role="group" aria-label="Vista">
         <button aria-pressed={prefs.view === 'list'} onClick={() => setPrefs({ view: 'list' })}>
@@ -108,7 +111,7 @@ export function AutopilotView(props: { state: State; version: number; open: (id:
       {error && <p class="error">{error}</p>}
       {!data.schedules.length && !pubs.length && <p class="empty">No hay nada programado. Pídele una programación en el Chat: «cada lunes a las 9:00, planifica la semana».</p>}
       {prefs.view === 'calendar' ? (
-        (data.schedules.length > 0 || pubs.length > 0 || !!props.state.plugins?.instagram) && (
+        (data.schedules.length > 0 || pubs.length > 0 || !!props.state.plugins?.instagram || !!props.state.plugins?.tiktok || !!props.state.plugins?.youtube || !!props.state.plugins?.x) && (
           <CalendarView
             schedules={data.schedules}
             timezone={data.timezone}
@@ -123,25 +126,30 @@ export function AutopilotView(props: { state: State; version: number; open: (id:
         <>
         {pubs.length > 0 && (
           <section class="pubs">
-            <h3>Publicaciones de Instagram</h3>
+            <h3>Publicaciones</h3>
             <ol class="schedules">
               {pubs.map((p) => (
                 <li class={`schedule pub ${p.status}`} key={`p${p.id}`}>
                   <div class="schedule-main">
                     <span class={`badge pub-${p.status}`}>{PUB_STATUS[p.status]}</span>
+                    <span class="pub-plugin">{PLUGIN_NAME[p.plugin]}</span>
                     {p.agent && <Chip id={p.agent} />}
-                    <button class="link schedule-title" onClick={() => openPost(p.id)}>
+                    <button class="link schedule-title" onClick={() => openPost(p)}>
                       <strong>{p.title}</strong>
                     </button>
                     {p.images > 0 && (
-                      <button class="schedule-thumb" onClick={() => openPost(p.id)} title="Ver el post">
+                      <button class="schedule-thumb" onClick={() => openPost(p)} title="Ver el post">
                         <img src={pubThumb(p)} alt="" loading="lazy" />
                         {p.images > 1 && <span class="gallery-n">{p.images}</span>}
                       </button>
                     )}
                   </div>
                   <div class="meta schedule-when">
-                    {p.status === 'pending' ? `Saldría el ${local(p.at, data.timezone)}, si lo apruebas` : `Sale el ${local(p.at, data.timezone)} (${until(p.at)})`}
+                    {p.status === 'pending'
+                      ? p.plugin !== 'instagram'
+                        ? `Saldría el ${new Date(p.at).toLocaleDateString('es-ES', { timeZone: data.timezone, weekday: 'short', day: 'numeric', month: 'short' }).replace(/\./g, '')}, a una hora al azar de su franja, si lo apruebas`
+                        : `Saldría el ${local(p.at, data.timezone)}, si lo apruebas`
+                      : `Sale el ${local(p.at, data.timezone)} (${until(p.at)})`}
                   </div>
                 </li>
               ))}
@@ -465,15 +473,15 @@ function CalendarView(props: {
   );
 }
 
-/** An Instagram post in the calendar: opens to look at it (and approve it, if it waits). */
+/** A post (Instagram, TikTok) in the calendar: opens to look at it (and approve it, if it waits). */
 function PubOccurrence(props: { p: Publication; compact: boolean }) {
   const { p } = props;
   return (
-    <div class={`occ occ-pub pub-${p.status}`} title={`Instagram · ${p.title} · ${PUB_STATUS[p.status]}`}>
-      <button class="occ-open" onClick={() => openPost(p.id)}>
+    <div class={`occ occ-pub pub-${p.status}`} title={`${PLUGIN_NAME[p.plugin]} · ${p.title} · ${PUB_STATUS[p.status]}`}>
+      <button class="occ-open" onClick={() => openPost(p)}>
         {p.images > 0 && p.status !== 'published' && <img class="occ-thumb" src={pubThumb(p)} alt="" loading="lazy" />}
         <span class="occ-text">
-          <span class="occ-time">{p.time}</span> <span class="occ-ig">Instagram</span>
+          <span class="occ-time">{p.time}</span> <span class="occ-ig">{PLUGIN_NAME[p.plugin]}</span>
           <span class="occ-title">{p.title}</span>
           {!props.compact && <span class="occ-meta">{PUB_STATUS[p.status]}</span>}
         </span>
