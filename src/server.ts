@@ -86,6 +86,9 @@ const fromPanel = (req: IncomingMessage) => req.headers['x-foreman'] === '1' || 
  */
 export const fromBrowser = (req: IncomingMessage) => fromPanel(req) && req.headers['sec-fetch-site'] === 'same-origin' && ['cors', 'same-origin'].includes(String(req.headers['sec-fetch-mode'] ?? ''));
 
+/** Approving (or retrying) something that goes out to a platform: only the person, from the panel. */
+const PUBLISH_BY_PERSON = 'solo la persona aprueba lo que se publica, desde el panel en su navegador';
+
 /** A server from the panel's form: a command with its arguments and env, or a URL. */
 function formServer(v: any): McpServer {
   const str = (x: unknown) => (typeof x === 'string' ? x.trim() : '');
@@ -1451,6 +1454,7 @@ function openProject(
       }
       const vg = path.match(/^\/api\/videos\/([a-z0-9]+)\/(approve|reject)$/);
       if (vg) {
+        if (vg[2] === 'approve' && !fromBrowser(req)) return send(403, { error: PUBLISH_BY_PERSON });
         decideGroup(vg[1], vg[2] === 'approve', text(body.reason));
         return send(200, groupView(bus, vg[1]));
       }
@@ -1468,9 +1472,9 @@ function openProject(
         const v = video(tta[1]);
         const id = Number(tta[2]);
         // One she was asked to let go out now: approving it is granting that permission.
+        if ((tta[3] === 'approve' || tta[3] === 'retry') && !fromBrowser(req)) return send(403, { error: PUBLISH_BY_PERSON });
         const open = tta[3] === 'approve' ? v.openPermission(v.get(id)) : null;
         if (open != null) {
-          if (!fromBrowser(req)) return send(403, { error: 'un permiso solo lo concede la persona, desde el panel en su navegador' });
           permissions.decide(open, true);
           kick(v);
           changed();
@@ -1498,6 +1502,7 @@ function openProject(
       const iga = path.match(/^\/api\/instagram\/(\d+)\/(approve|reject|retry|published|cancel)$/);
       if (iga) {
         const id = Number(iga[1]);
+        if ((iga[2] === 'approve' || iga[2] === 'retry') && !fromBrowser(req)) return send(403, { error: PUBLISH_BY_PERSON });
         if (iga[2] === 'approve') instagram.approve(id);
         else if (iga[2] === 'reject') instagram.reject(id, text(body.reason));
         else if (iga[2] === 'published' || iga[2] === 'cancel') instagram.settle(id, iga[2], text(body.url));
